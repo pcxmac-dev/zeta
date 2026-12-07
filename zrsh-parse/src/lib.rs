@@ -24,14 +24,39 @@ pub fn parse_decoded<'a>(source: &'a DecodedSource<'_>, options: Options) -> Res
 }
 
 fn parse_source(source: &str, options: Options, encoding: SourceEncoding) -> Result<Script<'_>> {
-    let mut p = Parser::new(Lexer {
-        source,
-        pos: 0,
-        options,
-        depth: 0,
-        encoding,
-        substitution,
-    });
+    // Ordinary scripts use the caller's stack. Retry deep input on a stack
+    // sized for the full recursive grammar, including unoptimized builds.
+    let parse_at_limit = |depth_limit| {
+        parse_script(Lexer {
+            source,
+            pos: 0,
+            options,
+            depth: 0,
+            depth_limit,
+            encoding,
+            substitution,
+        })
+    };
+    match parse_at_limit(16) {
+        Err(e) if e.is_nesting_limit() => deep_stack(|| parse_at_limit(MAX_NESTING))
+            .map_err(|err| Error::new(e.offset, err.to_string()))?,
+        result => result,
+    }
+}
+fn deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        Ok(std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, work)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
+pub const MAX_NESTING: usize = 1024;
+
+fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
+    let mut p = Parser::new(lex);
     let list = p.list(&[])?;
     let t = p.peek(Command)?;
     if t.kind != Kind::End {
@@ -143,11 +168,14 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    fn list(&mut self, stops: &[&str]) -> Result<List<'a>> {
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.lex.check_depth(1)?;
         self.lex.depth += 1;
-        if self.lex.depth > 64 {
-            return Err(Error::new(self.lex.pos, "nesting too deep"));
-        }
+        let result = parse(self);
+        self.lex.depth -= 1;
+        result
+    }
+    fn list(&mut self, stops: &[&str]) -> Result<List<'a>> {
         let mut list = vec![];
         loop {
             self.separators()?;
@@ -174,7 +202,6 @@ impl<'a> Parser<'a> {
             }
             self.pop(Command)?;
         }
-        self.lex.depth -= 1;
         Ok(list)
     }
     fn sublist(&mut self) -> Result<Option<ListItem<'a>>> {
@@ -258,35 +285,31 @@ impl<'a> Parser<'a> {
         }))
     }
     fn command(&mut self) -> Result<Option<ast::Command<'a>>> {
-        self.lex.depth += 1;
-        if self.lex.depth > 64 {
-            return Err(Error::new(self.lex.pos, "nesting too deep"));
-        }
         let mut redirections = vec![];
         while self.peek(Command)?.kind == Kind::Redirection {
             redirections.push(self.redirect(Command)?);
         }
         let t = self.peek(Command)?;
         let mut form = match t.syntax() {
-            "for" | "foreach" | "select" => self.for_loop()?,
-            "while" | "until" => self.while_loop()?,
-            "repeat" => self.repeat()?,
-            "if" => self.if_command()?,
-            "case" => self.case_command()?,
-            "[[" => self.test_command()?,
+            "for" | "foreach" | "select" => self.nested(Self::for_loop)?,
+            "while" | "until" => self.nested(Self::while_loop)?,
+            "repeat" => self.nested(Self::repeat)?,
+            "if" => self.nested(Self::if_command)?,
+            "case" => self.nested(Self::case_command)?,
+            "[[" => self.nested(Self::test_command)?,
             "(" => {
                 self.pop(Command)?;
-                let list = self.list(&[")"])?;
+                let list = self.nested(|p| p.list(&[")"]))?;
                 self.expect(Command, ")")?;
                 Form::Subshell(list)
             }
             "{" => {
-                let body = self.braces()?;
+                let body = self.nested(Self::braces)?;
                 if self.eat(Command, "always")? {
                     self.separators()?;
                     Form::Always {
                         body,
-                        cleanup: self.braces()?,
+                        cleanup: self.nested(Self::braces)?,
                     }
                 } else {
                     Form::Group(body)
@@ -296,7 +319,7 @@ impl<'a> Parser<'a> {
                 self.pop(Command)?;
                 self.in_time = true;
                 let timed = if self.can_start()? {
-                    self.pipeline()?.map(Box::new)
+                    self.nested(Self::pipeline)?.map(Box::new)
                 } else {
                     None
                 };
@@ -333,7 +356,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.lex.depth -= 1;
         // par_simple leaves isnull set when it consumed only NOCORRECT.
         if redirections.is_empty()
             && matches!(&form, Form::Simple(parts)
@@ -402,6 +424,9 @@ impl<'a> Parser<'a> {
         Ok(words)
     }
     fn function(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
+        self.nested(|p| p.function_body(names))
+    }
+    fn function_body(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
         let parens_form = names.is_some();
         let mut traced = false;
         let names = if let Some(names) = names {

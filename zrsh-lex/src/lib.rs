@@ -130,6 +130,10 @@ pub struct Error {
     pub message: String,
 }
 impl Error {
+    pub fn is_nesting_limit(&self) -> bool {
+        self.message == "nesting too deep"
+    }
+
     pub fn new(offset: usize, message: impl Into<String>) -> Self {
         Self {
             offset,
@@ -149,6 +153,7 @@ pub struct Lexer<'a> {
     pub pos: usize,
     pub options: Options,
     pub depth: usize,
+    pub depth_limit: usize,
     pub substitution: Substitution,
 }
 
@@ -236,6 +241,13 @@ fn number_range(s: &str) -> Option<usize> {
 }
 
 impl<'a> Lexer<'a> {
+    pub fn check_depth(&self, extra: usize) -> Result<()> {
+        if self.depth + extra > self.depth_limit {
+            Err(Error::new(self.pos, "nesting too deep"))
+        } else {
+            Ok(())
+        }
+    }
     fn rest(&self) -> &'a str {
         &self.source[self.pos..]
     }
@@ -299,13 +311,8 @@ impl<'a> Lexer<'a> {
             };
             return Ok(self.take(start, fd + len, Kind::Redirection));
         }
-        if s.starts_with("((") && context == Context::Command {
-            let mut math = *self;
-            math.pos += 2;
-            if math.math(')', 0, None).is_ok() && math.rest().starts_with(')') {
-                self.pos = math.pos + 1;
-                return Ok(self.token(start, Kind::Arithmetic));
-            }
+        if s.starts_with("((") && context == Context::Command && self.try_arithmetic(1)? {
+            return Ok(self.token(start, Kind::Arithmetic));
         }
         for op in [
             ";|", ";&", ";;", "&&", "||", "|&", "&!", "&|", "()", ";", "&", "|", ")",

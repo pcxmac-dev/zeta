@@ -6,6 +6,7 @@ fn scan(s: &str, c: Context, o: Options) -> Result<Vec<(Kind, &str)>> {
         pos: 0,
         options: o,
         depth: 0,
+        depth_limit: 1024,
         substitution: |_| unreachable!(),
     };
     let mut tokens = Vec::new();

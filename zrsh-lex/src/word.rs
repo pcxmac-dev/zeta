@@ -10,13 +10,6 @@ enum DollarContext {
 }
 
 impl Lexer<'_> {
-    fn check_depth(&self, depth: usize) -> Result<()> {
-        if depth + self.depth > 96 {
-            Err(Error::new(self.pos, "nesting too deep"))
-        } else {
-            Ok(())
-        }
-    }
     fn quote(&mut self, quote: char, ansi: bool, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
         while let Some(c) = self.bump() {
@@ -36,9 +29,9 @@ impl Lexer<'_> {
                 }
                 break;
             } else if quote == '"' && c == '$' {
-                self.dollar(depth + 1, DollarContext::DoubleQuote)?;
+                self.dollar(depth, DollarContext::DoubleQuote)?;
             } else if quote == '"' && c == '`' {
-                self.quote('`', false, depth + 1)?;
+                self.quote('`', false, depth)?;
             }
         }
         Err(Error::new(self.pos, format!("unmatched {quote}")))
@@ -59,7 +52,7 @@ impl Lexer<'_> {
         Ok(())
     }
     fn command_sub(&mut self, depth: usize) -> Result<()> {
-        self.check_depth(depth)?;
+        self.check_depth(depth + 1)?;
         self.pos = (self.substitution)(Lexer {
             depth: self.depth + depth + 1,
             ..*self
@@ -68,13 +61,8 @@ impl Lexer<'_> {
     }
     fn dollar(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
-        if self.rest().starts_with("((") {
-            let mut math = *self;
-            math.pos += 2;
-            if math.math(')', depth + 1, None).is_ok() && math.rest().starts_with(')') {
-                self.pos = math.pos + 1;
-                return Ok(());
-            }
+        if self.rest().starts_with("((") && self.try_arithmetic(depth + 1)? {
+            return Ok(());
         }
         match self.rest().chars().next() {
             Some('(') => {
@@ -103,6 +91,18 @@ impl Lexer<'_> {
         }
         Ok(())
     }
+    pub(super) fn try_arithmetic(&mut self, depth: usize) -> Result<bool> {
+        let mut math = *self;
+        math.pos += 2;
+        match math.math(')', depth, None) {
+            Ok(()) if math.rest().starts_with(')') => {
+                self.pos = math.pos + 1;
+                Ok(true)
+            }
+            Err(e) if e.is_nesting_limit() => Err(e),
+            _ => Ok(false),
+        }
+    }
     /// dquote_parse in arithmetic mode tracks parentheses and brackets.
     /// A bare quote is an arithmetic character here; quotes in a nested
     /// parameter or command substitution follow that substitution's rules.
@@ -122,8 +122,8 @@ impl Lexer<'_> {
                 '\\' => {
                     self.bump();
                 }
-                '$' => self.dollar(depth + 1, DollarContext::Arithmetic)?,
-                '`' => self.quote(c, false, depth + 1)?,
+                '$' => self.dollar(depth, DollarContext::Arithmetic)?,
+                '`' => self.quote(c, false, depth)?,
                 '(' => parens += 1,
                 '[' => brackets += 1,
                 ')' if parens > 0 => parens -= 1,
@@ -154,8 +154,8 @@ impl Lexer<'_> {
                 '\\' => {
                     self.bump();
                 }
-                '"' | '`' => self.quote(c, false, depth + 1)?,
-                '$' => self.dollar(depth + 1, context)?,
+                '"' | '`' => self.quote(c, false, depth)?,
+                '$' => self.dollar(depth, context)?,
                 _ => {}
             }
         }
@@ -175,8 +175,8 @@ impl Lexer<'_> {
                 '\\' => {
                     self.bump();
                 }
-                '\'' | '"' | '`' => self.quote(c, false, depth + 1)?,
-                '$' => self.dollar(depth + 1, DollarContext::Word)?,
+                '\'' | '"' | '`' => self.quote(c, false, depth)?,
+                '$' => self.dollar(depth, DollarContext::Word)?,
                 '(' if close == ')' => self.balanced(')', depth + 1, nest_braces)?,
                 '{' if close == '}' && nest_braces => self.balanced('}', depth + 1, nest_braces)?,
                 '[' if close == ']' => self.balanced(']', depth + 1, nest_braces)?,

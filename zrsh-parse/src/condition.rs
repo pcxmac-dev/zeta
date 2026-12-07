@@ -5,7 +5,7 @@ use zrsh_lex::Context::{Condition as Cond, Pattern};
 impl<'a> Parser<'a> {
     pub(super) fn test_command(&mut self) -> Result<Form<'a>> {
         self.expect(Command, "[[")?;
-        let expression = self.cond_or(0)?;
+        let expression = self.cond_or()?;
         self.expect(Cond, "]]")?;
         Ok(Form::Test(expression))
     }
@@ -13,29 +13,29 @@ impl<'a> Parser<'a> {
         while self.eat(Cond, "\n")? {}
         Ok(())
     }
-    fn cond_or(&mut self, depth: usize) -> Result<Condition<'a>> {
-        let first = self.cond_and(depth)?;
+    fn cond_or(&mut self) -> Result<Condition<'a>> {
+        let first = self.cond_and()?;
         if !self.eat(Cond, "||")? {
             return Ok(first);
         }
         let mut terms = vec![first];
         loop {
-            terms.push(self.cond_and(depth)?);
+            terms.push(self.cond_and()?);
             if !self.eat(Cond, "||")? {
                 break;
             }
         }
         Ok(Condition::Or(terms))
     }
-    fn cond_and(&mut self, depth: usize) -> Result<Condition<'a>> {
-        let first = self.cond_atom(depth)?;
+    fn cond_and(&mut self) -> Result<Condition<'a>> {
+        let first = self.cond_atom()?;
         self.cond_lines()?;
         if !self.eat(Cond, "&&")? {
             return Ok(first);
         }
         let mut terms = vec![first];
         loop {
-            terms.push(self.cond_atom(depth)?);
+            terms.push(self.cond_atom()?);
             self.cond_lines()?;
             if !self.eat(Cond, "&&")? {
                 break;
@@ -43,16 +43,13 @@ impl<'a> Parser<'a> {
         }
         Ok(Condition::And(terms))
     }
-    fn cond_atom(&mut self, depth: usize) -> Result<Condition<'a>> {
-        if depth + self.lex.depth > 64 {
-            return Err(Error::new(self.lex.pos, "nesting too deep"));
-        }
+    fn cond_atom(&mut self) -> Result<Condition<'a>> {
         self.cond_lines()?;
         if self.eat(Cond, "!")? {
-            return Ok(Condition::Not(Box::new(self.cond_atom(depth + 1)?)));
+            return Ok(Condition::Not(Box::new(self.nested(Self::cond_atom)?)));
         }
         if self.eat(Cond, "(")? {
-            let expr = self.cond_or(depth + 1)?;
+            let expr = self.nested(Self::cond_or)?;
             self.expect(Cond, ")")?;
             return Ok(expr);
         }

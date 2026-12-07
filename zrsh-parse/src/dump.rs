@@ -5,7 +5,18 @@ use std::fmt::Write;
 
 impl Script<'_> {
     pub fn dump(&self) -> String {
-        let mut d = Dump(String::new());
+        self.dump_at_depth(64).unwrap_or_else(|| {
+            crate::deep_stack(|| self.dump_at_depth(usize::MAX).unwrap())
+                .expect("could not allocate stack for AST dump")
+        })
+    }
+
+    fn dump_at_depth(&self, remaining: usize) -> Option<String> {
+        let mut d = Dump {
+            output: String::new(),
+            remaining,
+            truncated: false,
+        };
         d.node("script", |d| {
             d.list(&self.list);
             for h in &self.documents {
@@ -17,39 +28,51 @@ impl Script<'_> {
                 })
             }
         });
-        d.0
+        (!d.truncated).then_some(d.output)
     }
 }
 
-struct Dump(String);
+struct Dump {
+    output: String,
+    remaining: usize,
+    truncated: bool,
+}
 impl Dump {
     fn node(&mut self, label: &str, children: impl FnOnce(&mut Self)) {
-        if !self.0.is_empty() {
-            self.0.push(' ')
+        if self.remaining == 0 || self.truncated {
+            self.truncated = true;
+            return;
         }
-        self.0.push('(');
-        self.0.push_str(label);
+        if !self.output.is_empty() {
+            self.output.push(' ')
+        }
+        self.output.push('(');
+        self.output.push_str(label);
+        self.remaining -= 1;
         children(self);
-        self.0.push(')');
+        self.remaining += 1;
+        self.output.push(')');
     }
     fn atom(&mut self, value: &str) {
-        self.0.push(' ');
-        self.0.push_str(value);
+        self.output.push(' ');
+        self.output.push_str(value);
     }
     fn string(&mut self, value: &str) {
-        self.0.push_str(" \"");
+        self.output.push_str(" \"");
         for c in value.chars() {
             match c {
-                '\\' => self.0.push_str("\\\\"),
-                '"' => self.0.push_str("\\\""),
-                '\n' => self.0.push_str("\\n"),
-                '\r' => self.0.push_str("\\r"),
-                '\t' => self.0.push_str("\\t"),
-                c if c.is_control() => write!(&mut self.0, "\\u{{{:x}}}", u32::from(c)).unwrap(),
-                _ => self.0.push(c),
+                '\\' => self.output.push_str("\\\\"),
+                '"' => self.output.push_str("\\\""),
+                '\n' => self.output.push_str("\\n"),
+                '\r' => self.output.push_str("\\r"),
+                '\t' => self.output.push_str("\\t"),
+                c if c.is_control() => {
+                    write!(&mut self.output, "\\u{{{:x}}}", u32::from(c)).unwrap()
+                }
+                _ => self.output.push(c),
             }
         }
-        self.0.push('"');
+        self.output.push('"');
     }
     fn strings(&mut self, values: &[&str]) {
         for value in values {
@@ -109,7 +132,7 @@ impl Dump {
                                 d.atom(r.operator);
                                 d.string(r.target);
                                 if let Some(i) = r.document {
-                                    write!(&mut d.0, " {i}").unwrap()
+                                    write!(&mut d.output, " {i}").unwrap()
                                 }
                             })
                         }
