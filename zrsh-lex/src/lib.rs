@@ -291,7 +291,7 @@ impl<'a> Lexer<'a> {
         if s.starts_with("((") && context == Context::Command {
             let mut math = *self;
             math.pos += 2;
-            if math.balanced(')', 0).is_ok() && math.rest().starts_with(')') {
+            if math.math(')', 0, None).is_ok() && math.rest().starts_with(')') {
                 self.pos = math.pos + 1;
                 return Ok(self.token(start, Kind::Arithmetic));
             }

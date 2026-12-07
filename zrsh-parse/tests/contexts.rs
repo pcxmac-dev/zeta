@@ -100,3 +100,35 @@ fn subscript_and_descriptor_boundaries() {
     );
     assert_eq!(cmd.redirections[0].fd, Some("2"));
 }
+
+#[test]
+fn nested_word_boundaries() {
+    let s = parse(
+        r#"echo "${x:-it's here}" a(x y|z) $(echo "a )" # )
+)tail"#,
+    )
+    .unwrap();
+    let Form::Simple(parts) = &s.list[0].first.commands[0].form else {
+        panic!()
+    };
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[1], Part::Word(r#""${x:-it's here}""#));
+    assert_eq!(parts[2], Part::Word("a(x y|z)"));
+    let s = parse("for ((a=$(echo ';'); arr[x+1]; i++)); do :; done").unwrap();
+    assert!(matches!(
+        &s.list[0].first.commands[0].form,
+        Form::For {
+            header: Iteration::Arithmetic(["a=$(echo ';')", " arr[x+1]", " i++"]),
+            ..
+        }
+    ));
+    for bad in [
+        "echo $(case x in a) echo x)",
+        "echo >(",
+        "echo =(a |)",
+        "echo $[arr[1]",
+        "echo \"${x:-unterminated\"",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}

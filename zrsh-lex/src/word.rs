@@ -61,7 +61,7 @@ impl Lexer<'_> {
         if self.rest().starts_with("((") {
             let mut math = *self;
             math.pos += 2;
-            if math.balanced(')', depth + 1).is_ok() && math.rest().starts_with(')') {
+            if math.math(')', depth + 1, None).is_ok() && math.rest().starts_with(')') {
                 self.pos = math.pos + 1;
                 return Ok(());
             }
@@ -73,11 +73,15 @@ impl Lexer<'_> {
             }
             Some('{') => {
                 self.pos += 1;
-                self.balanced('}', depth + 1)?;
+                if quoted {
+                    self.quoted_parameter(depth + 1)?;
+                } else {
+                    self.balanced('}', depth + 1)?;
+                }
             }
             Some('[') => {
                 self.pos += 1;
-                self.balanced(']', depth + 1)?;
+                self.math(']', depth + 1, None)?;
             }
             Some('\'') if !quoted => {
                 self.pos += 1;
@@ -86,6 +90,61 @@ impl Lexer<'_> {
             _ => {}
         }
         Ok(())
+    }
+    /// dquote_parse in arithmetic mode tracks parentheses and brackets.
+    /// A bare quote is an arithmetic character here; quotes in a nested
+    /// parameter or command substitution follow that substitution's rules.
+    pub(super) fn math(
+        &mut self,
+        end: char,
+        depth: usize,
+        mut semis: Option<&mut Vec<usize>>,
+    ) -> Result<()> {
+        self.check_depth(depth)?;
+        let (mut parens, mut brackets) = (0usize, 0usize);
+        while let Some(c) = self.bump() {
+            if c == end && parens == 0 && brackets == 0 {
+                return Ok(());
+            }
+            match c {
+                '\\' => {
+                    self.bump();
+                }
+                '$' => self.dollar(depth + 1, true)?,
+                '`' => self.quote(c, false, depth + 1)?,
+                '(' => parens += 1,
+                '[' => brackets += 1,
+                ')' if parens > 0 => parens -= 1,
+                ']' if brackets > 0 => brackets -= 1,
+                ')' | ']' => break,
+                ';' if parens == 0 && brackets == 0 => {
+                    if let Some(offsets) = semis.as_mut() {
+                        offsets.push(self.pos - 1)
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(Error::new(self.pos, "parse error in arithmetic expression"))
+    }
+    fn quoted_parameter(&mut self, depth: usize) -> Result<()> {
+        self.check_depth(depth)?;
+        let nofork = self.rest().starts_with([' ', '\t', '|']);
+        let mut braces = 0usize;
+        while let Some(c) = self.bump() {
+            match c {
+                '}' if braces == 0 => return Ok(()),
+                '}' => braces -= 1,
+                '{' if nofork => braces += 1,
+                '\\' => {
+                    self.bump();
+                }
+                '"' | '`' => self.quote(c, false, depth + 1)?,
+                '$' => self.dollar(depth + 1, true)?,
+                _ => {}
+            }
+        }
+        Err(Error::new(self.pos, "unmatched \""))
     }
     pub(super) fn balanced(&mut self, close: char, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
@@ -121,37 +180,27 @@ impl<'a> Lexer<'a> {
     pub fn for_clauses(&self, token: Token<'a>) -> Result<[&'a str; 3]> {
         let mut lexer = *self;
         lexer.pos = token.start + 2;
-        let mut start = lexer.pos;
-        let end = token.end - 2;
-        let mut fields = Vec::with_capacity(3);
-        while lexer.pos < end {
-            let c = lexer.bump().unwrap();
-            match c {
-                ';' => {
-                    fields.push(&lexer.source[start..lexer.pos - 1]);
-                    start = lexer.pos;
-                }
-                '\\' => {
-                    lexer.bump();
-                }
-                '$' => lexer.dollar(0, false)?,
-                '(' => lexer.balanced(')', 0)?,
-                '\'' | '"' | '`' => lexer.quote(c, false, 0)?,
-                _ => {}
-            }
-        }
-        fields.push(&lexer.source[start..end]);
-        fields
-            .try_into()
-            .map_err(|_| Error::new(end, "parse error near `))'"))
+        let start = lexer.pos;
+        let mut semis = Vec::with_capacity(2);
+        lexer.math(')', 0, Some(&mut semis))?;
+        let [first, second] = semis[..] else {
+            return Err(Error::new(token.end - 2, "parse error near `))'"));
+        };
+        Ok([
+            &lexer.source[start..first],
+            &lexer.source[first + 1..second],
+            &lexer.source[second + 1..token.end - 2],
+        ])
     }
     pub(super) fn word(&mut self, context: Context, start: usize) -> Result<Token<'a>> {
         let mut braces = 0usize;
+        let mut parens = 0usize;
         while let Some(c) = self.rest().chars().next() {
             let s = self.rest();
             if s.starts_with("=(")
                 && matches!(context, Context::Command | Context::Assignment)
-                && assignment(&self.source[start..self.pos + 1]).is_some()
+                && assignment(&self.source[start..self.pos + 1])
+                    .is_some_and(|(_, _, rhs)| rhs.is_empty())
             {
                 self.pos += 2;
                 return Ok(self.token(start, Kind::Array));
@@ -169,7 +218,9 @@ impl<'a> Lexer<'a> {
                 self.pos += len;
                 continue;
             }
-            if matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')') {
+            if matches!(c, ';' | '&' | '<' | '>')
+                || (parens == 0 && matches!(c, ' ' | '\t' | '\n' | '|' | ')'))
+            {
                 break;
             }
             if c == '('
@@ -182,6 +233,8 @@ impl<'a> Lexer<'a> {
                 && self.pos != start
                 && braces == 0
                 && !self.options.ignore_braces
+                && !(matches!(context, Context::Command | Context::Assignment)
+                    && assignment(&self.source[start..self.pos]).is_some())
                 && s[1..]
                     .chars()
                     .next()
@@ -196,7 +249,8 @@ impl<'a> Lexer<'a> {
                 }
                 '\'' | '"' | '`' => self.quote(c, false, 0)?,
                 '$' => self.dollar(0, false)?,
-                '(' => self.balanced(')', 0)?,
+                '(' => parens += 1,
+                ')' => parens -= 1,
                 '{' => braces += 1,
                 '}' => braces = braces.saturating_sub(1),
                 _ => {}
