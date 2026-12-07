@@ -225,9 +225,13 @@ const REDIRS: &[&str] = &[
 ];
 
 fn number_range(s: &str) -> Option<usize> {
-    let body = s.strip_prefix('<')?.split_once('>')?.0;
-    let (a, b) = body.split_once('-')?;
-    (a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())).then_some(body.len() + 2)
+    let lower = s
+        .strip_prefix('<')?
+        .trim_start_matches(|c: char| c.is_ascii_digit());
+    let upper = lower
+        .strip_prefix('-')?
+        .trim_start_matches(|c: char| c.is_ascii_digit());
+    upper.starts_with('>').then(|| s.len() - upper.len() + 1)
 }
 
 impl<'a> Lexer<'a> {
@@ -278,13 +282,6 @@ impl<'a> Lexer<'a> {
             && (s[1..].starts_with(['<', '>']) || s[1..].starts_with("&>"))
         {
             1
-        } else if !self.options.ignore_braces
-            && let Some((name, tail)) = s.strip_prefix('{').and_then(|v| v.split_once('}'))
-            && !name.is_empty()
-            && name.chars().all(|c| c == '_' || c.is_alphanumeric())
-            && tail.starts_with(['<', '>'])
-        {
-            name.len() + 2
         } else {
             0
         };

@@ -54,3 +54,40 @@ fn byte_escapes_form_one_utf8_delimiter() {
     let script = parse("cat <<$'\\C-A'\ntext\n\x01\nprint ok").unwrap();
     assert_eq!(script.documents[0].delimiter, "\x01");
 }
+
+#[test]
+fn trailing_brace_ends_a_group_before_redirection() {
+    for op in ["<", ">"] {
+        let expected = format!(
+            r#"(script (list (sync (pipeline (redirected (group (list (sync (pipeline (simple "echo" "a"))))) (redirect default {op} "f"))))))"#
+        );
+        assert_eq!(
+            parse(&format!("{{ echo a}}{op}f")).unwrap().dump(),
+            expected
+        );
+        assert!(parse(&format!("echo a}}{op}f")).is_err());
+    }
+    assert!(parse("echo {a b}>file").is_err());
+    for ok in [r"echo a\}>f", "echo a'}'>f", "a=x}>f", "echo a}<(cat)"] {
+        parse(ok).unwrap();
+    }
+}
+
+#[test]
+fn variable_descriptor_belongs_to_the_next_redirect_after_the_command_word() {
+    assert_eq!(
+        parse("{a}>f").unwrap().dump(),
+        r#"(script (list (sync (pipeline (redirected (group (list (sync (pipeline (simple "a"))))) (redirect default > "f"))))))"#
+    );
+    assert!(parse("{a}>f echo").is_err());
+    for gap in ["", " ", "\t", "\\\n"] {
+        assert_eq!(
+            parse(&format!("echo {{a}}{gap}>f")).unwrap().dump(),
+            r#"(script (list (sync (pipeline (redirected (simple "echo") (redirect "{a}" > "f"))))))"#
+        );
+    }
+    for word in ["{a}", "'{a}'", "{a.b}"] {
+        let s = parse(&format!("echo {word} 2>f")).unwrap().dump();
+        assert!(s.contains(&format!(r#"(simple "echo" "{word}") (redirect "2" > "f")"#)));
+    }
+}

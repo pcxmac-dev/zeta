@@ -195,6 +195,7 @@ impl<'a> Lexer<'a> {
     pub(super) fn word(&mut self, context: Context, start: usize) -> Result<Token<'a>> {
         let mut braces = 0usize;
         let mut parens = 0usize;
+        let mut unmatched_brace_end = None;
         while let Some(c) = self.rest().chars().next() {
             let s = self.rest();
             if s.starts_with("=(")
@@ -229,19 +230,6 @@ impl<'a> Lexer<'a> {
             {
                 break;
             }
-            if c == '}'
-                && self.pos != start
-                && braces == 0
-                && !self.options.ignore_braces
-                && !(matches!(context, Context::Command | Context::Assignment)
-                    && assignment(&self.source[start..self.pos]).is_some())
-                && s[1..]
-                    .chars()
-                    .next()
-                    .is_none_or(|n| " \t\n;|&)".contains(n))
-            {
-                break;
-            }
             self.bump();
             match c {
                 '\\' => {
@@ -252,9 +240,19 @@ impl<'a> Lexer<'a> {
                 '(' => parens += 1,
                 ')' => parens -= 1,
                 '{' => braces += 1,
-                '}' => braces = braces.saturating_sub(1),
+                '}' if braces == 0 => unmatched_brace_end = Some(self.pos),
+                '}' => braces -= 1,
                 _ => {}
             }
+        }
+        // lex.c's {foo} rule applies to the last character of a completed STRING.
+        if unmatched_brace_end == Some(self.pos)
+            && self.pos > start + 1
+            && !self.options.ignore_braces
+            && !(matches!(context, Context::Command | Context::Assignment)
+                && assignment(&self.source[start..self.pos]).is_some())
+        {
+            self.pos -= 1;
         }
         Ok(self.token(start, Kind::Word))
     }

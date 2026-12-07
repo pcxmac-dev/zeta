@@ -505,6 +505,26 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
+            let descriptor = t.raw.trim_end_matches("\\\n");
+            if !head
+                && !self.lex.options.ignore_braces
+                && let Some(name) = descriptor
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                && !name.is_empty()
+                && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+            {
+                self.pop(c)?;
+                let next = self.peek(c)?;
+                if next.kind == Kind::Redirection && next.raw.starts_with(['<', '>', '&']) {
+                    let mut redirect = self.redirect(c)?;
+                    redirect.fd = Some(descriptor);
+                    redirections.push(redirect);
+                } else {
+                    parts.push(Part::Word(t.raw));
+                }
+                continue;
+            }
             if (head || declaration)
                 && let Some((name, append, value)) = assignment(t.raw)
             {
