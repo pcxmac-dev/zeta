@@ -2,6 +2,7 @@
 pub mod ast;
 mod compound;
 mod condition;
+mod dump;
 use ast::*;
 use zrsh_lex::{
     Context,

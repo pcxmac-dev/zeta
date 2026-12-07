@@ -1,17 +1,23 @@
 use std::{
-    env, fs,
-    io::{self, Read},
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, Read, Write},
     process::ExitCode,
 };
+use zrsh_parse::{decode_source, parse};
 
-fn run(args: &[String]) -> Result<(), (u8, String)> {
-    let mut args = args;
-    let mut dump = false;
+fn run(
+    mut args: &[OsString],
+    mut stdin: impl Read,
+    mut stdout: impl Write,
+) -> Result<(), (u8, String)> {
     let mut check = false;
+    let mut dump = false;
     while let Some((arg, tail)) = args.split_first() {
-        match arg.as_str() {
-            "--dump-ast" => dump = true,
-            "-n" => check = true,
+        match arg.to_str() {
+            Some("-n") => check = true,
+            Some("--dump-ast") => dump = true,
             _ => break,
         }
         args = tail;
@@ -19,47 +25,48 @@ fn run(args: &[String]) -> Result<(), (u8, String)> {
     let usage = || {
         (
             2,
-            "usage: zrsh [-n] [--dump-ast] FILE | -c STRING".to_owned(),
+            "usage: zrsh [-n] [--dump-ast] [FILE | -c STRING]".to_owned(),
         )
     };
     if !check && !dump {
         return Err(usage());
     }
-    let (name, input) = match args {
-        [c, s] if c == "-c" => ("zsh", s.clone()),
+    let io_error = |e: io::Error| (1, e.to_string());
+    let (name, bytes) = match args {
+        [flag, source] if flag == "-c" => ("zsh".into(), source.as_encoded_bytes().to_vec()),
         [] => {
             let mut bytes = vec![];
-            io::stdin()
-                .read_to_end(&mut bytes)
-                .map_err(|e| (1, e.to_string()))?;
-            ("zsh", zrsh_parse::decode_source(&bytes).into_owned())
+            stdin.read_to_end(&mut bytes).map_err(io_error)?;
+            ("zsh".into(), bytes)
         }
-        [file] => (
-            file.as_str(),
-            zrsh_parse::decode_source(
-                &fs::read(file)
-                    .map_err(|_| (127, format!("zrsh: can't open input file: {file}")))?,
-            )
-            .into_owned(),
-        ),
+        [flag] if flag == "-c" => return Err(usage()),
+        [file] => {
+            let name = file.to_string_lossy();
+            let bytes = fs::read(file)
+                .map_err(|_| (127, format!("zrsh: can't open input file: {name}")))?;
+            (name, bytes)
+        }
         _ => return Err(usage()),
     };
-    let ast = zrsh_parse::parse(&input).map_err(|e| {
-        let line = 1 + input[..e.offset].bytes().filter(|b| *b == b'\n').count();
+    let source = decode_source(&bytes);
+    let ast = parse(&source).map_err(|err| {
         let prefix = if args.is_empty() {
-            name.to_owned()
+            name.into_owned()
         } else {
+            let line = 1 + source[..err.offset].bytes().filter(|b| *b == b'\n').count();
             format!("{name}:{line}")
         };
-        (1, format!("{prefix}: {}", e.message))
+        (1, format!("{prefix}: {}", err.message))
     })?;
     if dump {
-        println!("{ast:#?}")
+        writeln!(stdout, "{}", ast.dump()).map_err(io_error)?
     }
     Ok(())
 }
+
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match run(&args, io::stdin().lock(), io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, msg)) => {
             eprintln!("{msg}");
@@ -71,12 +78,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn check(args: &[&str], input: &[u8]) -> Result<String, (u8, String)> {
+        let mut output = vec![];
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        run(&args, input, &mut output)?;
+        Ok(String::from_utf8(output).unwrap())
+    }
     #[test]
     fn check_without_execution() {
-        assert!(run(&["-n".into(), "-c".into(), "missing_command".into()]).is_ok());
         assert_eq!(
-            run(&["-n".into(), "-c".into(), "echo\n)".into()]).unwrap_err(),
+            check(&["-n", "-c", "missing_command"], b""),
+            Ok(String::new())
+        );
+        assert_eq!(
+            check(&["-n", "-c", "echo\n)"], b"").unwrap_err(),
             (1, "zsh:2: parse error near `)'".into())
+        );
+        assert_eq!(
+            check(&["-n"], b"'").unwrap_err(),
+            (1, "zsh: unmatched '".into())
+        );
+        assert_eq!(check(&["-n", "-c"], b"").unwrap_err().0, 2);
+    }
+    #[test]
+    fn stable_output() {
+        assert_eq!(
+            check(&["--dump-ast", "-c", "echo raw"], b"").unwrap(),
+            "(script (list (sync (pipeline (simple \"echo\" \"raw\")))))\n"
+        );
+        assert_eq!(
+            check(&["--dump-ast"], b"echo raw").unwrap(),
+            check(&["-n", "--dump-ast", "-c", "echo raw"], b"").unwrap()
         );
     }
 }
