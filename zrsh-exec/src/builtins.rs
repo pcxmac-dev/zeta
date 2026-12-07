@@ -1,0 +1,867 @@
+// Core builtins follow zsh Src/builtin.c. Paul Falstad's notice applies.
+// See LICENSE.md.
+use super::*;
+use params::Numeric;
+use std::io::Read;
+
+const DECLARATIONS: &[&str] = &[
+    "typeset", "declare", "local", "integer", "float", "export", "readonly",
+];
+const BUILTINS: &[&str] = &[
+    ":", "true", "false", "echo", "print", "printf", "read", "set", "setopt", "unsetopt", "shift",
+    "test", "[", "let", "eval", "source", ".", "type", "which", "whence", "pwd", "cd", "exit",
+    "return", "unset",
+];
+enum Initializer {
+    Value(Data),
+    Indexed(Vec<ArrayItem>),
+}
+struct ArrayItem {
+    key: Option<(Vec<u8>, bool)>,
+    value: Vec<u8>,
+}
+struct Assignment {
+    name: String,
+    data: Initializer,
+    append: bool,
+}
+enum Operand {
+    Word(Vec<u8>),
+    Assign(Assignment),
+}
+pub(super) struct Prepared {
+    words: Vec<Vec<u8>>,
+    declaration: Vec<Operand>,
+    nullcmd: bool,
+}
+
+impl Shell<'_> {
+    fn assignment_value(
+        &mut self,
+        name: &str,
+        value: &Value<'_>,
+        append: bool,
+        fds: &Descriptors,
+    ) -> Result<Assignment> {
+        let data = match value {
+            Value::Scalar(s) => Initializer::Value(Data::Scalar(self.scalar(s, fds)?)),
+            Value::Array(a) => {
+                let mut items = vec![];
+                let mut indexed = false;
+                for &raw in a {
+                    if raw.starts_with('[')
+                        && let Ok(end) = expansion::balanced(raw, '[', ']')
+                        && let Some((append, rhs)) = raw[end..]
+                            .strip_prefix("+=")
+                            .map(|s| (true, s))
+                            .or_else(|| raw[end..].strip_prefix('=').map(|s| (false, s)))
+                    {
+                        indexed = true;
+                        items.push(ArrayItem {
+                            key: Some((self.scalar(&raw[1..end - 1], fds)?, append)),
+                            value: self.scalar(rhs, fds)?,
+                        });
+                    } else {
+                        items.extend(
+                            self.expand(raw, fds, false)?
+                                .into_iter()
+                                .map(|value| ArrayItem { key: None, value }),
+                        );
+                    }
+                }
+                if indexed {
+                    Initializer::Indexed(items)
+                } else {
+                    Initializer::Value(Data::Array(items.into_iter().map(|i| i.value).collect()))
+                }
+            }
+        };
+        Ok(Assignment {
+            name: name.into(),
+            data,
+            append,
+        })
+    }
+    fn initialize(
+        &mut self,
+        name: &str,
+        data: Initializer,
+        append: bool,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let items = match data {
+            Initializer::Value(data) => return self.assign(name, data, append, fds),
+            Initializer::Indexed(items) => items,
+        };
+        let mut p = self.current(name);
+        if p.readonly {
+            return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        if let Data::Association(map) = &mut p.data {
+            if !append {
+                map.clear();
+            }
+            for item in items {
+                let (key, add) = item.key.ok_or_else(|| {
+                    Fault::error("bad set of key/value pairs for associative array")
+                })?;
+                let entry = map.entry(key).or_default();
+                if !add {
+                    entry.clear();
+                }
+                entry.extend(item.value);
+            }
+        } else {
+            let mut values = if append && matches!(p.data, Data::Array(_)) {
+                p.data.fields()
+            } else {
+                vec![]
+            };
+            let mut next = values.len();
+            for item in items {
+                let mut add = false;
+                if let Some((key, cat)) = item.key {
+                    let key = String::from_utf8_lossy(&key);
+                    let n = self.math(&key)?.integer();
+                    next = if n > 0 {
+                        (n - 1) as usize
+                    } else if n < 0 {
+                        (values.len() as i64 + n) as usize
+                    } else {
+                        usize::MAX
+                    };
+                    add = cat;
+                    if next >= 1_000_000 {
+                        return Err(Fault::error(format!(
+                            "bad subscript for direct array assignment: {key}"
+                        )));
+                    }
+                }
+                if next >= values.len() {
+                    values.resize_with(next + 1, Vec::new);
+                }
+                if !add {
+                    values[next].clear();
+                }
+                values[next].extend(item.value);
+                next += 1;
+            }
+            p.data = Data::Array(values);
+        }
+        self.store_param(name, p)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        parts: &[Part<'_>],
+        fds: &Descriptors,
+        saved: &mut HashMap<String, Saved>,
+    ) -> Result<Prepared> {
+        self.substitution_status = None;
+        let mut prefix = vec![];
+        let mut words = vec![];
+        let mut declaration = vec![];
+        let mut declaring = false;
+        for part in parts {
+            match part {
+                Part::Precommand("noglob" | "nocorrect") => {}
+                Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
+                Part::Word(w) => {
+                    let mut fields = self.expand(w, fds, false)?;
+                    if declaring {
+                        declaration.extend(fields.into_iter().map(Operand::Word));
+                    } else {
+                        if words.is_empty() {
+                            declaring = fields
+                                .first()
+                                .and_then(|f| std::str::from_utf8(f).ok())
+                                .is_some_and(|n| DECLARATIONS.contains(&n));
+                        }
+                        words.append(&mut fields);
+                    }
+                }
+                Part::Assignment {
+                    name,
+                    value,
+                    append,
+                } if declaring => {
+                    declaration.push(Operand::Assign(
+                        self.assignment_value(name, value, *append, fds)?,
+                    ));
+                }
+                Part::Assignment {
+                    name,
+                    value,
+                    append,
+                } => prefix.push((*name, value, *append)),
+            }
+        }
+        // Prefix assignment RHSs expand in order after command arguments.
+        for (name, value, append) in prefix {
+            let a = self.assignment_value(name, value, append, fds)?;
+            let base = name.split('[').next().unwrap();
+            if !words.is_empty() {
+                saved
+                    .entry(base.to_owned())
+                    .or_insert_with(|| self.snapshot(base));
+            }
+            self.initialize(name, a.data, append, fds)?;
+            if !words.is_empty() || self.options.contains("allexport") {
+                let mut p = self.current(base);
+                p.exported = true;
+                self.store_param(base, p)?;
+            }
+        }
+        Ok(Prepared {
+            words,
+            declaration,
+            nullcmd: parts.is_empty(),
+        })
+    }
+    pub(super) fn execute_simple(&mut self, cmd: Prepared, fds: &Descriptors) -> Result<Stage> {
+        if cmd.words.is_empty() && !cmd.nullcmd {
+            return Ok(Stage::Finished(self.substitution_status.unwrap_or(0)));
+        }
+        if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
+            && DECLARATIONS.contains(&name)
+        {
+            return self
+                .declarations(name, cmd.declaration, fds)
+                .map(Stage::Finished);
+        }
+        let result = self.simple(&cmd.words, fds);
+        if let Some(last) = cmd.words.last() {
+            self.previous_arg = last.clone();
+        }
+        result
+    }
+    fn declarations(&mut self, kind: &str, args: Vec<Operand>, fds: &Descriptors) -> Result<i32> {
+        let mut flags = String::new();
+        let mut remove = String::new();
+        let mut precision = 10;
+        let mut keys = vec![];
+        for arg in args {
+            match arg {
+                Operand::Word(v)
+                    if keys.is_empty() && (v.starts_with(b"-") || v.starts_with(b"+")) =>
+                {
+                    let s = String::from_utf8_lossy(&v);
+                    let end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
+                    if end < s.len() {
+                        precision = s[end..]
+                            .parse::<usize>()
+                            .map_err(|_| Fault::error("invalid precision"))?
+                            .min(1000);
+                    }
+                    for f in s[1..end].chars() {
+                        if !"aAixrFgEulpf-".contains(f) {
+                            return Err(Fault::error(format!("{kind}: bad option: {f}")));
+                        }
+                    }
+                    if s.starts_with('-') {
+                        flags.push_str(&s[1..end]);
+                    } else {
+                        remove.push_str(&s[1..end]);
+                    }
+                }
+                Operand::Word(v) => {
+                    let s = String::from_utf8_lossy(&v);
+                    if keys.is_empty() && flags.ends_with('i') && v.iter().all(u8::is_ascii_digit) {
+                        continue;
+                    }
+                    if let Some((n, v)) = s.split_once('=') {
+                        keys.push((
+                            n.to_owned(),
+                            Some((Initializer::Value(Data::Scalar(v.as_bytes().into())), false)),
+                        ));
+                    } else {
+                        keys.push((s.into_owned(), None));
+                    }
+                }
+                Operand::Assign(a) => keys.push((a.name, Some((a.data, a.append)))),
+            }
+        }
+        if keys.is_empty() {
+            for (name, p) in &self.variables {
+                if (!flags.contains('x') && kind != "export" || p.exported)
+                    && (!flags.contains('r') && kind != "readonly" || p.readonly)
+                {
+                    writeln!(
+                        platform::file(fds, 1)?,
+                        "{name}={}",
+                        String::from_utf8_lossy(&p.data.clone().scalar())
+                    )?;
+                }
+            }
+        }
+        for (target, value) in keys {
+            let name = target.split('[').next().unwrap();
+            if !params::identifier(name) {
+                return Err(Fault::error(format!("not an identifier: {name}")));
+            }
+            let mut p = self.current(name);
+            if flags.contains('p') {
+                writeln!(
+                    platform::file(fds, 1)?,
+                    "typeset {name}={}",
+                    String::from_utf8_lossy(&p.data.scalar())
+                )?;
+                continue;
+            }
+            if !self.scopes.is_empty() && !flags.contains('g') && kind != "export" {
+                let saved = self.snapshot(name);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.scopes.last_mut().unwrap().entry(name.to_owned())
+                {
+                    entry.insert(saved);
+                    p = Parameter::default();
+                }
+            }
+            if p.readonly && (value.is_some() || remove.contains('r')) {
+                return Err(Fault::error(format!("read-only variable: {name}")));
+            }
+            if flags.contains('A') {
+                if !matches!(p.data, Data::Association(_)) {
+                    p.data = Data::Association(BTreeMap::new());
+                }
+            } else if flags.contains('a') && !matches!(p.data, Data::Array(_)) {
+                p.data = Data::Array(vec![]);
+            }
+            if flags.contains('i') || kind == "integer" {
+                p.number = Numeric::Integer;
+            }
+            if flags.contains('F') {
+                p.number = Numeric::Fixed(precision);
+            }
+            if flags.contains('E') || kind == "float" {
+                p.number = Numeric::Scientific(precision);
+            }
+            if flags.contains('u') {
+                p.case = Some(true);
+            }
+            if flags.contains('l') {
+                p.case = Some(false);
+            }
+            if flags.contains('x') || kind == "export" {
+                p.exported = true;
+            }
+            if remove.contains('x') {
+                p.exported = false;
+            }
+            let readonly = kind == "readonly" || flags.contains('r');
+            let default_numeric = !matches!(p.number, Numeric::None);
+            let default = p.data.clone();
+            self.store_param(name, p)?;
+            if let Some((v, append)) = value {
+                self.initialize(&target, v, append, fds)?;
+            } else if default_numeric {
+                self.assign(name, default, false, fds)?;
+            }
+            if readonly {
+                self.variables.get_mut(name).unwrap().readonly = true;
+            }
+        }
+        Ok(0)
+    }
+
+    pub fn builtin(
+        &mut self,
+        name: &[u8],
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Option<Result<i32>> {
+        let name = std::str::from_utf8(name).ok()?;
+        if !BUILTINS.contains(&name)
+            || matches!(
+                name,
+                ":" | "true" | "false" | "exit" | "return" | "cd" | "echo"
+            )
+        {
+            return None;
+        }
+        Some((|| match name {
+            "pwd" => {
+                let path = if args.first().is_some_and(|s| s == b"-P") {
+                    self.cwd.canonicalize()?
+                } else {
+                    self.cwd.clone()
+                };
+                writeln!(platform::file(fds, 1)?, "{}", path.display())?;
+                Ok(0)
+            }
+            "print" | "printf" => self.print_formatted(name, args, fds),
+            "read" => self.read(args, fds),
+            "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
+            "unset" => {
+                for arg in args {
+                    if arg == b"--" {
+                        continue;
+                    }
+                    let n = String::from_utf8_lossy(arg);
+                    let (name, index) = n
+                        .split_once('[')
+                        .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
+                    let mut p = self.current(name);
+                    if p.readonly {
+                        return Err(Fault::error(format!("read-only variable: {name}")));
+                    }
+                    if let Some(index) = index {
+                        match &mut p.data {
+                            Data::Association(map) => {
+                                map.remove(&self.scalar(index, fds)?);
+                            }
+                            Data::Array(values) => {
+                                let i = self.math(index)?.integer();
+                                let i = if i < 0 {
+                                    values.len() as i64 + i
+                                } else {
+                                    i - 1
+                                };
+                                if let Ok(i) = usize::try_from(i)
+                                    && i < values.len()
+                                {
+                                    values.remove(i);
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.store_param(name, p)?;
+                    } else {
+                        self.variables.remove(name);
+                        self.environment.remove(name);
+                    }
+                }
+                Ok(0)
+            }
+            "shift" => {
+                let n = if let Some(arg) = args.first() {
+                    self.math(&String::from_utf8_lossy(arg))?.integer()
+                } else {
+                    1
+                };
+                if n < 0 || n as usize > self.positional.len() {
+                    return Err(Fault::error("shift count must be <= $#"));
+                }
+                self.positional.drain(..n as usize);
+                Ok(0)
+            }
+            "let" => {
+                let mut truth = false;
+                for arg in args {
+                    truth = self.math(&String::from_utf8_lossy(arg))?.truth();
+                }
+                Ok(i32::from(!truth))
+            }
+            "test" | "[" => {
+                let args = if name == "[" {
+                    args.strip_suffix(&[b"]".to_vec()])
+                        .ok_or_else(|| Fault::error("']' expected"))?
+                } else {
+                    args
+                };
+                Ok(i32::from(!self.test(args)?))
+            }
+            "eval" => self.evaluate(&args.join(&b' '), "(eval)", fds, None),
+            "." | "source" => {
+                let Some((file, argv)) = args.split_first() else {
+                    return Err(Fault::error("not enough arguments"));
+                };
+                let native = word::native(file)?;
+                let direct = self.cwd.join(native);
+                let path = if direct.is_file() {
+                    direct
+                } else {
+                    self.find_command(native).unwrap_or(direct)
+                };
+                let code =
+                    std::fs::read(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                let old = if argv.is_empty() {
+                    None
+                } else {
+                    Some(std::mem::replace(&mut self.positional, argv.to_vec()))
+                };
+                let result = self.evaluate(&code, &path.to_string_lossy(), fds, None);
+                if let Some(old) = old {
+                    self.positional = old;
+                }
+                if self.jump == Some(Jump::Return) {
+                    self.jump = None;
+                }
+                result
+            }
+            "type" | "which" | "whence" => {
+                let mut verbose = name == "type";
+                let mut kind = false;
+                let mut external = false;
+                let mut status = 0;
+                for arg in args {
+                    let n = String::from_utf8_lossy(arg);
+                    if n.starts_with('-') {
+                        verbose |= n.contains('v');
+                        kind |= n.contains('w');
+                        external |= n.contains('p');
+                        continue;
+                    }
+                    let (category, path) = if !external && self.functions.contains_key(arg) {
+                        ("function", None)
+                    } else if !external && (BUILTINS.contains(&&*n) || DECLARATIONS.contains(&&*n))
+                    {
+                        ("builtin", None)
+                    } else if let Some(p) = self.find_command(word::native(arg)?) {
+                        ("command", Some(p))
+                    } else {
+                        status = 1;
+                        ("none", None)
+                    };
+                    let mut out = platform::file(fds, 1)?;
+                    if kind {
+                        writeln!(out, "{n}: {category}")?;
+                    } else if category == "none" {
+                        if verbose || name == "which" {
+                            writeln!(out, "{n} not found")?;
+                        }
+                    } else if let Some(p) = path {
+                        if verbose {
+                            write!(out, "{n} is ")?;
+                        }
+                        writeln!(out, "{}", p.display())?;
+                    } else if verbose || name == "which" && category == "builtin" {
+                        writeln!(out, "{n} is a shell {category}")?;
+                    } else if name == "which" && category == "function" {
+                        out.write_all(&self.functions[arg].definition)?;
+                        writeln!(out)?;
+                    } else {
+                        writeln!(out, "{n}")?;
+                    }
+                }
+                Ok(status)
+            }
+            _ => unreachable!(),
+        })())
+    }
+    fn find_command(&self, name: &std::ffi::OsStr) -> Option<PathBuf> {
+        platform::paths(name, &self.cwd, &self.environment)
+            .into_iter()
+            .find(|p| {
+                if !p.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    p.metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(windows)]
+                {
+                    true
+                }
+            })
+    }
+    fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut args = args;
+        if args.is_empty() {
+            if cmd == "set" {
+                return self.declarations("typeset", vec![], fds);
+            }
+            let mut names = self.options.iter().collect::<Vec<_>>();
+            names.sort();
+            for n in names {
+                writeln!(platform::file(fds, 1)?, "{n}")?;
+            }
+            return Ok(0);
+        }
+        while let Some((arg, tail)) = args.split_first() {
+            args = tail;
+            let s = String::from_utf8_lossy(arg);
+            if cmd == "set" {
+                if s == "--" {
+                    self.positional = args.to_vec();
+                    break;
+                }
+                if s == "-A" {
+                    let (n, values) = args
+                        .split_first()
+                        .ok_or_else(|| Fault::error("parameter name required"))?;
+                    self.assign(
+                        &String::from_utf8_lossy(n),
+                        Data::Array(values.to_vec()),
+                        false,
+                        fds,
+                    )?;
+                    break;
+                }
+                if !(s.starts_with('-') || s.starts_with('+')) {
+                    self.positional = [&[arg.clone()][..], args].concat();
+                    break;
+                }
+            }
+            let (name, enable) = if cmd == "set" {
+                let yes = s.starts_with('-');
+                if matches!(&*s, "-o" | "+o") {
+                    let (n, t) = args
+                        .split_first()
+                        .ok_or_else(|| Fault::error("option name required"))?;
+                    args = t;
+                    (String::from_utf8_lossy(n).into_owned(), yes)
+                } else {
+                    for f in s[1..].chars() {
+                        self.option(
+                            match f {
+                                'u' => "nounset",
+                                'f' => "noglob",
+                                'a' => "allexport",
+                                _ => return Err(Fault::error(format!("bad option: {f}"))),
+                            },
+                            yes,
+                        )?;
+                    }
+                    continue;
+                }
+            } else {
+                (s.into_owned(), cmd == "setopt")
+            };
+            self.option(&name, enable)?;
+        }
+        Ok(0)
+    }
+    fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
+        let name = name.to_ascii_lowercase().replace('_', "");
+        let (key, invert) = match &*name {
+            "nounset" => ("nounset", false),
+            "unset" => ("nounset", true),
+            "noglob" => ("glob", true),
+            s if s.starts_with("no") => (&s[2..], true),
+            s => (s, false),
+        };
+        enable ^= invert;
+        if key == "glob" && enable {
+            return Err(Fault::error(
+                "filename generation is not implemented (NO_GLOB is active)",
+            ));
+        }
+        if !matches!(
+            key,
+            "shwordsplit"
+                | "nounset"
+                | "glob"
+                | "ignorebraces"
+                | "cprecedences"
+                | "octalzeroes"
+                | "localoptions"
+                | "functionargzero"
+                | "allexport"
+                | "multios"
+                | "pipefail"
+                | "bsdecho"
+        ) {
+            return Err(Fault::error(format!("no such option: {name}")));
+        }
+        if enable {
+            self.options.insert(key.into());
+        } else {
+            self.options.remove(key);
+        }
+        Ok(())
+    }
+    fn test(&mut self, args: &[Vec<u8>]) -> Result<bool> {
+        let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+        match args {
+            [] => Ok(false),
+            [v] => Ok(!v.is_empty()),
+            [op, v] => {
+                let path = self.cwd.join(word::native(v)?);
+                Ok(match op.as_slice() {
+                    b"!" => v.is_empty(),
+                    b"-n" => !v.is_empty(),
+                    b"-z" => v.is_empty(),
+                    b"-e" | b"-a" => path.exists(),
+                    b"-f" => path.is_file(),
+                    b"-d" => path.is_dir(),
+                    b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
+                    b"-L" | b"-h" => path.is_symlink(),
+                    b"-r" => std::fs::File::open(path).is_ok(),
+                    b"-w" => path.metadata().is_ok_and(|m| !m.permissions().readonly()),
+                    b"-v" => self.get(&text(v)).is_some(),
+                    _ => return Err(Fault::error(format!("unknown condition: {}", text(op)))),
+                })
+            }
+            [a, op, b] if matches!(op.as_slice(), b"=" | b"==" | b"!=" | b"<" | b">") => {
+                Ok(match op.as_slice() {
+                    b"!=" => a != b,
+                    b"<" => a < b,
+                    b">" => a > b,
+                    _ => a == b,
+                })
+            }
+            [a, op, b]
+                if matches!(
+                    op.as_slice(),
+                    b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge"
+                ) =>
+            {
+                let l = self.math(&text(a))?;
+                let r = self.math(&text(b))?;
+                Ok(l.binary(
+                    match op.as_slice() {
+                        b"-eq" => "==",
+                        b"-ne" => "!=",
+                        b"-lt" => "<",
+                        b"-le" => "<=",
+                        b"-gt" => ">",
+                        _ => ">=",
+                    },
+                    r,
+                )?
+                .truth())
+            }
+            [open, inner @ .., close] if open == b"(" && close == b")" => self.test(inner),
+            _ => {
+                for op in [b"-o", b"-a"] {
+                    if let Some(i) = args.iter().position(|a| a == op) {
+                        let l = self.test(&args[..i])?;
+                        let r = self.test(&args[i + 1..])?;
+                        return Ok(if op == b"-o" { l || r } else { l && r });
+                    }
+                }
+                if args[0] == b"!" {
+                    return Ok(!self.test(&args[1..])?);
+                }
+                Err(Fault::error("invalid test expression"))
+            }
+        }
+    }
+
+    fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let (mut fd, mut delim, mut count) = (0, b'\n', None);
+        let (mut raw, mut array, mut echo, mut assign, mut query) =
+            (false, false, false, true, false);
+        while let Some((arg, tail)) = args.split_first() {
+            let Some(mut flags) = arg.strip_prefix(b"-") else {
+                break;
+            };
+            args = tail;
+            if flags == b"-" {
+                break;
+            }
+            while let Some((&f, rest)) = flags.split_first() {
+                flags = rest;
+                match f {
+                    b'r' => raw = true,
+                    b'A' => array = true,
+                    b'E' => echo = true,
+                    b'e' => {
+                        echo = true;
+                        assign = false;
+                    }
+                    b'q' => {
+                        query = true;
+                        count = Some(1);
+                    }
+                    b'd' | b'u' | b'k' => {
+                        let val: &[u8] = if !rest.is_empty() {
+                            rest
+                        } else if f == b'k'
+                            && !args
+                                .first()
+                                .is_some_and(|a| a.iter().all(u8::is_ascii_digit))
+                        {
+                            b"1"
+                        } else {
+                            let (v, t) = args
+                                .split_first()
+                                .ok_or_else(|| Fault::error("option argument required"))?;
+                            args = t;
+                            v
+                        };
+                        match f {
+                            b'd' => delim = val.first().copied().unwrap_or(0),
+                            b'u' => {
+                                fd = String::from_utf8_lossy(val)
+                                    .parse()
+                                    .map_err(|_| Fault::error("invalid descriptor"))?
+                            }
+                            _ => {
+                                count = Some(
+                                    String::from_utf8_lossy(val)
+                                        .parse::<usize>()
+                                        .map_err(|_| Fault::error("invalid count"))?,
+                                )
+                            }
+                        }
+                        break;
+                    }
+                    _ => return Err(Fault::error(format!("read: bad option: {}", f as char))),
+                }
+            }
+        }
+        let mut input = platform::file(fds, fd)?;
+        let mut bytes = vec![];
+        let mut ended = false;
+        let mut escaped = false;
+        while count.is_none_or(|n| bytes.len() < n) {
+            let mut b = [0];
+            if input.read(&mut b)? == 0 {
+                ended = true;
+                break;
+            }
+            let c = b[0];
+            if count.is_none() && !escaped && c == delim {
+                break;
+            }
+            if !raw && count.is_none() && !escaped && c == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped || c != b'\n' {
+                bytes.push(c);
+            }
+            escaped = false;
+        }
+        if query {
+            let yes = matches!(&*bytes, b"y" | b"Y");
+            bytes = if yes { b"y".into() } else { b"n".into() };
+            ended = !yes;
+        }
+        let default = if array { "reply" } else { "REPLY" };
+        let names = if args.is_empty() {
+            vec![default.into()]
+        } else {
+            args.iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect()
+        };
+        let parts = self.split_fields(&bytes);
+        if array {
+            if echo {
+                for v in &parts {
+                    let mut out = platform::file(fds, 1)?;
+                    out.write_all(v)?;
+                    writeln!(out)?;
+                }
+            }
+            if assign {
+                self.assign(&names[0], Data::Array(parts), false, fds)?;
+            }
+        } else {
+            for (i, name) in names.iter().enumerate() {
+                let v = if names.len() == 1 {
+                    bytes.clone()
+                } else if i + 1 == names.len() {
+                    parts.get(i..).unwrap_or_default().join(&b' ')
+                } else {
+                    parts.get(i).cloned().unwrap_or_default()
+                };
+                if echo {
+                    let mut out = platform::file(fds, 1)?;
+                    out.write_all(&v)?;
+                    writeln!(out)?;
+                }
+                if assign {
+                    self.assign(name, Data::Scalar(v), false, fds)?;
+                }
+            }
+        }
+        Ok(i32::from(ended))
+    }
+}

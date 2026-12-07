@@ -1,6 +1,7 @@
 // Follows zsh Src/builtin.c (bin_print, BIN_ECHO) and Src/utils.c
 // (getkeystring). Paul Falstad's zsh notice applies; see LICENSE.md.
-use crate::{Fault, Result};
+use crate::{Data, Descriptors, Fault, Result, Shell, expansion, platform};
+use std::io::Write;
 
 pub(crate) fn output(echo: bool, mut args: &[Vec<u8>]) -> Result<Vec<u8>> {
     let (mut no_newline, mut raw, mut lines, mut escape) = (false, false, false, false);
@@ -130,4 +131,313 @@ fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
         meta = false;
     }
     false
+}
+
+impl Shell<'_> {
+    pub fn print_formatted(
+        &mut self,
+        name: &str,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let mut fd = 1;
+        let mut mode = vec![];
+        let mut fmt = None;
+        let mut sort = false;
+        let mut reverse = false;
+        let mut insensitive = false;
+        let mut nul = false;
+        let mut abbreviate = false;
+        let mut pattern = None;
+        if name == "printf" {
+            if args.first().is_some_and(|a| a == b"--") {
+                args = &args[1..];
+            }
+            let (f, a) = args
+                .split_first()
+                .ok_or_else(|| Fault::error("format string required"))?;
+            fmt = Some(f.as_slice());
+            args = a;
+        } else {
+            while let Some((arg, tail)) = args.split_first() {
+                if matches!(arg.as_slice(), b"-" | b"--") {
+                    args = tail;
+                    break;
+                }
+                let Some(flags) = arg.strip_prefix(b"-") else {
+                    break;
+                };
+                if flags.first().is_some_and(u8::is_ascii_digit) {
+                    break;
+                }
+                args = tail;
+                for (i, &flag) in flags.iter().enumerate() {
+                    match flag {
+                        b'n' | b'l' | b'r' => mode.push(flag),
+                        b'R' => mode.push(b'r'),
+                        b'N' => nul = true,
+                        b'o' => sort = true,
+                        b'O' => {
+                            sort = true;
+                            reverse = true;
+                        }
+                        b'i' => insensitive = true,
+                        b'D' => abbreviate = true,
+                        b'u' => {
+                            let remaining = &flags[i + 1..];
+                            let digits = if !remaining.is_empty() {
+                                remaining
+                            } else {
+                                let (v, t) = args
+                                    .split_first()
+                                    .ok_or_else(|| Fault::error("descriptor required"))?;
+                                args = t;
+                                v
+                            };
+                            fd = std::str::from_utf8(digits)
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .ok_or_else(|| Fault::error("invalid descriptor"))?;
+                            break;
+                        }
+                        b'f' | b'm' => {
+                            let (v, t) = args.split_first().ok_or_else(|| {
+                                Fault::error(format!("argument expected: -{}", flag as char))
+                            })?;
+                            args = t;
+                            if flag == b'f' {
+                                fmt = Some(v.as_slice());
+                            } else {
+                                pattern = Some(v);
+                            }
+                        }
+                        _ => {
+                            return Err(Fault::unsupported(format!(
+                                "print option -{}",
+                                flag as char
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let mut values = args.to_vec();
+        if let Some(p) = pattern {
+            values.retain(|s| expansion::matches(p, s));
+            if values.is_empty() {
+                return Ok(1);
+            }
+        }
+        if sort {
+            if insensitive {
+                values.sort_by_key(|s| s.to_ascii_lowercase());
+            } else {
+                values.sort();
+            }
+            if reverse {
+                values.reverse();
+            }
+        }
+        if abbreviate && let Some(home) = self.get("HOME") {
+            let home = home.scalar();
+            for v in &mut values {
+                if !home.is_empty()
+                    && (v == &home
+                        || v.strip_prefix(home.as_slice())
+                            .is_some_and(|s| s.starts_with(b"/")))
+                {
+                    v.splice(..home.len(), *b"~");
+                }
+            }
+        }
+        let bytes = if let Some(fmt) = fmt {
+            self.printf(fmt, &values, fds)?
+        } else if nul {
+            let mut out = vec![];
+            for arg in &values {
+                if mode.contains(&b'r') {
+                    out.extend(arg);
+                } else if escapes(arg, &mut out, false) {
+                    break;
+                }
+                out.push(0);
+            }
+            if mode.contains(&b'n') {
+                out.pop();
+            }
+            out
+        } else {
+            let mut argv = vec![];
+            if !mode.is_empty() {
+                mode.insert(0, b'-');
+                argv.push(mode);
+            }
+            argv.push(b"--".into());
+            argv.extend(values);
+            output(false, &argv)?
+        };
+        if let Ok(mut out) = platform::file(fds, fd) {
+            out.write_all(&bytes)?;
+        }
+        Ok(0)
+    }
+    fn printf(&mut self, fmt: &[u8], args: &[Vec<u8>], fds: &Descriptors) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        let mut offset = 0;
+        loop {
+            let begin = out.len();
+            let mut i = 0;
+            let mut next = offset;
+            while i < fmt.len() {
+                if fmt[i] != b'%' {
+                    let n = fmt[i..]
+                        .iter()
+                        .position(|&b| b == b'%')
+                        .unwrap_or(fmt.len() - i);
+                    if escapes(&fmt[i..i + n], &mut out, false) {
+                        return Ok(out);
+                    }
+                    i += n;
+                    continue;
+                }
+                i += 1;
+                if fmt.get(i) == Some(&b'%') {
+                    out.push(b'%');
+                    i += 1;
+                    continue;
+                }
+                let mut flags = vec![];
+                while fmt.get(i).is_some_and(|b| b"-+0 #".contains(b)) {
+                    flags.push(fmt[i]);
+                    i += 1;
+                }
+                let mut size = |i: &mut usize| -> Result<i64> {
+                    if fmt.get(*i) == Some(&b'*') {
+                        *i += 1;
+                        let value = args.get(next).map_or(&[][..], Vec::as_slice);
+                        next += 1;
+                        return self
+                            .math(&String::from_utf8_lossy(value))
+                            .map(|v| v.integer());
+                    }
+                    let start = *i;
+                    while fmt.get(*i).is_some_and(u8::is_ascii_digit) {
+                        *i += 1;
+                    }
+                    Ok(std::str::from_utf8(&fmt[start..*i])
+                        .unwrap()
+                        .parse()
+                        .unwrap_or(0))
+                };
+                let width = size(&mut i)?;
+                let precision = if fmt.get(i) == Some(&b'.') {
+                    i += 1;
+                    usize::try_from(size(&mut i)?).ok()
+                } else {
+                    None
+                };
+                if width.unsigned_abs() > 1_000_000 || precision.is_some_and(|p| p > 1_000_000) {
+                    return Err(Fault::error("format width or precision too large"));
+                }
+                let spec = *fmt
+                    .get(i)
+                    .ok_or_else(|| Fault::error("incomplete format"))?;
+                i += 1;
+                let arg = args.get(next).map_or(&[][..], Vec::as_slice);
+                next += 1;
+                let mut stop = false;
+                let mut text = match spec {
+                    b's' => arg[..precision.unwrap_or(arg.len()).min(arg.len())].into(),
+                    b'q' => expansion::quote_bytes(arg),
+                    b'b' => {
+                        let mut out = vec![];
+                        stop = escapes(arg, &mut out, false);
+                        out
+                    }
+                    b'c' => vec![arg.first().copied().unwrap_or(0)],
+                    b'n' => {
+                        self.assign(
+                            &String::from_utf8_lossy(arg),
+                            Data::Scalar((out.len() - begin).to_string().into_bytes()),
+                            false,
+                            fds,
+                        )?;
+                        continue;
+                    }
+                    b'd' | b'i' | b'u' | b'o' | b'X' | b'x' | b'f' | b'F' | b'e' | b'E' | b'g'
+                    | b'G' => {
+                        let n = if arg.first().is_some_and(|&b| matches!(b, b'\'' | b'"')) {
+                            crate::arithmetic::Number::Int(i64::from(*arg.get(1).unwrap_or(&0)))
+                        } else {
+                            self.math(&String::from_utf8_lossy(arg))?
+                        };
+                        let d = n.integer();
+                        let f = n.float();
+                        let p = precision.unwrap_or(6);
+                        let mut s = match spec {
+                            b'd' | b'i' => d.to_string(),
+                            b'u' => (d as u64).to_string(),
+                            b'o' => format!("{d:o}"),
+                            b'x' => format!("{d:x}"),
+                            b'X' => format!("{d:X}"),
+                            b'g' | b'G' => f.to_string(),
+                            b'f' | b'F' => format!("{f:.p$}"),
+                            _ => {
+                                let s = format!("{f:.p$e}");
+                                if let Some((m, e)) = s.split_once('e') {
+                                    format!(
+                                        "{m}{}{:+03}",
+                                        spec as char,
+                                        e.parse::<i32>().unwrap_or(0)
+                                    )
+                                } else {
+                                    s
+                                }
+                            }
+                        };
+                        if flags.contains(&b'#') && d != 0 {
+                            match spec {
+                                b'x' => s.insert_str(0, "0x"),
+                                b'X' => s.insert_str(0, "0X"),
+                                b'o' => s.insert(0, '0'),
+                                _ => {}
+                            }
+                        }
+                        if !s.starts_with('-') && b"difFeEgG".contains(&spec) {
+                            if flags.contains(&b'+') {
+                                s.insert(0, '+');
+                            } else if flags.contains(&b' ') {
+                                s.insert(0, ' ');
+                            }
+                        }
+                        s.into_bytes()
+                    }
+                    _ => {
+                        return Err(Fault::error(format!(
+                            "%{}: invalid directive",
+                            spec as char
+                        )));
+                    }
+                };
+                let padding = (width.unsigned_abs() as usize).saturating_sub(text.len());
+                if width < 0 || flags.contains(&b'-') {
+                    text.resize(text.len() + padding, b' ');
+                } else if flags.contains(&b'0') && b"diuoxXfFeEgG".contains(&spec) {
+                    let at = usize::from(text.starts_with(b"-") || text.starts_with(b"+"));
+                    text.splice(at..at, std::iter::repeat_n(b'0', padding));
+                } else {
+                    out.extend(std::iter::repeat_n(b' ', padding));
+                }
+                out.extend(text);
+                if stop {
+                    return Ok(out);
+                }
+            }
+            if next == offset || next >= args.len() {
+                break;
+            }
+            offset = next;
+        }
+        Ok(out)
+    }
 }
