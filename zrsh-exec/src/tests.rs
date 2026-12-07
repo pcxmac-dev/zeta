@@ -15,7 +15,13 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let script = zrsh_parse::parse(source).unwrap();
-    let status = run(&script, source, "zsh", cwd.to_owned(), &fds, &[]);
+    let status = run(
+        &script,
+        source,
+        "zsh",
+        new_runtime("zsh", cwd.to_owned(), &[]),
+        &fds,
+    );
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();

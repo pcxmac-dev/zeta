@@ -68,6 +68,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -105,7 +111,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
+ "unicode-width",
  "windows-sys",
+ "xtask",
  "zrsh-lex",
  "zrsh-parse",
 ]

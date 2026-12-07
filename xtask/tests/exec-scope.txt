@@ -355,3 +355,10 @@ Regression test for history references in command substitution
 Modifiers :h and :t with arguments
 Modifier :P
 Lines ending in backslash saved and restored to history
+
+[X03zlebindkey.ztst]
+bindkey output
+creating keymaps from existing keymaps
+deleting keymaps
+in multibyte mode all bytes with bit 7 set start self-insert
+delete all keymaps after expanding keymapnamtab

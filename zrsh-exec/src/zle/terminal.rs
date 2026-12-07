@@ -1,0 +1,63 @@
+//! The editor consumes a timed byte stream. Xiu can supply the same interface.
+use std::{io, time::Duration};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Byte(u8),
+    Timeout,
+    Resize,
+    Eof,
+}
+
+pub trait Terminal {
+    fn enter(&mut self) -> io::Result<()>;
+    fn restore(&mut self) -> io::Result<()>;
+    fn size(&self) -> io::Result<(usize, usize)>;
+    fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input>;
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+}
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::Console;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::Console;
+
+impl Terminal for Console {
+    fn enter(&mut self) -> io::Result<()> {
+        self.raw()?;
+        self.write(b"\x1b[?2004h")
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        if self.saved.is_none() {
+            return Ok(());
+        }
+        let paste = self.write(b"\x1b[?2004l");
+        self.cooked().and(paste)
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        self.dimensions()
+    }
+    fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
+        self.input(timeout)
+    }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        if self.output.is_some() {
+            return self.tty_write(bytes);
+        }
+        let mut output = io::stderr().lock();
+        output.write_all(bytes)?;
+        output.flush()
+    }
+}
+impl Drop for Console {
+    fn drop(&mut self) {
+        if self.saved.is_some() {
+            let _ = self.restore();
+        }
+    }
+}

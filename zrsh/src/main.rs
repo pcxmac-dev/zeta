@@ -12,8 +12,10 @@ fn run(
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
     let mut check = false;
+    let mut command = false;
     let mut dump = false;
     let mut interactive = false;
+    let mut rcs = true;
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
@@ -23,14 +25,20 @@ fn run(
             Some(s)
                 if s.starts_with('-')
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"fisg".contains(&b)) =>
+                    && s[1..].bytes().all(|b| b"cfgins".contains(&b)) =>
             {
                 interactive |= s.contains('i');
+                rcs &= !s.contains('f');
                 ignore_space |= s.contains('g');
+                check |= s.contains('n');
+                command = s.contains('c');
             }
             _ => break,
         }
         args = tail;
+        if command {
+            break;
+        }
     }
     let usage = || {
         (
@@ -39,12 +47,18 @@ fn run(
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
-    if args.is_empty() && (interactive || io::stdin().is_terminal()) && !(check || dump) {
-        let mut session = zrsh_exec::Interactive::new(ignore_space).map_err(io_error)?;
+    if !command && args.is_empty() && (interactive || io::stdin().is_terminal()) && !(check || dump)
+    {
+        let mut session = zrsh_exec::Interactive::start(ignore_space, rcs).map_err(io_error)?;
+        if io::stdin().is_terminal() {
+            let edited = session.edit(&mut zrsh_exec::zle::Console::default());
+            let closed = session.close();
+            return edited.and(closed).map_err(io_error);
+        }
         // Reading ahead here would steal data from a following shell read or child.
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
-        loop {
+        while !session.exited() {
             let count = reader.read_until(b'\n', &mut buffer).map_err(io_error)?;
             if count == 0 && buffer.is_empty() {
                 break;
@@ -77,20 +91,20 @@ fn run(
         }
         return session.close().map_err(io_error);
     }
-    let (name, bytes, positional) = match args {
-        [flag, source, rest @ ..] if flag == "-c" => (
+    let (name, bytes, positional) = match (command, args) {
+        (true, [source, rest @ ..]) => (
             rest.first()
                 .map_or_else(|| "zsh".into(), |s| s.to_string_lossy()),
             source.as_encoded_bytes().to_vec(),
             rest.get(1..).unwrap_or_default(),
         ),
-        [] => {
+        (false, []) => {
             let mut bytes = vec![];
             stdin.read_to_end(&mut bytes).map_err(io_error)?;
             ("zsh".into(), bytes, &[][..])
         }
-        [flag] if flag == "-c" => return Err(usage()),
-        [file, rest @ ..] => {
+        (true, []) => return Err(usage()),
+        (false, [file, rest @ ..]) => {
             let name = file.to_string_lossy();
             let bytes = fs::read(file)
                 .map_err(|_| (127, format!("zrsh: can't open input file: {name}")))?;
@@ -114,7 +128,7 @@ fn run(
         Ok(0)
     } else {
         Ok(
-            zrsh_exec::execute_with_args(&ast, &source, &name, positional)
+            zrsh_exec::execute_cli(&ast, &source, &name, positional, rcs, interactive)
                 .map_err(io_error)?
                 .last,
         )
@@ -156,6 +170,7 @@ mod tests {
             (1, "zsh: unmatched '".into())
         );
         assert_eq!(check(&["-n", "-c"], b"").unwrap_err().0, 2);
+        assert_eq!(check(&["-finc", "echo )"], b"").unwrap_err().0, 1);
     }
     #[test]
     fn compares_cooked_delimiters_to_the_original_body_bytes() {

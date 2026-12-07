@@ -19,6 +19,12 @@ pub(super) struct Flags {
     approximate: bool,
 }
 impl Flags {
+    pub fn search(sensitive: bool) -> Self {
+        Self {
+            case: if sensitive { Case::Exact } else { Case::Lower },
+            ..Default::default()
+        }
+    }
     pub fn filename() -> Self {
         Self {
             case: if cfg!(windows) {
@@ -52,6 +58,7 @@ enum Atom {
 }
 enum Node {
     Atom(Atom, Flags),
+    DecimalRange(u64, Option<u64>),
     Star,
     Sequence(Vec<Node>),
     Alternatives(Vec<Node>),
@@ -168,6 +175,17 @@ impl Parser {
                     Node::Star
                 }
                 '?' => Node::Atom(Atom::Any, *flags),
+                '<' if self.peek().is_some_and(|c| c == '-' || c.is_ascii_digit()) => {
+                    let low = self.decimal();
+                    if !self.eat('-') {
+                        return None;
+                    }
+                    let high = self.decimal();
+                    if !self.eat('>') {
+                        return None;
+                    }
+                    Node::DecimalRange(low.unwrap_or(0), high)
+                }
                 '[' => Node::Atom(self.class()?, *flags),
                 '#' if self.extended => return None,
                 '\\' => Node::Atom(Atom::Literal(self.take().unwrap_or('\\')), *flags),
@@ -183,6 +201,19 @@ impl Parser {
     fn class_char(&mut self) -> Option<char> {
         let c = self.take()?;
         if c == '\\' { self.take() } else { Some(c) }
+    }
+    fn decimal(&mut self) -> Option<u64> {
+        let mut value: Option<u64> = None;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
+            value = Some(
+                value
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(u64::from(digit)),
+            );
+            self.at += 1;
+        }
+        value
     }
     fn class(&mut self) -> Option<Atom> {
         let negated = self.eat('^') || self.eat('!');
@@ -290,6 +321,24 @@ impl Node {
         let initial_dot = s.protect_dot && s.pos == 0;
         match self {
             Self::Star | Self::Not(_) if initial_dot => vec![],
+            Self::DecimalRange(low, high) => {
+                let mut value = 0u64;
+                let mut out = vec![];
+                if !s.pending {
+                    for (offset, c) in input[s.pos..].iter().enumerate() {
+                        let Some(digit) = c.to_digit(10) else { break };
+                        value = value.saturating_mul(10).saturating_add(u64::from(digit));
+                        if high.is_some_and(|hi| value > hi) {
+                            break;
+                        }
+                        if value >= *low {
+                            out.push(s.at(s.pos + offset + 1));
+                        }
+                    }
+                }
+                out.reverse();
+                out
+            }
             Self::Atom(atom, _) if initial_dot && !matches!(atom, Atom::Literal('.')) => vec![],
             Self::Atom(atom, flags) => {
                 let pos = s.pos;
@@ -521,6 +570,10 @@ impl Pattern {
     }
     pub fn matches(&self, input: &[u8]) -> bool {
         self.filename_match(input, false, false).is_some()
+    }
+    pub fn prefix_end(&self, input: &[char], start: usize) -> Option<usize> {
+        self.matched(input, start, End::Longest, false, false)
+            .map(|state| state.pos)
     }
 }
 

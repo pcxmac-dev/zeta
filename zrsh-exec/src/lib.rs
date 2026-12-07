@@ -16,6 +16,7 @@ mod redirect;
 #[cfg(test)]
 mod tests;
 mod word;
+pub mod zle;
 
 use params::{Data, Parameter, Saved};
 use platform::Descriptors;
@@ -112,6 +113,10 @@ struct Function {
 
 #[derive(Clone)]
 struct Runtime {
+    keymaps: zle::Keymaps,
+    widgets: BTreeMap<String, Vec<u8>>,
+    editor: Option<Box<zle::Editor>>,
+    buffer_stack: Vec<(String, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
     functions: HashMap<Vec<u8>, Function>,
@@ -167,16 +172,48 @@ pub fn execute_with_args(
 ) -> io::Result<Status> {
     let cwd = env::current_dir()?;
     let fds = platform::inherited()?;
-    Ok(run(script, source, name, cwd, &fds, args))
+    Ok(run(
+        script,
+        source,
+        name,
+        new_runtime(name, cwd, args),
+        &fds,
+    ))
 }
 
+/// CLI startup shares the same state as the command or script it precedes.
+pub fn execute_cli(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+    args: &[std::ffi::OsString],
+    rcs: bool,
+    interactive: bool,
+) -> io::Result<Status> {
+    let fds = platform::inherited()?;
+    let (src, encoding) = source.source();
+    let mut shell = Shell {
+        script,
+        source: src,
+        encoding,
+        name,
+        state: new_runtime(name, env::current_dir()?, args),
+    };
+    if !rcs {
+        shell.options.insert("norcs".into());
+    }
+    if interactive {
+        shell.options.insert("interactive".into());
+    }
+    shell.startup(&fds)?;
+    Ok(run(script, source, name, shell.state, &fds))
+}
 fn run(
     script: &Script<'_>,
     source: &(impl ParseSource + ?Sized),
     name: &str,
-    cwd: PathBuf,
+    state: Runtime,
     fds: &Descriptors,
-    args: &[std::ffi::OsString],
 ) -> Status {
     let (source, encoding) = source.source();
     let mut shell = Shell {
@@ -184,9 +221,13 @@ fn run(
         source,
         encoding,
         name,
-        state: new_runtime(name, cwd, args),
+        state,
     };
-    let last = shell.list(&script.list, fds);
+    let last = if shell.jump == Some(Jump::Exit) {
+        shell.last
+    } else {
+        shell.list(&script.list, fds)
+    };
     Status {
         last,
         pipeline: shell.state.pipeline,
@@ -210,6 +251,10 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     }
     environment.set("PWD", cwd.as_os_str());
     Runtime {
+        keymaps: zle::Keymaps::default(),
+        widgets: BTreeMap::new(),
+        editor: None,
+        buffer_stack: vec![],
         history: history::History::default(),
         history_stack: vec![],
         active_event: None,
@@ -254,6 +299,36 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
 }
 
 impl<'a> Shell<'a> {
+    fn startup(&mut self, fds: &Descriptors) -> io::Result<()> {
+        for file in [".zshenv", ".zshrc"] {
+            if self.options.contains("norcs")
+                || self.jump == Some(Jump::Exit)
+                || file == ".zshrc" && !self.options.contains("interactive")
+            {
+                break;
+            }
+            let Some(dir) = self.get("ZDOTDIR").or_else(|| self.get("HOME")) else {
+                continue;
+            };
+            let dir = dir.scalar();
+            let path = self
+                .cwd
+                .join(word::native(&dir).map_err(|e| io::Error::other(e.message))?)
+                .join(file);
+            let source = match std::fs::read(&path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if let Err(f) = self.evaluate(&source, &path.to_string_lossy(), fds, None) {
+                self.report(f, fds, None);
+            }
+            if self.jump != Some(Jump::Exit) {
+                self.jump = None;
+            }
+        }
+        Ok(())
+    }
     fn evaluate(
         &mut self,
         bytes: &[u8],

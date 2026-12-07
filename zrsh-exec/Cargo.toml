@@ -13,6 +13,10 @@ zrsh-lex = { path = "../zrsh-lex" }
 zrsh-parse = { path = "../zrsh-parse" }
 tempfile = { version = "3", default-features = false }
 libc = "0.2"
+unicode-width = "0.2"
+
+[dev-dependencies]
+xtask = { path = "../xtask" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_Security"] }

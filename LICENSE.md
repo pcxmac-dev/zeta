@@ -54,7 +54,7 @@ zsh files under the GPL (some shell functions; their headers say so) are never f
 
 ### Individual source notice
 
-The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c, Src/math.c, Src/hist.c and Src/glob.c.
+The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c, Src/math.c, Src/hist.c, Src/glob.c and the ZLE files named in docs/T65.md.
 
 ~~~
 Copyright (c) 1992-1997 Paul Falstad
@@ -76,6 +76,34 @@ Paul Falstad and the Zsh Development Group specifically disclaim any
 warranties, including, but not limited to, the implied warranties of
 merchantability and fitness for a particular purpose.  The software
 provided hereunder is on an "as is" basis, and Paul Falstad and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+~~~
+
+### Vi text objects
+
+The following notice applies to the word selections following Src/Zle/textobjects.c.
+
+~~~
+Copyright (c) 2014 Oliver Kiddle
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Oliver Kiddle or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Oliver Kiddle and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Oliver Kiddle and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Oliver Kiddle and the
 Zsh Development Group have no obligation to provide maintenance,
 support, updates, enhancements, or modifications.
 ~~~

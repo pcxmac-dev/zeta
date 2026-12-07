@@ -52,6 +52,29 @@ fn main() -> io::Result<()> {
                 fs::remove_file(name)?;
             }
         }
+        // X03 needs a BRE made of two literal strings separated by .* .
+        Some("grep") if args.len() == 1 => {
+            let (prefix, suffix) = args[0]
+                .split_once(".*")
+                .ok_or_else(|| io::Error::other("expected two literals separated by .*"))?;
+            let prefix = prefix.replace(r"\\", r"\");
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input)?;
+            let mut out = io::stdout().lock();
+            let mut found = false;
+            for line in input.split_inclusive('\n') {
+                if line
+                    .split_once(&prefix)
+                    .is_some_and(|(_, rest)| rest.contains(suffix))
+                {
+                    out.write_all(line.as_bytes())?;
+                    found = true;
+                }
+            }
+            if !found {
+                std::process::exit(1);
+            }
+        }
         Some("sed") if args.len() == 1 => {
             let fields: Vec<_> = args[0].split('/').collect();
             let ["s", from, to, flags] = fields[..] else {

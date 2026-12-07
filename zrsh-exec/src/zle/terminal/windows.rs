@@ -1,0 +1,188 @@
+#![allow(unsafe_code)]
+use super::*;
+use std::{collections::VecDeque, mem::MaybeUninit, os::windows::io::AsRawHandle, time::Instant};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{
+        Console::*,
+        Threading::{INFINITE, WaitForSingleObject},
+    },
+};
+
+#[derive(Default)]
+pub struct Console {
+    pub(super) saved: Option<(u32, u32)>,
+    pub(super) output: Option<std::fs::File>,
+    pending: VecDeque<u8>,
+    surrogate: Option<u16>,
+}
+fn handle(which: STD_HANDLE) -> HANDLE {
+    unsafe { GetStdHandle(which) }
+}
+fn check(ret: i32) -> io::Result<()> {
+    if ret == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+impl Console {
+    fn output_handle(&self) -> HANDLE {
+        self.output
+            .as_ref()
+            .map_or_else(|| handle(STD_ERROR_HANDLE), AsRawHandle::as_raw_handle)
+    }
+    pub(super) fn tty_write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let units: Vec<_> = String::from_utf8_lossy(bytes).encode_utf16().collect();
+        let mut units = units.as_slice();
+        while !units.is_empty() {
+            let mut n = 0;
+            unsafe {
+                check(WriteConsoleW(
+                    self.output_handle(),
+                    units.as_ptr(),
+                    units.len().min(32768) as u32,
+                    &mut n,
+                    std::ptr::null(),
+                ))?;
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            units = &units[n as usize..];
+        }
+        Ok(())
+    }
+    pub(super) fn raw(&mut self) -> io::Result<()> {
+        use std::io::IsTerminal;
+        if !io::stderr().is_terminal() && self.output.is_none() {
+            self.output = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("CONOUT$")?,
+            );
+        }
+        let input = handle(STD_INPUT_HANDLE);
+        let output = self.output_handle();
+        let (mut im, mut om) = (0, 0);
+        unsafe {
+            check(GetConsoleMode(input, &mut im))?;
+            check(GetConsoleMode(output, &mut om))?;
+            check(SetConsoleMode(
+                output,
+                om | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            ))?;
+            self.saved = Some((im, om));
+            check(SetConsoleMode(
+                input,
+                (im & !(ENABLE_LINE_INPUT
+                    | ENABLE_ECHO_INPUT
+                    | ENABLE_PROCESSED_INPUT
+                    | ENABLE_QUICK_EDIT_MODE
+                    | ENABLE_MOUSE_INPUT))
+                    | ENABLE_EXTENDED_FLAGS
+                    | ENABLE_WINDOW_INPUT
+                    | ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ))
+        }
+    }
+    pub(super) fn cooked(&mut self) -> io::Result<()> {
+        if let Some((im, om)) = self.saved {
+            let input = unsafe { check(SetConsoleMode(handle(STD_INPUT_HANDLE), im)) };
+            let output = unsafe { check(SetConsoleMode(self.output_handle(), om)) };
+            input.and(output)?;
+            self.saved = None;
+        }
+        Ok(())
+    }
+    pub(super) fn dimensions(&self) -> io::Result<(usize, usize)> {
+        let mut info = MaybeUninit::uninit();
+        let r = unsafe {
+            check(GetConsoleScreenBufferInfo(
+                self.output_handle(),
+                info.as_mut_ptr(),
+            ))?;
+            info.assume_init().srWindow
+        };
+        Ok((
+            (r.Right - r.Left + 1) as usize,
+            (r.Bottom - r.Top + 1) as usize,
+        ))
+    }
+    pub(super) fn input(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
+        let input = handle(STD_INPUT_HANDLE);
+        let start = Instant::now();
+        loop {
+            if let Some(b) = self.pending.pop_front() {
+                return Ok(Input::Byte(b));
+            }
+            let ms = timeout.map_or(INFINITE, |d| {
+                d.saturating_sub(start.elapsed())
+                    .as_millis()
+                    .min(u128::from(INFINITE - 1)) as u32
+            });
+            match unsafe { WaitForSingleObject(input, ms) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return Ok(Input::Timeout),
+                _ => return Err(io::Error::last_os_error()),
+            }
+            let mut rec = MaybeUninit::<INPUT_RECORD>::uninit();
+            let mut count = 0;
+            let event = unsafe {
+                check(ReadConsoleInputW(input, rec.as_mut_ptr(), 1, &mut count))?;
+                if count == 0 {
+                    return Ok(Input::Eof);
+                }
+                rec.assume_init()
+            };
+            if event.EventType as u32 == WINDOW_BUFFER_SIZE_EVENT {
+                return Ok(Input::Resize);
+            }
+            if event.EventType as u32 != KEY_EVENT {
+                continue;
+            }
+            let key = unsafe { event.Event.KeyEvent };
+            if key.bKeyDown == 0 {
+                continue;
+            }
+            let unit = unsafe { key.uChar.UnicodeChar };
+            if unit == 0 {
+                let bytes: &[u8] = match key.wVirtualKeyCode {
+                    0x25 => b"\x1b[D",
+                    0x26 => b"\x1b[A",
+                    0x27 => b"\x1b[C",
+                    0x28 => b"\x1b[B",
+                    0x24 => b"\x1b[H",
+                    0x23 => b"\x1b[F",
+                    0x2e => b"\x1b[3~",
+                    0x20 if key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)
+                        != 0 =>
+                    {
+                        b"\0"
+                    }
+                    _ => continue,
+                };
+                for _ in 0..key.wRepeatCount.max(1) {
+                    self.pending.extend(bytes);
+                }
+                continue;
+            }
+            if (0xd800..=0xdbff).contains(&unit) {
+                self.surrogate = Some(unit);
+                continue;
+            }
+            let units = self.surrogate.take().into_iter().chain(Some(unit));
+            for c in char::decode_utf16(units) {
+                let mut buf = [0; 4];
+                let bytes = c
+                    .unwrap_or(char::REPLACEMENT_CHARACTER)
+                    .encode_utf8(&mut buf)
+                    .as_bytes();
+                for _ in 0..key.wRepeatCount.max(1) {
+                    self.pending.extend(bytes);
+                }
+            }
+        }
+    }
+}

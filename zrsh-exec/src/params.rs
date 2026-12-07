@@ -107,6 +107,14 @@ pub(crate) fn identifier(name: &str) -> bool {
 
 impl Shell<'_> {
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
+        if let Some(editor) = &self.editor {
+            if let Some(p) = editor.parameter(name) {
+                return Some(p.data);
+            }
+            if name == "NUMERIC" {
+                return None;
+            }
+        }
         let scalar = match name {
             "?" | "status" => self.last.to_string(),
             "#" | "ARGC" => self.positional.len().to_string(),
@@ -151,6 +159,20 @@ impl Shell<'_> {
                 (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
             }
             "LINENO" => self.line.to_string(),
+            "KEYTIMEOUT" | "WORDCHARS" | "PS1" | "PS2" | "RPS1"
+                if self.options.contains("interactive")
+                    && !self.variables.contains_key(name)
+                    && self.environment.get(name).is_none() =>
+            {
+                match name {
+                    "KEYTIMEOUT" => "40",
+                    "WORDCHARS" => "*?_-.[]~=/&;!#$%^(){}<>",
+                    "PS1" => "%m%# ",
+                    "PS2" => "> ",
+                    _ => "",
+                }
+                .into()
+            }
             "SECONDS" => self
                 .seconds_offset
                 .wrapping_add(self.seconds.elapsed().as_secs() as i64)
@@ -226,6 +248,12 @@ impl Shell<'_> {
     }
 
     pub fn store_param(&mut self, name: &str, param: Parameter) -> Result<()> {
+        let state = &mut self.state;
+        if let Some(editor) = &mut state.editor
+            && let Some(result) = editor.set(name, &param.data, &state.history)
+        {
+            return result;
+        }
         if param.exported && matches!(param.data, Data::Scalar(_)) {
             let bytes = param.data.clone().scalar();
             if bytes.contains(&0) {
@@ -239,6 +267,17 @@ impl Shell<'_> {
         Ok(())
     }
     pub fn current(&self, name: &str) -> Parameter {
+        if let Some(editor) = &self.editor {
+            if let Some(p) = editor.parameter(name) {
+                return p;
+            }
+            if name == "NUMERIC" {
+                return Parameter {
+                    number: Numeric::Integer(10),
+                    ..Default::default()
+                };
+            }
+        }
         self.variables.get(name).cloned().unwrap_or_else(|| {
             let env = self.environment.get(name);
             Parameter {

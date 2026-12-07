@@ -203,6 +203,7 @@ impl Shell<'_> {
         let mut pattern = None;
         let mut destination = None;
         let mut history = false;
+        let mut editor_stack = false;
         if name == "printf" {
             if let [flag, key, rest @ ..] = args
                 && flag == b"-v"
@@ -237,6 +238,7 @@ impl Shell<'_> {
                         b'R' => mode.push(b'r'),
                         b'N' => nul = true,
                         b's' => history = true,
+                        b'z' => editor_stack = true,
                         b'o' => sort = true,
                         b'O' => {
                             sort = true;
@@ -371,12 +373,18 @@ impl Shell<'_> {
             if event == self.active_event {
                 self.active_event = None;
             }
-        } else if let Some(key) = destination {
+        } else if editor_stack || destination.is_some() {
             let mut v = bytes;
             if fmt.is_none() && !mode_no_newline && v.last() == Some(&b'\n') {
                 v.pop();
             }
-            self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
+            if editor_stack {
+                let line = String::from_utf8_lossy(&v).into_owned();
+                let cursor = line.chars().count();
+                self.buffer_stack.push((line, cursor));
+            } else if let Some(key) = destination {
+                self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
+            }
         } else if let Ok(mut out) = platform::file(fds, fd) {
             out.write_all(&bytes)?;
         }

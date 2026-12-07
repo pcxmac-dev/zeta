@@ -194,6 +194,8 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
     // ztst evaluates each test chunk. Recreate only its shell prerequisites
     // in the fresh directory, keeping line numbers relative to the test body.
     let mut setup = String::from(match suite {
+        "X03zlebindkey.ztst" if case.title == "deleting keymaps" => "bindkey -N testmap emacs;",
+        "X03zlebindkey.ztst" => "ZSH_TEST_LANG=C.UTF-8;",
         "D02glob.ztst" => "setopt extendedglob;",
         "D05array.ztst" => "foo=(a b c d e f g); arr=(foo bar baz);",
         "D06subscript.ztst" => concat!(
@@ -271,7 +273,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     let helper = bins.join(format!("exec-fixture{}", env::consts::EXE_SUFFIX));
     let utilities = tempdir()?;
     let path = if cfg!(windows) {
-        for name in ["rm", "cat", "sed", "touch", "mkdir"] {
+        for name in ["rm", "cat", "sed", "touch", "mkdir", "grep"] {
             fixture(&helper, name, utilities.path())?;
         }
         env::join_paths(
@@ -287,6 +289,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     for case in &cases {
         let working = tempdir()?;
         let mut port = Command::new(&zrsh);
+        port.arg("-f");
         port.env("PATH", &path)
             .env("LC_ALL", "C")
             .env("ZTST_zsh", &zrsh);

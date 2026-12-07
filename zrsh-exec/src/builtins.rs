@@ -30,6 +30,8 @@ const BUILTINS: &[&str] = &[
     "whence",
     "pwd",
     "fc",
+    "bindkey",
+    "zle",
     "history",
     "r",
     "cd",
@@ -64,6 +66,7 @@ pub(super) struct Prepared {
 
 fn option_key(name: &str) -> (&str, bool) {
     match name {
+        "rcs" => ("norcs", true),
         "nounset" | "nomatch" | "norcs" => (name, false),
         "unset" => ("nounset", true),
         s if s.starts_with("no") => (&s[2..], true),
@@ -475,6 +478,17 @@ impl Shell<'_> {
             (name, args)
         };
         Some((|| match name {
+            "bindkey" => self
+                .keymaps
+                .command(args, platform::file(fds, 1)?)
+                .map_err(|e| Fault {
+                    builtin: Some("bindkey"),
+                    ..e
+                }),
+            "zle" => self.zle_command(args, fds).map_err(|e| Fault {
+                builtin: Some("zle"),
+                ..e
+            }),
             "fc" | "history" | "r" => self.fc(name, args, fds).map_err(|e| Fault {
                 builtin: Some("fc"),
                 ..e
@@ -819,6 +833,7 @@ impl Shell<'_> {
                 | "sharehistory"
                 | "appendhistory"
                 | "interactivecomments"
+                | "overstrike"
         ) {
             return Err(Fault::error(format!("no such option: {name}")));
         }

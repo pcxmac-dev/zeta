@@ -12,8 +12,8 @@ pub enum InputResult {
     Exit,
 }
 pub struct Interactive {
-    shell: Shell<'static>,
-    fds: Descriptors,
+    pub(super) shell: Shell<'static>,
+    pub(super) fds: Descriptors,
 }
 static EMPTY: Script<'static> = Script {
     list: Vec::new(),
@@ -61,9 +61,32 @@ impl Shell<'_> {
 }
 impl Interactive {
     pub fn new(ignore_space: bool) -> io::Result<Self> {
-        Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)
+        Self::start(ignore_space, true)
     }
-    fn with_io(cwd: PathBuf, fds: Descriptors, ignore_space: bool) -> io::Result<Self> {
+    pub fn start(ignore_space: bool, rcs: bool) -> io::Result<Self> {
+        let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
+        if !rcs {
+            s.shell.options.insert("norcs".into());
+        }
+        let mode = s
+            .shell
+            .get("VISUAL")
+            .or_else(|| s.shell.get("EDITOR"))
+            .map(Data::scalar)
+            .unwrap_or_default();
+        if mode.windows(2).any(|v| v == b"vi") {
+            s.shell.keymaps.vi();
+        }
+        s.shell.startup(&s.fds)?;
+        s.shell
+            .history_settings()
+            .map_err(|e| io::Error::other(e.message))?;
+        if let Some(path) = s.shell.history.settings.file.clone() {
+            s.shell.history.read_file(&path, false)?;
+        }
+        Ok(s)
+    }
+    pub(super) fn with_io(cwd: PathBuf, fds: Descriptors, ignore_space: bool) -> io::Result<Self> {
         let mut shell = Shell {
             script: &EMPTY,
             source: "",
@@ -78,9 +101,6 @@ impl Interactive {
         shell
             .history_settings()
             .map_err(|e| io::Error::other(e.message))?;
-        if let Some(path) = shell.history.settings.file.clone() {
-            shell.history.read_file(&path, false)?;
-        }
         Ok(Self { shell, fds })
     }
     /// Independent handle at the same input offset used by read and child commands.
@@ -89,6 +109,9 @@ impl Interactive {
     }
     pub fn history(&self) -> &History {
         &self.shell.history
+    }
+    pub fn exited(&self) -> bool {
+        self.shell.jump == Some(Jump::Exit)
     }
     /// Submit the accumulated input, including physical newlines. On Continue,
     /// append the next physical line and resubmit. Recall returns editable bytes.

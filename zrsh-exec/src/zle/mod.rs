@@ -1,0 +1,571 @@
+//! ZLE read loop and widgets, following Src/Zle/zle_{main,thingy,params,hist}.c.
+//! Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+mod defaults;
+mod display;
+mod editor;
+mod input;
+mod keymap;
+mod terminal;
+#[cfg(test)]
+mod tests;
+mod undo;
+use crate::{Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, platform};
+use display::{Display, Prompt};
+pub(crate) use editor::Editor;
+use editor::{Memory, Outcome};
+use input::{Decoder, Key};
+use keymap::Binding;
+pub(crate) use keymap::Keymaps;
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
+pub use terminal::{Console, Input, Terminal};
+
+impl Shell<'_> {
+    fn setting(&mut self, name: &str, default: &str) -> String {
+        self.get(name).map_or_else(
+            || default.into(),
+            |d| String::from_utf8_lossy(&d.scalar()).into_owned(),
+        )
+    }
+    fn prompts(&mut self, continuation: bool, columns: usize) -> (String, String) {
+        let left = if continuation {
+            self.setting("PS2", "> ")
+        } else {
+            self.setting("PS1", "%m%# ")
+        };
+        let right = if continuation {
+            String::new()
+        } else {
+            self.setting("RPS1", "")
+        };
+        let home = self.setting("HOME", "");
+        let login = self.setting("USERNAME", "");
+        let user = self.setting("USER", &login);
+        let computer = self.setting("COMPUTERNAME", "");
+        let host = self.setting("HOST", &host_name(&computer));
+        let level = self.setting("SHLVL", "1").parse().unwrap_or(1);
+        let psvar = match self.get("psvar") {
+            Some(crate::Data::Array(a)) => a,
+            _ => vec![],
+        };
+        let prompt = Prompt {
+            cwd: &self.cwd.to_string_lossy(),
+            home: &home,
+            user: &user,
+            host: &host,
+            status: self.last,
+            ids: effective_ids(),
+            level,
+            psvar,
+            elapsed: self.seconds.elapsed().as_secs() as usize,
+            continuation,
+            columns,
+        };
+        (prompt.expand(&left), prompt.expand(&right))
+    }
+    pub(crate) fn zle_command(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let Some((name, args)) = args.split_first() else {
+            return Ok(i32::from(self.editor.is_none()));
+        };
+        match name.as_slice() {
+            b"-N" => {
+                let Some((name, rest)) = args.split_first() else {
+                    return Err(Fault::error("widget name required"));
+                };
+                if rest.len() > 1 || name.starts_with(b".") {
+                    return Err(Fault::error("invalid widget definition"));
+                }
+                self.widgets.insert(
+                    String::from_utf8_lossy(name).into_owned(),
+                    rest.first().unwrap_or(name).clone(),
+                );
+                Ok(0)
+            }
+            b"-l" | b"-L" => {
+                for (w, f) in &self.widgets {
+                    if name == b"-L" {
+                        writeln!(
+                            platform::file(fds, 1)?,
+                            "zle -N '{}' '{}'",
+                            w.replace('\'', "'\\''"),
+                            String::from_utf8_lossy(f).replace('\'', "'\\''")
+                        )?;
+                    } else {
+                        writeln!(platform::file(fds, 1)?, "{w}")?;
+                    }
+                }
+                Ok(0)
+            }
+            _ if self.editor.is_none() => Err(Fault::error(
+                "widgets can only be called when ZLE is active",
+            )),
+            b"-K" => {
+                let key = args
+                    .first()
+                    .ok_or_else(|| Fault::error("keymap name required"))?;
+                let key = String::from_utf8_lossy(key);
+                if self.keymaps.get(&key).is_none() {
+                    return Err(Fault::error("no such keymap"));
+                }
+                self.editor.as_mut().unwrap().map = key.into_owned();
+                Ok(0)
+            }
+            b"-R" => {
+                self.editor.as_mut().unwrap().redraw = true;
+                Ok(0)
+            }
+            b"-M" if args.len() == 1 => {
+                self.editor.as_mut().unwrap().message =
+                    String::from_utf8_lossy(&args[0]).into_owned();
+                Ok(0)
+            }
+            _ => self.invoke(
+                &String::from_utf8_lossy(name),
+                args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args),
+                fds,
+            ),
+        }
+    }
+    fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
+        let result = if let Some(f) = self.widgets.get(w).cloned() {
+            if let Some(def) = self.functions.get(&f).cloned() {
+                self.function_scope(Some(&f), args, |s| {
+                    s.evaluate(
+                        &def.definition,
+                        &String::from_utf8_lossy(&f),
+                        fds,
+                        Some(&def),
+                    )
+                })
+            } else {
+                Err(Fault::error(format!(
+                    "no such function: {}",
+                    String::from_utf8_lossy(&f)
+                )))
+            }
+        } else if matches!(w.trim_start_matches('.'), "magic-space" | "expand-history") {
+            let magic = w.ends_with("magic-space");
+            let comments = self.options.contains("interactivecomments");
+            let state = &mut self.state;
+            let editor = state.editor.as_mut().unwrap();
+            if magic {
+                editor.insert(" ");
+            }
+            let line: String = editor.line.text.iter().collect();
+            match state
+                .history
+                .expand_input(line.as_bytes(), false, &state.cwd, comments)
+            {
+                Ok(expansion) if expansion.changed => {
+                    let remaining = editor.line.text.len() - editor.line.cursor;
+                    editor.line.text = String::from_utf8_lossy(&expansion.line).chars().collect();
+                    editor.line.cursor = editor.line.text.len().saturating_sub(remaining);
+                    editor.line.mark = editor.line.mark.min(editor.line.text.len());
+                    Ok(0)
+                }
+                _ => Ok(i32::from(!magic)),
+            }
+        } else {
+            let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
+            let s = &mut self.state;
+            Ok(i32::from(!s.editor.as_mut().unwrap().builtin(
+                w.trim_start_matches('.'),
+                args,
+                &s.history,
+                &words,
+                s.options.contains("extendedglob"),
+            )))
+        };
+        self.editor.as_mut().unwrap().widget = previous;
+        result
+    }
+}
+fn host_name(fallback: &str) -> String {
+    #[cfg(unix)]
+    if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        return host.trim().into();
+    }
+    fallback.into()
+}
+#[allow(unsafe_code)]
+fn effective_ids() -> Option<(u32, u32)> {
+    #[cfg(unix)]
+    {
+        Some(unsafe { (libc::geteuid(), libc::getegid()) })
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+fn perform(
+    shell: &mut Shell<'_>,
+    fds: &Descriptors,
+    t: &mut impl Terminal,
+    decoder: &mut Decoder,
+    wait: Option<Duration>,
+) -> io::Result<()> {
+    let e = shell.editor.as_ref().unwrap();
+    if let Some(w) = e.pending.clone() {
+        if let Input::Byte(b) = decoder.raw(t, None)? {
+            let bytes = decoder.character(t, b, wait)?;
+            let c = String::from_utf8_lossy(&bytes)
+                .chars()
+                .next()
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let e = shell.editor.as_mut().unwrap();
+            let old = e.line.clone();
+            e.pending = None;
+            e.record_literal(&bytes);
+            let ok = e.literal(&w, c);
+            e.finish_change(ok);
+            if !ok {
+                t.write(b"\x07")?;
+            }
+            e.remember(old);
+            e.numeric = None;
+        } else {
+            shell.editor.as_mut().unwrap().result = Outcome::Eof;
+        }
+        return Ok(());
+    }
+    let local = if e.named.is_some() {
+        Some("command")
+    } else if e.search.is_some() {
+        Some("isearch")
+    } else if e.visual.is_some() {
+        Some("visual")
+    } else if e.operator.is_some() {
+        Some("viopp")
+    } else {
+        None
+    };
+    let maps = &shell.keymaps;
+    let base = maps
+        .get(if e.search.is_some() || e.named.is_some() {
+            "main"
+        } else {
+            &e.map
+        })
+        .or_else(|| maps.get(".safe"))
+        .unwrap();
+    let key = decoder.key(t, base, local.and_then(|s| maps.get(s)), wait)?;
+    let (keys, binding) = match key {
+        Key::Resize => return Ok(()),
+        Key::Eof => {
+            shell.editor.as_mut().unwrap().result = Outcome::Eof;
+            return Ok(());
+        }
+        Key::Bound(k, b) => (k, b),
+    };
+    let mut w = match binding {
+        Binding::Widget(w) => w,
+        Binding::String(s) => {
+            if !decoder.expand(&s) {
+                t.write(b"\x07")?;
+            }
+            return Ok(());
+        }
+    };
+    let e = shell.editor.as_mut().unwrap();
+    e.keys = keys;
+    e.message.clear();
+    if let Some(mut name) = e.named.take() {
+        match w.as_str() {
+            "accept-line" => {
+                w = name.clone();
+                e.last_named = name;
+            }
+            "send-break" => return Ok(()),
+            "backward-delete-char" => {
+                name.pop();
+                e.named = Some(name);
+                return Ok(());
+            }
+            _ => {
+                name.push_str(&String::from_utf8_lossy(&e.keys));
+                e.named = Some(name);
+                return Ok(());
+            }
+        }
+    } else if w == "execute-last-named-cmd" {
+        w = e.last_named.clone();
+    }
+    if let Some(search) = &mut e.search {
+        let mut repeat = false;
+        let failed = search.failed;
+        match w.as_str() {
+            "self-insert" | "magic-space" => {
+                search.query.push_str(&String::from_utf8_lossy(&e.keys))
+            }
+            "bracketed-paste" => search.query.push_str(&decoder.paste(t)?),
+            "quoted-insert" | "vi-quoted-insert" => {
+                if let Input::Byte(b) = decoder.raw(t, None)? {
+                    search
+                        .query
+                        .push_str(&String::from_utf8_lossy(&decoder.character(t, b, wait)?));
+                }
+            }
+            "backward-delete-char" | "vi-backward-delete-char" => {
+                if search.query.pop().is_none() {
+                    t.write(b"\x07")?;
+                }
+            }
+            "backward-kill-word" | "vi-backward-kill-word" => {
+                if search.query.is_empty() {
+                    t.write(b"\x07")?;
+                } else {
+                    let trimmed = search.query.trim_end();
+                    let stop = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                    search.query.truncate(stop);
+                }
+            }
+            "accept-line" | "vi-cmd-mode" if search.vi => {
+                let state = &mut shell.state;
+                if !state
+                    .editor
+                    .as_mut()
+                    .unwrap()
+                    .finish_vi_search(&state.history)
+                {
+                    t.write(b"\x07")?;
+                }
+                return Ok(());
+            }
+            "vi-repeat-search" | "vi-rev-repeat-search" => {
+                search.forward = search.original_direction != (w == "vi-rev-repeat-search");
+                repeat = true;
+            }
+            "history-incremental-search-forward"
+            | "history-incremental-search-backward"
+            | "history-incremental-pattern-search-forward"
+            | "history-incremental-pattern-search-backward" => {
+                let forward = w.ends_with("forward");
+                if search.forward != forward
+                    && let Some(range) = &search.matched
+                {
+                    search.forward = forward;
+                    e.line.cursor = if forward { range.end } else { range.start };
+                    return Ok(());
+                }
+                search.forward = forward;
+                if search.query.is_empty() {
+                    search.query = e.memory.last_search.clone();
+                }
+                repeat = true;
+            }
+            "send-break" => {
+                t.write(b"\x07")?;
+                e.line = search.origin.clone();
+                e.search = None;
+                return Ok(());
+            }
+            "accept-search" | "vi-cmd-mode" => {
+                if !search.query.is_empty() {
+                    e.memory.last_search = search.query.clone();
+                }
+                e.search = None;
+                return Ok(());
+            }
+            _ => {
+                if failed {
+                    t.write(b"\x07")?;
+                }
+                if !search.query.is_empty() {
+                    e.memory.last_search = search.query.clone();
+                }
+                e.search = None;
+            }
+        }
+        if e.search.is_some() {
+            if e.search.as_ref().is_some_and(|s| s.vi) {
+                return Ok(());
+            }
+            let s = &mut shell.state;
+            if !s.editor.as_mut().unwrap().search(&s.history, repeat) && !failed {
+                t.write(b"\x07")?;
+            }
+            return Ok(());
+        }
+    }
+    let repeat_change = w == "vi-repeat-change" && !shell.widgets.contains_key(&w);
+    let e = shell.editor.as_mut().unwrap();
+    // Raw input disables the terminal driver's interrupt character.
+    if e.keys == [3] && matches!(w.as_str(), "undefined-key" | "self-insert") {
+        w = "send-break".into();
+    }
+    if e.keys == [4]
+        && e.line.text.is_empty()
+        && matches!(w.as_str(), "list-choices" | "delete-char-or-list")
+    {
+        e.result = Outcome::Eof;
+        return Ok(());
+    }
+    let old = e.line.clone();
+    if repeat_change {
+        if let Some(keys) = e.repeat_change() {
+            decoder.push(&keys);
+        } else {
+            t.write(b"\x07")?;
+        }
+        return Ok(());
+    }
+    e.record_keys(&w);
+    let status = shell.last;
+    let pipeline = shell.pipeline.clone();
+    if w == "bracketed-paste" && !shell.widgets.contains_key(&w) {
+        let text = decoder.paste(t)?;
+        shell.editor.as_mut().unwrap().insert(&text);
+    } else {
+        let result = shell.invoke(&w, &[], fds);
+        let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
+        shell.editor.as_mut().unwrap().finish_change(code == 0);
+        if code != 0 {
+            t.write(b"\x07")?;
+        }
+    }
+    shell.last = status;
+    shell.pipeline = pipeline;
+    let e = shell.editor.as_mut().unwrap();
+    if !matches!(w.trim_start_matches('.'), "undo" | "redo" | "vi-cmd-mode") {
+        e.remember(old);
+    }
+    if !matches!(
+        w.as_str(),
+        "digit-argument" | "neg-argument" | "universal-argument"
+    ) && !(w == "vi-digit-or-beginning-of-line" && e.numeric.is_some())
+        && e.pending.is_none()
+    {
+        e.numeric = None;
+    }
+    e.last = w;
+    Ok(())
+}
+impl Interactive {
+    /// Run one interactive shell on the provided terminal; restore cooked modes
+    /// before submitting every command so child processes inherit normal input.
+    pub fn edit(&mut self, term: &mut impl Terminal) -> io::Result<()> {
+        let mut pre = String::new();
+        let mut initial = String::new();
+        let mut memory = Memory::default();
+        let mut decoder = Decoder::default();
+        while self.shell.jump != Some(Jump::Exit) {
+            let timeout = self
+                .shell
+                .setting("KEYTIMEOUT", "40")
+                .parse::<u32>()
+                .unwrap_or(40);
+            let wait = (timeout > 0).then(|| Duration::from_millis(u64::from(timeout) * 10));
+            let vi = self
+                .shell
+                .keymaps
+                .get("main")
+                .zip(self.shell.keymaps.get("viins"))
+                .is_some_and(|(a, b)| std::ptr::eq(a, b));
+            let number = memory
+                .next
+                .take()
+                .filter(|n| self.history().get(*n).is_some())
+                .unwrap_or(self.history().number + 1);
+            if let Some(entry) = self.history().get(number) {
+                initial = String::from_utf8_lossy(&entry.command).into_owned();
+            }
+            memory.stack.append(&mut self.shell.buffer_stack);
+            let mut stacked = None;
+            if initial.is_empty()
+                && pre.is_empty()
+                && let Some((text, at)) = memory.stack.pop()
+            {
+                initial = text;
+                stacked = Some(at);
+            }
+            let mut editor = Editor::new(
+                &initial,
+                &pre,
+                self.history().number + 1,
+                memory,
+                vi,
+                self.shell.options.contains("overstrike"),
+            );
+            if let Some(at) = stacked {
+                editor.line.cursor = at.min(editor.line.text.len());
+            }
+            editor.line.event = number;
+            self.shell.editor = Some(Box::new(editor));
+            let run = (|| {
+                term.enter()?;
+                let (left, right) = self.shell.prompts(!pre.is_empty(), term.size()?.0);
+                let mut display = Display::default();
+                loop {
+                    let e = self.shell.editor.as_mut().unwrap();
+                    if e.redraw {
+                        term.write(b"\x1b[2J\x1b[H")?;
+                        display = Display::default();
+                        e.redraw = false;
+                    }
+                    let status = if let Some(s) = &e.search {
+                        format!(
+                            "{}{}-i-search: {}",
+                            if s.failed { "failing " } else { "" },
+                            if s.forward { "fwd" } else { "bck" },
+                            s.query
+                        )
+                    } else if let Some(n) = &e.named {
+                        format!("execute: {n}")
+                    } else {
+                        e.message.clone()
+                    };
+                    display.draw(term, &left, &right, &e.line.text, e.line.cursor, &status)?;
+                    if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
+                        break;
+                    }
+                    perform(&mut self.shell, &self.fds, term, &mut decoder, wait)?;
+                }
+                display.finish(term)
+            })();
+            let restore = term.restore();
+            let e = *self.shell.editor.take().unwrap();
+            memory = e.memory;
+            run.and(restore)?;
+            initial.clear();
+            if self.shell.jump == Some(Jump::Exit) {
+                break;
+            }
+            match e.result {
+                Outcome::Interrupt => {
+                    self.shell.last = 130;
+                    pre.clear();
+                    continue;
+                }
+                Outcome::Eof if pre.is_empty() => break,
+                Outcome::Accept => {
+                    pre.extend(e.line.text);
+                    pre.push('\n');
+                }
+                _ => {}
+            }
+            match self.submit_with(pre.as_bytes(), e.result == Outcome::Eof, |s| {
+                term.write(s)?;
+                term.write(b"\r\n")
+            })? {
+                InputResult::Continue => continue,
+                InputResult::Exit => break,
+                InputResult::Recall(s) => initial = String::from_utf8_lossy(&s).into_owned(),
+                InputResult::Print(s) => {
+                    term.write(&s)?;
+                    term.write(b"\r\n")?;
+                }
+                InputResult::Complete => {}
+            }
+            pre.clear();
+            if e.result == Outcome::Eof {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
