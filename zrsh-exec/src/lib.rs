@@ -1,0 +1,514 @@
+// Follows zsh Src/exec.c (execlist, execpline, execpline2) and Src/jobs.c
+// (storepipestats). Paul Falstad's zsh notice applies; see LICENSE.md.
+mod output;
+mod platform;
+mod redirect;
+#[cfg(test)]
+mod tests;
+mod word;
+
+use platform::Descriptors;
+use redirect::{Connected, Direction, Redirections};
+use std::{
+    collections::HashMap,
+    env, fmt,
+    io::{self, Write},
+    path::PathBuf,
+    sync::Arc,
+    thread,
+};
+use zrsh_parse::ast::*;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    pub last: i32,
+    /// Stage statuses in source order, before applying a leading '!'.
+    pub pipeline: Vec<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    Exit,
+    Return,
+    Unsupported,
+}
+#[derive(Debug)]
+struct Fault {
+    code: i32,
+    message: String,
+    fatal: bool,
+}
+type Result<T> = std::result::Result<T, Fault>;
+impl Fault {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+            fatal: false,
+        }
+    }
+    fn unsupported(what: impl fmt::Display) -> Self {
+        Self {
+            fatal: true,
+            ..Self::error(format!("{what}: not yet supported"))
+        }
+    }
+    fn path(path: &str, e: io::Error) -> Self {
+        let msg = match e.kind() {
+            io::ErrorKind::NotFound => "no such file or directory".into(),
+            io::ErrorKind::PermissionDenied => "permission denied".into(),
+            _ => e.to_string(),
+        };
+        Self::error(format!("{msg}: {path}"))
+    }
+}
+impl From<io::Error> for Fault {
+    fn from(e: io::Error) -> Self {
+        Self::error(e.to_string())
+    }
+}
+
+#[derive(Clone)]
+struct Shell<'a> {
+    script: &'a Script<'a>,
+    source: &'a str,
+    name: &'a str,
+    cwd: PathBuf,
+    old_cwd: Option<PathBuf>,
+    functions: HashMap<String, &'a Command<'a>>,
+    variables: HashMap<String, String>,
+    last: i32,
+    pipeline: Vec<i32>,
+    jump: Option<Jump>,
+    depth: usize,
+    calls: usize,
+}
+
+pub fn execute(script: &Script<'_>, source: &str, name: &str) -> io::Result<Status> {
+    let cwd = env::current_dir()?;
+    let fds = platform::inherited()?;
+    Ok(run(script, source, name, cwd, &fds))
+}
+
+fn run(script: &Script<'_>, source: &str, name: &str, cwd: PathBuf, fds: &Descriptors) -> Status {
+    let mut shell = Shell {
+        script,
+        source,
+        name,
+        cwd,
+        old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+        functions: HashMap::new(),
+        variables: HashMap::new(),
+        last: 0,
+        pipeline: vec![0],
+        jump: None,
+        depth: 0,
+        calls: 0,
+    };
+    let last = shell.list(&script.list, fds);
+    Status {
+        last,
+        pipeline: shell.pipeline,
+    }
+}
+
+impl<'a> Shell<'a> {
+    fn report(&mut self, e: Fault, fds: &Descriptors, token: Option<&str>) -> i32 {
+        if let Ok(mut err) = platform::file(fds, 2) {
+            let line = token
+                .and_then(|word| {
+                    (word.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)
+                })
+                .and_then(|at| self.source.get(..at))
+                .map_or(1, |prefix| {
+                    1 + prefix.bytes().filter(|c| *c == b'\n').count()
+                });
+            let _ = writeln!(err, "{}:{line}: {}", self.name, e.message);
+        }
+        if e.fatal {
+            self.jump = Some(Jump::Unsupported);
+        }
+        e.code
+    }
+
+    fn list(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
+        self.depth += 1;
+        // The parser accepts deeply nested ASTs. Grow the evaluation stack in
+        // segments on demand; ordinary lists stay on the caller's thread.
+        let status = if self.depth.is_multiple_of(24) {
+            thread::scope(|scope| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, || self.list_items(list, fds))
+                    .map(|worker| worker.join().expect("shell evaluation panicked"))
+            })
+            .unwrap_or_else(|e| self.report(e.into(), fds, None))
+        } else {
+            self.list_items(list, fds)
+        };
+        self.depth -= 1;
+        self.last = status;
+        status
+    }
+
+    fn list_items(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
+        if list.is_empty() {
+            return 0;
+        }
+        for item in list {
+            if item.end != Terminator::Sync {
+                return self.report(Fault::unsupported("background jobs"), fds, None);
+            }
+            self.eval_pipeline(&item.first, fds);
+            for (op, pipe) in &item.rest {
+                if self.jump.is_some() {
+                    break;
+                }
+                if (self.last == 0) == (*op == Logic::And) {
+                    self.eval_pipeline(pipe, fds);
+                }
+            }
+            if self.jump.is_some() {
+                break;
+            }
+        }
+        self.last
+    }
+
+    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) {
+        let result = match (&pipe.prefix, pipe.commands.as_slice()) {
+            (Some(Prefix::Coproc), _) => Err(Fault::unsupported("coprocess")),
+            (_, []) => Ok(vec![0]),
+            (_, [cmd]) => Ok(vec![self.command(
+                cmd,
+                fds.clone(),
+                Connected::new(),
+                false,
+            )]),
+            _ => self.stages(pipe, fds),
+        };
+        self.pipeline = match result {
+            Ok(statuses) => statuses,
+            Err(e) => vec![self.report(e, fds, None)],
+        };
+        let last = *self.pipeline.last().unwrap();
+        self.last = if self.jump == Some(Jump::Unsupported) {
+            1
+        } else if pipe.prefix == Some(Prefix::Not) && self.jump.is_none() {
+            i32::from(last == 0)
+        } else {
+            last
+        };
+    }
+
+    fn stages(&mut self, pipe: &'a Pipeline<'a>, inherited: &Descriptors) -> Result<Vec<i32>> {
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut input = None;
+            let mut last = 0;
+            for (i, cmd) in pipe.commands.iter().enumerate() {
+                let mut fds = inherited.clone();
+                let mut connected = Connected::new();
+                if let Some(reader) = input.take() {
+                    fds.insert(0, Some(reader));
+                    connected.insert(0, Direction::Input);
+                }
+                if let Some(link) = pipe.pipes.get(i) {
+                    let (reader, writer) = platform::pipe()?;
+                    input = Some(Arc::new(reader));
+                    fds.insert(1, Some(Arc::new(writer)));
+                    connected.insert(1, Direction::Output);
+                    let mut child = self.clone();
+                    workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                        let code = child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
+                        (code, child.jump)
+                    })?);
+                } else {
+                    last = self.command(cmd, fds, connected, false);
+                }
+            }
+            let mut statuses = Vec::with_capacity(pipe.commands.len());
+            for worker in workers {
+                let (code, jump) = worker.join().expect("pipeline stage panicked");
+                if jump == Some(Jump::Unsupported) {
+                    self.jump = jump;
+                }
+                statuses.push(code);
+            }
+            statuses.push(last);
+            Ok(statuses)
+        })
+    }
+
+    fn command(
+        &mut self,
+        cmd: &'a Command<'a>,
+        fds: Descriptors,
+        connected: Connected,
+        pipe_err: bool,
+    ) -> i32 {
+        // Named functions save their redirections and open them at call time.
+        let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
+        let mut io = Redirections::new(fds, connected);
+        let result = (|| {
+            if !defining {
+                io.apply(self, &cmd.redirections)?;
+            }
+            if pipe_err {
+                io.fds.insert(2, io.fds.get(&1).cloned().flatten());
+            }
+            self.form(cmd, &io.fds)
+        })();
+        let token = match &cmd.form {
+            Form::Simple(parts) => parts.iter().find_map(|part| {
+                if let Part::Word(w) = part {
+                    Some(*w)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        let status = result.unwrap_or_else(|e| self.report(e, &io.fds, token));
+        match io.finish() {
+            Ok(()) => status,
+            Err(_) => 1,
+        }
+    }
+
+    fn form(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> Result<i32> {
+        match &cmd.form {
+            Form::Simple(parts) => self.simple(parts, fds),
+            Form::Group(body) => Ok(self.list(body, fds)),
+            Form::Subshell(body) => {
+                let mut child = self.clone();
+                let code = child.list(body, fds);
+                if child.jump == Some(Jump::Unsupported) {
+                    self.jump = child.jump;
+                }
+                Ok(code)
+            }
+            Form::If {
+                branches,
+                otherwise,
+            } => {
+                for (test, body) in branches {
+                    let code = self.list(test, fds);
+                    if self.jump.is_some() {
+                        return Ok(code);
+                    }
+                    if code == 0 {
+                        return Ok(self.list(body, fds));
+                    }
+                }
+                Ok(otherwise.as_ref().map_or(0, |body| self.list(body, fds)))
+            }
+            Form::While {
+                until,
+                condition,
+                body,
+            } => {
+                let mut result = 0;
+                loop {
+                    let code = self.list(condition, fds);
+                    if self.jump.is_some() {
+                        return Ok(code);
+                    }
+                    if (code == 0) == *until {
+                        break;
+                    }
+                    result = self.list(body, fds);
+                    if self.jump.is_some() {
+                        break;
+                    }
+                }
+                Ok(result)
+            }
+            Form::For {
+                header:
+                    Iteration::Words {
+                        names,
+                        words: Some(words),
+                    },
+                body,
+            } => {
+                let words = words
+                    .iter()
+                    .map(|w| word::literal(w, self.last))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut code = 0;
+                for values in words.chunks(names.len()) {
+                    for (i, name) in names.iter().enumerate() {
+                        self.variables
+                            .insert((*name).into(), values.get(i).cloned().unwrap_or_default());
+                    }
+                    code = self.list(body, fds);
+                    if self.jump.is_some() {
+                        break;
+                    }
+                }
+                Ok(code)
+            }
+            Form::Case { subject, arms } => {
+                let subject = word::literal(subject, self.last)?;
+                let mut fall_through = false;
+                let mut result = 0;
+                for arm in arms {
+                    let mut matches = fall_through;
+                    for pattern in &arm.patterns {
+                        if matches {
+                            break;
+                        }
+                        matches = word::literal(pattern, self.last)? == subject;
+                    }
+                    if matches {
+                        result = self.list(&arm.body, fds);
+                        if self.jump.is_some() || arm.action == CaseAction::Stop {
+                            break;
+                        }
+                        fall_through = arm.action == CaseAction::FallThrough;
+                    }
+                }
+                Ok(result)
+            }
+            Form::Function {
+                names,
+                arguments,
+                body,
+                traced,
+            } => {
+                if *traced {
+                    return Err(Fault::unsupported("traced functions"));
+                }
+                if names.is_empty() {
+                    for arg in arguments {
+                        word::literal(arg, self.last)?;
+                    }
+                    return self.call(body, fds);
+                }
+                for name in names {
+                    self.functions.insert(word::literal(name, self.last)?, cmd);
+                }
+                Ok(0)
+            }
+            other => Err(Fault::unsupported(match other {
+                Form::For { .. } => "non-literal for loop",
+                Form::Select { .. } => "select",
+                Form::Repeat { .. } => "repeat",
+                Form::Arithmetic(_) => "arithmetic",
+                Form::Test(_) => "[[",
+                Form::Always { .. } => "always",
+                Form::Time(_) => "time",
+                _ => unreachable!(),
+            })),
+        }
+    }
+
+    fn call(&mut self, body: &'a List<'a>, fds: &Descriptors) -> Result<i32> {
+        if self.calls >= 500 {
+            return Err(Fault::error("maximum nested function level reached"));
+        }
+        self.calls += 1;
+        let status = self.list(body, fds);
+        self.calls -= 1;
+        if self.jump == Some(Jump::Return) {
+            self.jump = None;
+        }
+        Ok(status)
+    }
+
+    fn simple(&mut self, parts: &[Part<'_>], fds: &Descriptors) -> Result<i32> {
+        let words = parts
+            .iter()
+            .map(|part| match part {
+                Part::Word(raw) => word::literal(raw, self.last),
+                Part::Assignment { .. } => Err(Fault::unsupported("assignment")),
+                Part::Precommand(p) => Err(Fault::unsupported(format!("precommand {p}"))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some((name, args)) = words.split_first() else {
+            // The default non-interactive NULLCMD copies the redirected stream.
+            io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
+            return Ok(0);
+        };
+        if let Some(&def) = self.functions.get(name) {
+            let Form::Function { body, .. } = &def.form else {
+                unreachable!()
+            };
+            let mut io = Redirections::new(fds.clone(), Connected::new());
+            let result = io
+                .apply(self, &def.redirections)
+                .and_then(|()| self.call(body, &io.fds))
+                .unwrap_or_else(|e| self.report(e, &io.fds, None));
+            io.finish()?;
+            return Ok(result);
+        }
+        match name.as_str() {
+            ":" | "true" => Ok(0),
+            "false" => Ok(1),
+            "echo" | "print" => {
+                let bytes = output::output(name, args)?;
+                if let Ok(mut out) = platform::file(fds, 1)
+                    && let Err(e) = out.write_all(&bytes)
+                {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(141);
+                    }
+                    return Err(e.into());
+                }
+                Ok(0)
+            }
+            "exit" | "return" => {
+                let code = match args {
+                    [] => self.last,
+                    [n] => n.parse::<i64>().map_err(|_| {
+                        Fault::unsupported(format!("{name} arithmetic argument {n}"))
+                    })? as u8 as i32,
+                    _ => return Err(Fault::error(format!("{name}: too many arguments"))),
+                };
+                self.jump = Some(if name == "exit" {
+                    Jump::Exit
+                } else {
+                    Jump::Return
+                });
+                Ok(code)
+            }
+            "cd" => {
+                let path = match args {
+                    [] => env::var_os("HOME")
+                        .or_else(|| env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                        .ok_or_else(|| Fault::error("cd: HOME not set"))?,
+                    [s] if s == "-" => self
+                        .old_cwd
+                        .clone()
+                        .ok_or_else(|| Fault::error("cd: OLDPWD not set"))?,
+                    [s] => self.cwd.join(s),
+                    _ => return Err(Fault::error("cd: too many arguments")),
+                };
+                let path = path
+                    .canonicalize()
+                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                if !path.is_dir() {
+                    return Err(Fault::error(format!("not a directory: {}", path.display())));
+                }
+                self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
+                Ok(0)
+            }
+            "jobs" | "fg" | "bg" => Err(Fault::unsupported(name)),
+            _ => {
+                let child = platform::spawn(name, args, &self.cwd, fds).map_err(|e| {
+                    let (code, message) = if e.kind() == io::ErrorKind::NotFound {
+                        (127, format!("command not found: {name}"))
+                    } else {
+                        (126, Fault::path(name, e).message)
+                    };
+                    Fault {
+                        code,
+                        ..Fault::error(message)
+                    }
+                })?;
+                Ok(child.wait()?)
+            }
+        }
+    }
+}

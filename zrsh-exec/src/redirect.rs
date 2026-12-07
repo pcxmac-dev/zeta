@@ -1,0 +1,147 @@
+// Follows zsh Src/exec.c (addfd and multios). See LICENSE.md.
+use crate::{
+    Fault, Result, Shell,
+    platform::{self, Descriptors},
+    word,
+};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, Write},
+    sync::Arc,
+    thread,
+};
+use zrsh_parse::ast::Redirect;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Direction {
+    Input,
+    Output,
+}
+pub(crate) type Connected = BTreeMap<i32, Direction>;
+
+// Keep every relay's join handle until the command drops its descriptor table.
+// This also guarantees file output is complete before the next list item.
+pub(crate) struct Redirections {
+    pub fds: Descriptors,
+    connected: Connected,
+    workers: Vec<thread::JoinHandle<io::Result<()>>>,
+}
+impl Redirections {
+    pub fn new(fds: Descriptors, connected: Connected) -> Self {
+        Self {
+            fds,
+            connected,
+            workers: Vec::new(),
+        }
+    }
+    pub fn apply(&mut self, shell: &Shell<'_>, redirects: &[Redirect<'_>]) -> Result<()> {
+        for redir in redirects {
+            let input = redir.operator.starts_with('<');
+            let fd = match redir.fd {
+                Some(s) => s
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| Fault::unsupported(format!("descriptor {s}")))?,
+                None => i32::from(!input),
+            };
+            let file = if let Some(i) = redir.document {
+                let doc = &shell.script.documents[i];
+                let body = word::document(&doc.text, doc.quoted)?;
+                let mut file = tempfile::tempfile()?;
+                file.write_all(body.as_bytes())?;
+                file.rewind()?;
+                Arc::new(file)
+            } else {
+                let name = word::literal(redir.target, shell.last)?;
+                match redir.operator {
+                    ">&" | "<&" if name == "-" => {
+                        self.fds.insert(fd, None);
+                        self.connected.remove(&fd);
+                        continue;
+                    }
+                    ">&" | "<&" if name.parse::<i32>().is_ok() => {
+                        let from = name.parse::<i32>().unwrap();
+                        self.fds
+                            .get(&from)
+                            .and_then(Clone::clone)
+                            .ok_or_else(|| Fault::error(format!("bad file descriptor: {name}")))?
+                    }
+                    "<" | "<>" | ">" | ">|" | ">!" | ">>" | ">>|" | ">>!" => {
+                        let mut opts = OpenOptions::new();
+                        match redir.operator {
+                            "<" => opts.read(true),
+                            "<>" => opts.read(true).write(true).create(true),
+                            ">>" | ">>|" | ">>!" => opts.append(true).create(true),
+                            _ => opts.write(true).truncate(true).create(true),
+                        };
+                        let path = shell.cwd.join(&name);
+                        Arc::new(opts.open(path).map_err(|e| Fault::path(&name, e))?)
+                    }
+                    op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
+                }
+            };
+            self.connect(
+                fd,
+                file,
+                if input {
+                    Direction::Input
+                } else {
+                    Direction::Output
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn connect(&mut self, fd: i32, file: Arc<File>, dir: Direction) -> Result<()> {
+        if let Some(old_dir) = self.connected.insert(fd, dir) {
+            if old_dir != dir {
+                return Err(Fault::error("file mode mismatch on fd"));
+            }
+            let old = self.fds.get(&fd).and_then(Clone::clone).unwrap();
+            let (mut read, mut write) = platform::pipe()?;
+            let endpoint = match dir {
+                Direction::Input => {
+                    self.workers.push(thread::Builder::new().spawn(move || {
+                        io::copy(&mut &*old, &mut write)?;
+                        io::copy(&mut &*file, &mut write)?;
+                        Ok(())
+                    })?);
+                    read
+                }
+                Direction::Output => {
+                    self.workers.push(thread::Builder::new().spawn(move || {
+                        let mut buf = [0; 8192];
+                        loop {
+                            let n = read.read(&mut buf)?;
+                            if n == 0 {
+                                return Ok(());
+                            }
+                            (&*old).write_all(&buf[..n])?;
+                            (&*file).write_all(&buf[..n])?;
+                        }
+                    })?);
+                    write
+                }
+            };
+            self.fds.insert(fd, Some(Arc::new(endpoint)));
+        } else {
+            self.fds.insert(fd, Some(file));
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> io::Result<()> {
+        drop(self.fds);
+        let mut result = Ok(());
+        for worker in self.workers {
+            if let Err(e) = worker.join().expect("descriptor relay panicked")
+                && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                result = Err(e);
+            }
+        }
+        result
+    }
+}

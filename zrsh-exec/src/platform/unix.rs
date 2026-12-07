@@ -1,0 +1,191 @@
+use super::*;
+use std::{
+    ffi::{CString, OsStr},
+    mem::MaybeUninit,
+    os::unix::{
+        ffi::OsStrExt,
+        io::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    },
+    ptr,
+};
+
+pub(super) fn inherited() -> io::Result<Descriptors> {
+    let mut table = Descriptors::new();
+    // Linux exposes inherited shell descriptors as well as standard streams.
+    // Ignore CLOEXEC handles belonging to the interpreter (including read_dir).
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let Some(fd) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // SAFETY: fcntl returns EBADF if a descriptor is no longer live.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
+            continue;
+        }
+        let copy = duplicate(fd, 3)?;
+        table.insert(fd, Some(Arc::new(copy.into())));
+    }
+    for fd in 0..3 {
+        table.entry(fd).or_insert(None);
+    }
+    Ok(table)
+}
+
+fn duplicate(fd: i32, min: i32) -> io::Result<OwnedFd> {
+    // SAFETY: the kernel returns a fresh fd, owned exactly once on success.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) };
+    if copy < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+}
+
+pub(crate) fn pipe() -> io::Result<(File, File)> {
+    let (r, w) = io::pipe()?;
+    Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
+}
+
+pub(super) fn candidates(path: PathBuf) -> Vec<PathBuf> {
+    vec![path]
+}
+fn cstr(s: &OsStr) -> io::Result<CString> {
+    Ok(CString::new(s.as_bytes())?)
+}
+fn check(rc: i32) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(rc))
+    }
+}
+
+struct Actions(libc::posix_spawn_file_actions_t);
+impl Drop for Actions {
+    fn drop(&mut self) {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut self.0);
+        }
+    }
+}
+struct Attributes(libc::posix_spawnattr_t);
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut self.0);
+        }
+    }
+}
+
+pub(super) fn spawn(
+    path: &Path,
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+    fds: &Descriptors,
+) -> io::Result<Child> {
+    let path = cstr(path.as_os_str())?;
+    let mut environment: Vec<_> = env::vars_os()
+        .filter(|(k, _)| k != "PWD")
+        .map(|(mut k, v)| {
+            k.push("=");
+            k.push(v);
+            cstr(&k)
+        })
+        .collect::<io::Result<_>>()?;
+    let mut pwd = std::ffi::OsString::from("PWD=");
+    pwd.push(cwd);
+    environment.push(cstr(&pwd)?);
+    let cwd = cstr(cwd.as_os_str())?;
+    let argv = std::iter::once(name)
+        .chain(args.iter().map(String::as_str))
+        .map(CString::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointers = |strings: &[CString]| {
+        strings
+            .iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain(std::iter::once(ptr::null_mut()))
+            .collect::<Vec<_>>()
+    };
+    // Snapshot the sources above every destination before constructing dup2 actions.
+    let min = fds
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(2)
+        .checked_add(1)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut sources = Vec::new();
+    // SAFETY: each opaque object is initialized before use and destroyed by its
+    // guard. The C strings and duplicate fds live until posix_spawn returns.
+    unsafe {
+        let mut raw = MaybeUninit::uninit();
+        check(libc::posix_spawn_file_actions_init(raw.as_mut_ptr()))?;
+        let mut actions = Actions(raw.assume_init());
+        check(libc::posix_spawn_file_actions_addchdir_np(
+            &mut actions.0,
+            cwd.as_ptr(),
+        ))?;
+        for (&fd, file) in fds {
+            if let Some(file) = file {
+                let copy = duplicate(file.as_fd().as_raw_fd(), min)?;
+                check(libc::posix_spawn_file_actions_adddup2(
+                    &mut actions.0,
+                    copy.as_raw_fd(),
+                    fd,
+                ))?;
+                sources.push(copy);
+            } else {
+                check(libc::posix_spawn_file_actions_addclose(&mut actions.0, fd))?;
+            }
+        }
+        let mut raw = MaybeUninit::uninit();
+        check(libc::posix_spawnattr_init(raw.as_mut_ptr()))?;
+        let mut attrs = Attributes(raw.assume_init());
+        let mut signals = MaybeUninit::uninit();
+        libc::sigemptyset(signals.as_mut_ptr());
+        let mut signals = signals.assume_init();
+        libc::sigaddset(&mut signals, libc::SIGPIPE);
+        check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &signals))?;
+        check(libc::posix_spawnattr_setflags(
+            &mut attrs.0,
+            libc::POSIX_SPAWN_SETSIGDEF as _,
+        ))?;
+        let mut pid = 0;
+        check(libc::posix_spawn(
+            &mut pid,
+            path.as_ptr(),
+            &actions.0,
+            &attrs.0,
+            pointers(&argv).as_ptr(),
+            pointers(&environment).as_ptr(),
+        ))?;
+        Ok(Child(pid))
+    }
+}
+
+pub(crate) struct Child(libc::pid_t);
+impl Child {
+    pub(crate) fn wait(self) -> io::Result<i32> {
+        let mut status = 0;
+        loop {
+            // SAFETY: this pid is our successfully spawned child; status is writable.
+            if unsafe { libc::waitpid(self.0, &mut status, 0) } >= 0 {
+                break;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            libc::WEXITSTATUS(status)
+        })
+    }
+}
