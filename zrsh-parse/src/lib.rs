@@ -11,6 +11,18 @@ use zrsh_lex::{
 };
 pub use zrsh_lex::{Error, Options, Result};
 
+/// Shell syntax is ASCII. For legacy single-byte scripts preserve every byte
+/// as a distinct character when the file has no valid UTF-8 representation.
+pub fn decode_source(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.into(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| char::from(b))
+            .collect::<String>()
+            .into(),
+    }
+}
 pub fn parse(source: &str) -> Result<Script<'_>> {
     parse_with(source, Options::default())
 }
@@ -214,7 +226,7 @@ impl<'a> Parser<'a> {
             redirections.push(self.redirect(Command)?);
         }
         let t = self.peek(Command)?;
-        let form = match t.raw {
+        let mut form = match t.raw {
             "for" | "foreach" | "select" => self.for_loop()?,
             "while" | "until" => self.while_loop()?,
             "repeat" => self.repeat()?,
@@ -256,8 +268,21 @@ impl<'a> Parser<'a> {
             }
             _ => self.simple(&mut redirections)?,
         };
-        while self.peek(Argument)?.kind == Kind::Redirection {
-            redirections.push(self.redirect(Argument)?);
+        loop {
+            let t = self.peek(Argument)?;
+            if t.kind == Kind::Redirection {
+                redirections.push(self.redirect(Argument)?);
+            } else if let Form::Function {
+                names, arguments, ..
+            } = &mut form
+                && names.is_empty()
+                && t.kind == Kind::Word
+                && !self.closing_brace(t.raw)
+            {
+                arguments.push(self.pop(Argument)?.raw);
+            } else {
+                break;
+            }
         }
         self.lex.depth -= 1;
         Ok(ast::Command { form, redirections })
@@ -307,6 +332,7 @@ impl<'a> Parser<'a> {
         Ok(words)
     }
     fn function(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
+        let parens_form = names.is_some();
         let mut traced = false;
         let names = if let Some(names) = names {
             names
@@ -323,22 +349,31 @@ impl<'a> Parser<'a> {
         self.separators()?;
         let body = if self.peek(Command)?.raw == "{" {
             self.braces()?
+        } else if parens_form {
+            vec![ListItem {
+                first: Pipeline {
+                    prefix: None,
+                    commands: vec![self.command()?],
+                    pipes: vec![],
+                },
+                rest: vec![],
+                end: Terminator::Sync,
+            }]
         } else if self.lex.options.short_loops {
             vec![self.sublist()?]
         } else {
             return Err(unexpected(self.peek(Command)?));
         };
-        let arguments = if names.is_empty() {
-            self.words(false)?
-        } else {
-            vec![]
-        };
+        let arguments = vec![];
         Ok(Form::Function {
             names,
             traced,
             body,
             arguments,
         })
+    }
+    fn closing_brace(&self, s: &str) -> bool {
+        s == "}" && !self.lex.options.ignore_close_braces && !self.lex.options.ignore_braces
     }
     fn simple(&mut self, redirections: &mut Vec<Redirect<'a>>) -> Result<Form<'a>> {
         let mut parts = vec![];
@@ -358,7 +393,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if t.raw == "()" {
-                if !parts.iter().all(|p| matches!(p, Part::Word(_)))
+                if !parts
+                    .iter()
+                    .all(|p| matches!(p, Part::Word(_) | Part::Precommand(_)))
                     || (!self.lex.options.multi_func_def && parts.len() > 1)
                 {
                     return Err(unexpected(t));
@@ -367,7 +404,10 @@ impl<'a> Parser<'a> {
                 return self.function(Some(
                     parts
                         .into_iter()
-                        .filter_map(|p| if let Part::Word(w) = p { Some(w) } else { None })
+                        .filter_map(|p| match p {
+                            Part::Word(w) | Part::Precommand(w) => Some(w),
+                            _ => None,
+                        })
                         .collect(),
                 ));
             }
@@ -383,12 +423,7 @@ impl<'a> Parser<'a> {
                 });
                 continue;
             }
-            if t.kind != Kind::Word
-                || (head && reserved_end(t.raw))
-                || (t.raw == "}"
-                    && !self.lex.options.ignore_close_braces
-                    && !self.lex.options.ignore_braces)
-            {
+            if t.kind != Kind::Word || (head && reserved_end(t.raw)) || self.closing_brace(t.raw) {
                 break;
             }
             if (head || declaration)

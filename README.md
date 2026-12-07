@@ -7,3 +7,13 @@ Liminal's zsh, in Rust, for Windows and Linux (O15, D15, D26). It is Xiu's shell
 - **Oracle:** native zsh, through its test suite (`Test/*.ztst`) and differential runs.
 - **Reference only:** zshrs and the other shells. Nothing is copied from them.
 - **Licences:** see LICENSE.md.
+
+## Parse-only front end
+
+Build with stable Rust using `cargo build`. Run `zrsh -n FILE` or `zrsh -n -c STRING` to check syntax. Pass `--dump-ast` with either input to print the tree. With no input argument, both modes read standard input.
+
+`cargo test` includes an in-process syntax check over the fork's indented prep, test and clean chunks. Set `ZRSH_ZSH_TEST_DIR` to its `Test` directory outside the dispatch layout. Runtime failures still count as parseable inputs. The exceptions and reasons are in `xtask/tests/expectations.tsv`. Run `cargo test -p xtask --test corpus -- --nocapture` for counts.
+
+After building the workspace, run `cargo run -p xtask -- oracle` to compare exit status and diagnostics per chunk. The harness reads the same bytes through standard input in both shells and disables native startup files with `-f`. On Windows it uses Ubuntu in WSL. Exit statuses are 0 for agreement, 1 for differences and 2 for an unavailable oracle or other harness error.
+
+See [the source map](docs/MAP.md) for the upstream correspondences and proposed runtime work.

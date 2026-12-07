@@ -1,4 +1,8 @@
-use std::{env, fs, process::ExitCode};
+use std::{
+    env, fs,
+    io::{self, Read},
+    process::ExitCode,
+};
 
 fn run(args: &[String]) -> Result<(), (u8, String)> {
     let mut args = args;
@@ -23,15 +27,31 @@ fn run(args: &[String]) -> Result<(), (u8, String)> {
     }
     let (name, input) = match args {
         [c, s] if c == "-c" => ("zsh", s.clone()),
+        [] => {
+            let mut bytes = vec![];
+            io::stdin()
+                .read_to_end(&mut bytes)
+                .map_err(|e| (1, e.to_string()))?;
+            ("zsh", zrsh_parse::decode_source(&bytes).into_owned())
+        }
         [file] => (
             file.as_str(),
-            fs::read_to_string(file).map_err(|e| (127, format!("zrsh: {file}: {e}")))?,
+            zrsh_parse::decode_source(
+                &fs::read(file)
+                    .map_err(|_| (127, format!("zrsh: can't open input file: {file}")))?,
+            )
+            .into_owned(),
         ),
         _ => return Err(usage()),
     };
     let ast = zrsh_parse::parse(&input).map_err(|e| {
         let line = 1 + input[..e.offset].bytes().filter(|b| *b == b'\n').count();
-        (1, format!("{name}:{line}: {}", e.message))
+        let prefix = if args.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}:{line}")
+        };
+        (1, format!("{prefix}: {}", e.message))
     })?;
     if dump {
         println!("{ast:#?}")

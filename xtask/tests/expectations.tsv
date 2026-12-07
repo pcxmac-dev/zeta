@@ -1,0 +1,16 @@
+# ID, classification, reason (tab-separated). Runtime exit statuses do not classify syntax.
+A01grammar.ztst:108	reject	A negated empty pipeline cannot be followed by a pipe.
+A01grammar.ztst:241	reject	The if list has no then branch before fi.
+D10nofork.ztst:165	reject	Unclosed nofork substitution.
+D10nofork.ztst:172	reject	Extra closing brace after nofork substitution.
+D10nofork.ztst:176	reject	Missing outer substitution brace.
+D10nofork.ztst:180	reject	Unterminated quoted nested substitution.
+D10nofork.ztst:184	reject	Misordered quote and closing braces.
+D10nofork.ztst:188	reject	Outer parameter lacks a closing brace.
+D10nofork.ztst:194	reject	Extra closing brace after capture.
+D10nofork.ztst:198	reject	Missing outer brace around capture.
+D10nofork.ztst:202	reject	Unterminated quoted capture.
+D10nofork.ztst:206	reject	Misordered quote in nested capture.
+D10nofork.ztst:210	reject	Missing brace after quoted capture.
+D10nofork.ztst:461	xfail	Requires IGNORE_BRACES set by the previous test chunk. A fresh zsh-mode parser treats the extra brace as syntax.
+E03posix.ztst:131	reject	Upstream marks this POSIX case f (expected failure). Its outer single-quoted command string lacks a closing quote.
