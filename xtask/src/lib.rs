@@ -49,6 +49,38 @@ pub fn chunks(name: &str, input: &[u8]) -> Vec<Chunk> {
     chunks
 }
 
+/// A whole line of five equals signs separates independent shell inputs.
+pub fn case_chunks(name: &str, input: &[u8]) -> Vec<Chunk> {
+    let mut chunks = Vec::new();
+    let mut start = 1;
+    let mut code = Vec::new();
+    for (i, physical) in input.split_inclusive(|b| *b == b'\n').enumerate() {
+        let content = physical.strip_suffix(b"\n").unwrap_or(physical);
+        let content = content.strip_suffix(b"\r").unwrap_or(content);
+        if content == b"=====" {
+            if !code.is_empty() {
+                chunks.push(Chunk {
+                    id: format!("{name}:{start}"),
+                    code: std::mem::take(&mut code),
+                });
+            }
+            start = i + 2;
+        } else {
+            code.extend_from_slice(content);
+            if physical.ends_with(b"\n") {
+                code.push(b'\n');
+            }
+        }
+    }
+    if !code.is_empty() {
+        chunks.push(Chunk {
+            id: format!("{name}:{start}"),
+            code,
+        });
+    }
+    chunks
+}
+
 pub fn test_dir() -> PathBuf {
     if let Some(dir) = env::var_os("ZRSH_ZSH_TEST_DIR") {
         return dir.into();
@@ -84,6 +116,44 @@ pub fn corpus() -> io::Result<Vec<Chunk>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn splits_whole_marker_lines_and_preserves_shell_inputs() {
+        let cases = case_chunks("review", b"=====\r\n# comment\r\n\r\n <<E\r\n \xff\r\nE\r\n=====\r\n=====x\n =====\n======\n=====\n'open");
+        assert_eq!(cases.len(), 3);
+        assert_eq!(
+            (&cases[0].id[..], cases[0].code.as_slice()),
+            ("review:2", &b"# comment\n\n <<E\n \xff\nE\n"[..])
+        );
+        assert_eq!(cases[1].id, "review:8");
+        assert_eq!(cases[1].code, b"=====x\n =====\n======\n");
+        assert_eq!(cases[2].id, "review:12");
+        assert_eq!(cases[2].code, b"'open");
+        assert!(case_chunks("empty", b"=====\n=====").is_empty());
+    }
+
+    #[test]
+    fn all_review_inputs_are_present() {
+        for (name, data, count) in [
+            (
+                "cases",
+                &include_bytes!("../tests/cases/cases.txt")[..],
+                193,
+            ),
+            (
+                "cases2",
+                &include_bytes!("../tests/cases/cases2.txt")[..],
+                172,
+            ),
+            (
+                "cases3",
+                &include_bytes!("../tests/cases/cases3.txt")[..],
+                188,
+            ),
+        ] {
+            assert_eq!(case_chunks(name, data).len(), count, "{name}");
+        }
+    }
+
     #[test]
     fn extracts_scripts_including_nonzero_status_and_setup() {
         let chunks=chunks("suite",b"%prep\r\n  mkdir tmp\r\n%test\n  false\n# skipped\n    :\n1d:status\n> output\n? error\n\n%clean\n  cleanup");

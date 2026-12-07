@@ -1,0 +1,437 @@
+cat <<EOF
+a
+EOF
+EOF
+=====
+cat <<EOF <<EOF
+a
+EOF
+=====
+cat <<E\
+OF
+x
+EOF
+=====
+cat <<EOF
+a\
+EOF
+EOF
+=====
+cat <<'EOF'
+a\
+EOF
+=====
+cat <<-'EOF'
+		x
+		EOF
+=====
+cat <<EOF && cat <<EOG
+a
+EOF
+=====
+{ cat <<EOF }
+x
+EOF
+}
+=====
+cat <<EOF ; }
+x
+EOF
+=====
+echo $(cat <<EOF)
+x
+EOF
+=====
+echo $(cat <<EOF
+x
+EOF)
+=====
+echo "$(cat <<'EOF'
+)
+EOF
+)"
+=====
+cat <<$x
+a
+$x
+=====
+cat <<"$(x)"
+a
+$(x)
+=====
+cat << EOF
+a
+EOF
+=====
+cat <<EOF >out 2>&1
+a
+EOF
+=====
+cat <<
+EOF
+=====
+cat <<<
+x
+=====
+cat <&
+=====
+cat <&-x
+=====
+echo >&-
+=====
+echo 3>&4-
+=====
+echo >(
+)
+=====
+echo a >
+b
+=====
+echo 2>
+=====
+echo 10>f
+=====
+echo {x}>&-
+=====
+echo {x }>f
+=====
+echo {1x}>f
+=====
+echo >>|
+=====
+echo &>
+=====
+echo <>
+=====
+echo >!f
+=====
+echo >! f
+=====
+echo <<<"a" <<<b
+=====
+{ :; } always {
+:; }
+=====
+{ :; } always { :; } always
+=====
+{
+:
+} always {
+:
+}
+=====
+{ :; }always{ :; }
+=====
+{ :; } always{ :; }
+=====
+{ :; } always ( : )
+=====
+{ :; } always; { :; }
+=====
+{ :; } always
+{ :; }
+=====
+echo always { :; }
+=====
+always
+=====
+select x in a b
+do :; done
+=====
+select x in a b { :; }
+=====
+select x { :; }
+=====
+select x (a) :
+=====
+select 1 in a; do :; done
+=====
+for x in a b
+{ :; }
+=====
+for x (a b)
+=====
+for x ( a b ) do :; done
+=====
+for x in (a b); do :; done
+=====
+for x in a; do; done
+=====
+for x in a b; done
+=====
+for x y in a b; do :; done
+=====
+for x y; do :; done
+=====
+for x[1] in a; do :; done
+=====
+for ((i=0;i<2;i++)) { :; }
+=====
+for ((i=0;i<2;i++)) echo
+=====
+for ((i=0;i<2;i++))
+do :; done
+=====
+for (( i=0 ; i<2 ; i++ )); { :; }
+=====
+for (( a ; b ))
+=====
+repeat 3 echo; echo
+=====
+repeat
+=====
+repeat 3
+=====
+repeat 3; do :; done
+=====
+repeat $n { :; }
+=====
+repeat 3 (( 1 ))
+=====
+while :; { :; }
+=====
+while : { :; } always { :; }
+=====
+until :
+do
+done
+=====
+if : { :; } else :
+=====
+if : { :; } else ; :
+=====
+if : { :; } elif : { :; } else { :; }
+=====
+if : { :; }; else { :; }
+=====
+if :; then :; else; fi
+=====
+if (( 1 )) { :; }
+=====
+if [[ a ]] :
+=====
+case a in a) :; esac
+=====
+case a in a) : ;;
+b) : ;&
+c) : ;|
+esac
+=====
+case a in
+a)
+esac
+=====
+case a in a) (:) ;; (b|c) ;; esac
+=====
+case a in (a)|b) ;; esac
+=====
+case a in a b) ;; esac
+=====
+case a in a|b c) ;; esac
+=====
+case a in "a b") ;; 'c') ;; $x) ;; esac
+=====
+case a in *([a-z])) ;; esac
+=====
+case a in (a)) ;; esac
+=====
+case a in ((a|b)|c) ;; esac
+=====
+case a { a) ;; b) ;; }
+=====
+case a { (a) :;; }
+=====
+case a {
+a) :;;
+}
+=====
+case a in esac
+=====
+case a in a) ;; esac; case
+=====
+case $(echo esac) in esac) ;; esac
+=====
+case a in in) ;; esac
+=====
+case in in in) ;; esac
+=====
+case esac in esac) ;; esac
+=====
+[[ a == b ]] && [[ c != d ]] || [[ e = f ]]
+=====
+[[ -a ]]
+=====
+[[ -e ]]
+=====
+[[ -n ]]
+=====
+[[ -z ]]
+=====
+[[ -t 1 ]]
+=====
+[[ -n a == b ]]
+=====
+[[ ! -n a ]]
+=====
+[[ ! ! a ]]
+=====
+[[ ( ! a ) ]]
+=====
+[[ a -ef b ]]
+=====
+[[ a -ot b ]]
+=====
+[[ a -ge b ]]
+=====
+[[ a == b c ]]
+=====
+[[ a b ]]
+=====
+[[ a ]]]
+=====
+[[ a ] ]]
+=====
+[[ a && b || c ]]
+=====
+[[ a || ]]
+=====
+[[ || a ]]
+=====
+[[ && ]]
+=====
+[[ ( ]]
+=====
+[[ () ]]
+=====
+[[ ( a ) b ]]
+=====
+[[ a
+]]
+=====
+[[
+a ]]
+=====
+[[ a ==
+b ]]
+=====
+[[ a; ]]
+=====
+[[ a & ]]
+=====
+[[ a | b ]]
+=====
+[[ a > b ]]
+=====
+[[ a >= b ]]
+=====
+[[ -f a -f ]]
+=====
+[[ a = ]]
+=====
+[[ = a ]]
+=====
+[[ -o ]]
+=====
+[[ a -o b ]]
+=====
+[[ a == a$(echo ]]) ]]
+=====
+[[ "a" == "b" ]]
+=====
+[[ ${x} == y ]]
+=====
+[[ x =~ y z ]]
+=====
+function f g h { :; }
+=====
+function f g
+=====
+function f() ;
+=====
+function f() :
+=====
+function f () { :; } always { :; }
+=====
+function { :; } always { :; }
+=====
+function f() { :; } x
+=====
+function f
+=====
+function f {
+=====
+function f { }
+=====
+function f ( ) { :; }
+=====
+f ( ) { :; }
+=====
+f( ) :
+=====
+f g() :
+=====
+() :
+=====
+() { :; } a b c
+=====
+() { :; } > f
+=====
+() ( : ) a
+=====
+() [[ a ]] x
+=====
+() (( 1 )) x
+=====
+()
+=====
+() ;
+=====
+( ) :
+=====
+echo () :
+=====
+f () =
+=====
+coproc { :; } always { :; }
+=====
+coproc ( : )
+=====
+coproc while :; do :; done
+=====
+coproc f() { :; }
+=====
+coproc if :; then :; fi
+=====
+coproc !
+=====
+coproc ! true
+=====
+coproc time true
+=====
+time coproc true
+=====
+time ! true
+=====
+! time true
+=====
+! coproc true
+=====
+coproc coproc true
+=====
+time time true
+=====
+time { :; } always { :; }
+=====
+exec 3< f
+=====
+:|
+=====
+:|&
+=====
+: &|
+=====
+: ;; :
+=====
+: & ;
+=====
+: ;&

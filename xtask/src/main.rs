@@ -1,9 +1,12 @@
 use std::{
     env,
+    ffi::OsString,
+    fs,
     io::{self, Write},
+    path::PathBuf,
     process::{Command, ExitCode, Output, Stdio},
 };
-use xtask::corpus;
+use xtask::{case_chunks, corpus};
 
 /// The native zsh to compare against: `ZRSH_ORACLE_ZSH` (a path inside WSL on Windows), else `zsh`.
 fn native() -> Command {
@@ -35,7 +38,38 @@ fn check(mut command: Command, code: &[u8]) -> io::Result<Output> {
     Ok(output)
 }
 
-fn oracle() -> io::Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum Oracle {
+    Upstream,
+    Cases(PathBuf),
+}
+
+impl Oracle {
+    fn from_args(args: &[OsString]) -> io::Result<Self> {
+        match args {
+            [cmd] if cmd == "oracle" => Ok(Self::Upstream),
+            [cmd, flag, path] if cmd == "oracle" && flag == "--cases" => {
+                Ok(Self::Cases(path.into()))
+            }
+            _ => Err(io::Error::other(
+                "usage: cargo run -p xtask -- oracle [--cases FILE]",
+            )),
+        }
+    }
+    fn agrees(&self, a: &Output, b: &Output) -> bool {
+        a.status == b.status
+            && (matches!(self, Self::Cases(_)) || (a.stderr == b.stderr && a.stdout == b.stdout))
+    }
+}
+
+fn oracle(mode: Oracle) -> io::Result<bool> {
+    let chunks = match &mode {
+        Oracle::Upstream => corpus()?,
+        Oracle::Cases(path) => case_chunks(&path.to_string_lossy(), &fs::read(path)?),
+    };
+    if chunks.is_empty() {
+        return Err(io::Error::other("no oracle cases found"));
+    }
     let probe = native().args(["-fn", "-c", ":"]).output()?;
     if !probe.status.success() {
         return Err(io::Error::other(
@@ -57,7 +91,6 @@ fn oracle() -> io::Result<bool> {
     let zrsh = target
         .join("debug")
         .join(format!("zrsh{}", env::consts::EXE_SUFFIX));
-    let chunks = corpus()?;
     let mut differences = 0;
     for chunk in &chunks {
         let mut zsh = native();
@@ -66,7 +99,7 @@ fn oracle() -> io::Result<bool> {
         let mut port = Command::new(&zrsh);
         port.arg("-n");
         let b = check(port, &chunk.code)?;
-        if a.status.code() != b.status.code() || a.stderr != b.stderr || a.stdout != b.stdout {
+        if !mode.agrees(&a, &b) {
             differences += 1;
             println!(
                 "{}  zsh status {:?} stderr {:?} stdout {:?}, zrsh status {:?} stderr {:?} stdout {:?}",
@@ -84,10 +117,8 @@ fn oracle() -> io::Result<bool> {
     Ok(differences == 0)
 }
 fn main() -> ExitCode {
-    let result = match env::args().nth(1).as_deref() {
-        Some("oracle") => oracle(),
-        _ => Err(io::Error::other("usage: cargo run -p xtask -- oracle")),
-    };
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let result = Oracle::from_args(&args).and_then(oracle);
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -95,5 +126,34 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn cases_compare_only_exit_status() {
+        let mode = Oracle::from_args(&["oracle".into(), "--cases".into(), "some cases.txt".into()])
+            .unwrap();
+        assert_eq!(mode, Oracle::Cases("some cases.txt".into()));
+        let a = Output {
+            status: ExitStatus::default(),
+            stdout: vec![],
+            stderr: vec![],
+        };
+        let mut b = a.clone();
+        b.stderr = b"different diagnostic".to_vec();
+        assert!(mode.agrees(&a, &b));
+        assert!(!Oracle::Upstream.agrees(&a, &b));
+        b.status = ExitStatus::from_raw(256);
+        assert!(!mode.agrees(&a, &b));
+        assert!(Oracle::from_args(&["oracle".into(), "--cases".into()]).is_err());
     }
 }

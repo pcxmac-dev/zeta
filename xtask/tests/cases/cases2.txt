@@ -1,0 +1,393 @@
+x=1 if true; then :; fi
+=====
+!
+=====
+! ;
+=====
+time ;
+=====
+coproc ;
+=====
+coproc coproc cat
+=====
+case x in a) ;; esac esac
+=====
+[[ a == b ]] ]]
+=====
+for x in a b; do :; done; done
+=====
+if true; then :; fi fi
+=====
+echo $(( ))
+=====
+(( ))
+=====
+((
+=====
+echo $(echo ))
+=====
+{ echo } }
+=====
+function
+=====
+function ;
+=====
+a() b() { :; }
+=====
+[[ -n a -a -n b ]]
+=====
+[[ a -nt ]]
+=====
+[[ !a ]]
+=====
+[[ a == b || ]]
+=====
+[[ (a) ]]
+=====
+[[ a ]] && [[
+=====
+[[ $(echo ]]) ]]
+=====
+case $x in ((a)) :;; esac
+=====
+case x in a) :;; esac; esac
+=====
+echo <<-
+=====
+<<EOF
+x
+EOF
+=====
+cat <<EOF <<EOG
+a
+EOF
+b
+EOG
+=====
+x=( a ( b ) )
+=====
+x+=(a)
+=====
+x[1]=a
+=====
+x[1]=(a)
+=====
+select x in; do; done
+=====
+( : ) always { : }
+=====
+if true; then :; fi always { :; }
+=====
+{ :; } always { :; } | cat
+=====
+function f { :; } always { :; }
+=====
+echo ${x}}
+=====
+echo "${x"
+=====
+echo "$(echo ")"
+=====
+echo $(echo ')')
+=====
+echo $(# comment )
+)
+=====
+echo $(echo # )
+)
+=====
+for ((;;)) :
+=====
+for (( )) :
+=====
+while :; do :; done < f > g
+=====
+f() { :; } > out
+=====
+function f { :; } > out
+=====
+nocorrect
+=====
+- echo
+=====
+repeat 3; :
+=====
+repeat x { :; }
+=====
+case x in a) :;; esac >f
+=====
+echo a 3> f 3< g 3<> h
+=====
+echo >& 2
+=====
+echo >>&f
+=====
+echo &>|f
+=====
+echo &! &!
+=====
+echo ; &
+=====
+echo |
+cat
+=====
+echo &&
+
+echo
+=====
+echo a # ) }
+=====
+echo a#b
+=====
+cat << "E O F"
+x
+E O F
+=====
+cat <<\EOF
+x
+EOF
+=====
+cat <<EOF
+x
+ EOF
+=====
+cat <<EOF
+x
+EOF
+=====
+cat <<EOF;
+x
+EOF
+=====
+if cat <<EOF; then
+x
+EOF
+:; fi
+=====
+cat <<EOF | (cat <<EOG)
+a
+EOF
+b
+EOG
+=====
+cat <<''
+
+=====
+() :
+=====
+() { :; } always { :; }
+=====
+function { :; } a b
+=====
+function () { :; }
+=====
+f () () { :; }
+=====
+f() ( : )
+=====
+f() [[ a ]]
+=====
+f() (( 1 ))
+=====
+f() if :; then :; fi
+=====
+f() for x in a; do :; done
+=====
+f() echo hi
+=====
+'f'() { :; }
+=====
+$f() { :; }
+=====
+f()
+=====
+f()
+{ :; }
+=====
+function f
+{ :; }
+=====
+function -T f { :; }
+=====
+echo $(( 1 + ))
+=====
+echo $(( ( ))
+=====
+echo ${x[1}
+=====
+echo ${(j:,:)x}
+=====
+echo ${x/a/b}
+=====
+echo ${x:#a}
+=====
+echo $((x[1]))
+=====
+[[ a == (a|b) ]]
+=====
+[[ a == (a ]]
+=====
+[[ a == a) ]]
+=====
+[[ a =~ ( ]]
+=====
+[[ -e a && ( -f b ]]
+=====
+[[ -e a ) ]]
+=====
+[[ a -lt b -lt c ]]
+=====
+case a in a) [[ x ]] ;; esac
+=====
+case a in
+  a)
+    :
+    ;;
+  b) ;;
+esac
+=====
+case a in a) :;; esac | cat
+=====
+case a in a|b|c) ;; *) ;; esac
+=====
+case a in a) ;; b) ;; c)
+esac
+=====
+case a in a) (echo) ;; esac
+=====
+case a in (a) ;; (b) ;; esac
+=====
+case a in (a ;; esac
+=====
+case a in a ) ;; esac
+=====
+case a in a) ;; ;; esac
+=====
+case a
+in a) ;; esac
+=====
+case
+=====
+case a
+=====
+case a in
+esac
+=====
+while true
+do
+  :
+done
+=====
+until false do :; done
+=====
+while; true; do :; done
+=====
+if
+true
+then
+:
+fi
+=====
+if true then :; fi
+=====
+if true; then fi
+=====
+if true; then :; elif true; else :; fi
+=====
+{ :; } always { :; }; echo
+=====
+{ :; }
+always { :; }
+=====
+echo ${x:-$(echo })}
+=====
+echo "$(case a in a) echo ;; esac)"
+=====
+echo `echo $(echo)`
+=====
+echo $(echo `echo`)
+=====
+echo $( ( (echo) ) )
+=====
+echo $((echo) )
+=====
+echo $(( (echo) ))
+=====
+coproc f() { :; }
+=====
+time f() { :; }
+=====
+! f() { :; }
+=====
+f() { :; } | cat
+=====
+echo a | f() { :; }
+=====
+exec {fd}<&-
+=====
+echo {fd}>f
+=====
+echo 1>&2 2>&-
+=====
+echo > >(cat)
+=====
+echo < <(cat)
+=====
+echo >(cat
+=====
+echo =(cat
+=====
+echo $[1+2]
+=====
+echo $[1+2
+=====
+typeset -a x=(a b) y=c
+=====
+typeset x=(a b
+=====
+local -a x=( (a) )
+=====
+x=(a b) y=(c) echo
+=====
+x=(a) y=b
+=====
+x=a y=(b) z=c
+=====
+(x=1)
+=====
+echo ((
+=====
+echo ))
+=====
+echo ( a )
+=====
+echo a( )
+=====
+echo *(.)
+=====
+echo *(
+=====
+echo a)b
+=====
+echo a(b
+=====
+echo (a|b)
+=====
+ls -l | grep x |& cat &
+=====
+:&&:||:;:&:
+=====
+true &&
+=====
+true ||
+false &&
+true
+=====
+true ;
+;
+=====
+echo hi;;
+=====
+echo hi ;|
+=====
+echo &;&
