@@ -93,6 +93,7 @@ dependencies = [
 name = "zrsh"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "zrsh-exec",
  "zrsh-parse",
 ]

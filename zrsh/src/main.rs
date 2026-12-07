@@ -11,7 +11,7 @@ fn run(
     mut args: &[OsString],
     mut stdin: impl Read,
     mut stdout: impl Write,
-) -> Result<(), (u8, String)> {
+) -> Result<u8, (u8, String)> {
     let mut check = false;
     let mut dump = false;
     while let Some((arg, tail)) = args.split_first() {
@@ -28,9 +28,6 @@ fn run(
             "usage: zrsh [-n] [--dump-ast] [FILE | -c STRING]".to_owned(),
         )
     };
-    if !check && !dump {
-        return Err(usage());
-    }
     let io_error = |e: io::Error| (1, e.to_string());
     let (name, bytes) = match args {
         [flag, source] if flag == "-c" => ("zsh".into(), source.as_encoded_bytes().to_vec()),
@@ -51,7 +48,7 @@ fn run(
     let source = decode_source(&bytes);
     let ast = parse(&source).map_err(|err| {
         let prefix = if args.is_empty() {
-            name.into_owned()
+            name.to_string()
         } else {
             let line = 1 + source[..err.offset].bytes().filter(|b| *b == b'\n').count();
             format!("{name}:{line}")
@@ -61,13 +58,19 @@ fn run(
     if dump {
         writeln!(stdout, "{}", ast.dump()).map_err(io_error)?
     }
-    Ok(())
+    if check || dump {
+        Ok(0)
+    } else {
+        Ok(zrsh_exec::execute(&ast, &source, &name)
+            .map_err(io_error)?
+            .last as u8)
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    match run(&args, io::stdin().lock(), io::stdout().lock()) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(&args, io::stdin(), io::stdout()) {
+        Ok(status) => ExitCode::from(status),
         Err((code, msg)) => {
             eprintln!("{msg}");
             ExitCode::from(code)
