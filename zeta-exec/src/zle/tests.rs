@@ -441,9 +441,7 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
         s.shell.cwd = forks.into();
         eval(
             &mut s,
-            &format!(
-                "setopt zle; zmodload zsh/zle; fpath=(zsh/Functions/Misc); source {plugin}/{plugin}.plugin.zsh"
-            ),
+            &format!("setopt zle; zmodload zsh/zle; source {plugin}/{plugin}.plugin.zsh"),
         );
         eval(&mut s, checks);
         if plugin == "zsh-autosuggestions" {
@@ -487,6 +485,37 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
         assert_eq!(output(&s, 2), "", "{plugin}");
     }
 }
+#[test]
+fn nobeep_silences_an_editor_error() {
+    let mut s = session();
+    for (option, expected) in [("setopt beep", true), ("setopt nobeep", false)] {
+        eval(&mut s, option);
+        let mut term = Scripted::default();
+        eval(
+            &mut s,
+            "failed_widget() { return 1 }; zle -N failed_widget; bindkey x failed_widget",
+        );
+        term.keys(b"x\r");
+        play(&mut s, &mut term, false);
+        assert_eq!(term.output.contains(&7), expected);
+    }
+}
+
+#[test]
+fn prompt_substitution_and_percent_escapes_can_be_controlled_independently() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"label=hello; PS1='$label "$(print ok)" %%'; setopt promptsubst"#,
+    );
+    assert_eq!(s.shell.prompts(false, 80, &s.fds).0, "hello \"ok\" %");
+    eval(&mut s, "unsetopt promptpercent promptsubst");
+    assert_eq!(
+        s.shell.prompts(false, 80, &s.fds).0,
+        "$label \"$(print ok)\" %%"
+    );
+}
+
 #[test]
 fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
     let mut s = session();

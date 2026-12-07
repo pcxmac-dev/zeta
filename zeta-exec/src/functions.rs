@@ -11,6 +11,7 @@ pub(super) enum Function {
         no_alias: bool,
     },
     Body {
+        location: SourceLocation,
         source: Arc<[u8]>,
         ksh: bool,
         no_alias: bool,
@@ -237,7 +238,9 @@ impl Shell<'_> {
             ))
         })?;
         // A file containing just its own definition is accepted in both styles.
+        let file = String::from_utf8_lossy(&word::directory_bytes(&path)).into_owned();
         let mut loaded = Function::Body {
+            location: (file.clone(), 0),
             source: bytes.as_slice().into(),
             no_alias,
             ksh,
@@ -255,6 +258,13 @@ impl Shell<'_> {
             && names[0].as_bytes() == name
         {
             loaded = Function::Defined(Definition {
+                location: (
+                    file,
+                    1 + source[..definition.as_ptr() as usize - source.as_ptr() as usize]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count(),
+                ),
                 no_alias,
                 rc_quotes: options.rc_quotes,
                 definition: word::bytes(definition, source.encoding()).into(),
@@ -272,14 +282,16 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let loaded = self.load_function(name)?;
-        let no_alias = match &loaded {
-            Function::Defined(d) => d.no_alias,
-            Function::Body { no_alias, .. } => *no_alias,
-            _ => false,
+        let (no_alias, location) = match &loaded {
+            Function::Defined(d) => (d.no_alias, d.location.clone()),
+            Function::Body {
+                no_alias, location, ..
+            } => (*no_alias, location.clone()),
+            Function::Pending { .. } => unreachable!(),
         };
         let previous = std::mem::replace(&mut self.no_alias, no_alias);
         let result = self.with_completion_parameters(|sh| {
-            sh.function_scope(Some(name), args, fds, |sh| {
+            sh.function_scope(Some(name), location, args, fds, |sh| {
                 sh.run_function(name, loaded, fds)
             })
         });
@@ -375,7 +387,7 @@ impl Shell<'_> {
             let name = self
                 .callstack
                 .last()
-                .cloned()
+                .map(|frame| frame.name.clone())
                 .ok_or_else(|| Fault::error("autoload -X outside function"))?;
             self.functions.insert(
                 name.clone(),
@@ -459,6 +471,7 @@ impl Shell<'_> {
                     "appendhistory",
                     "banghist",
                     "clobber",
+                    "beep",
                     "alwayslastprompt",
                     "automenu",
                     "autolist",
@@ -469,6 +482,10 @@ impl Shell<'_> {
         }
         for opt in [
             "functionargzero",
+            "posixargzero",
+            "promptpercent",
+            "promptsubst",
+            "typesetsilent",
             "multios",
             "glob",
             "nomatch",
@@ -485,8 +502,9 @@ impl Shell<'_> {
             let enable = match opt {
                 "glob" => true,
                 "functionargzero" | "multios" | "bareglobqual" => mode == "zsh",
-                "nomatch" => matches!(mode, "zsh" | "csh"),
-                "shwordsplit" | "ksharrays" | "ignorebraces" | "posixstrings" => {
+                "promptpercent" | "nomatch" => matches!(mode, "zsh" | "csh"),
+                "typesetsilent" | "promptsubst" | "shwordsplit" | "ksharrays" | "ignorebraces"
+                | "posixstrings" => {
                     matches!(mode, "sh" | "ksh")
                 }
                 "kshautoload" => mode == "ksh",

@@ -1,4 +1,5 @@
 mod execution;
+mod plugins;
 mod terminal;
 use std::{
     env,
@@ -44,6 +45,7 @@ fn check(mut command: Command, code: &[u8]) -> io::Result<Output> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Oracle {
+    Plugins,
     Upstream,
     Cases(PathBuf),
     Exec(Option<PathBuf>),
@@ -66,6 +68,7 @@ impl Oracle {
                     names: terminal::names(names)?,
                 })
             }
+            [cmd] if cmd == "plugins" => Ok(Self::Plugins),
             [cmd] if cmd == "exec-corpus" => Ok(Self::ExecCorpus),
             [cmd, flag] if cmd == "oracle" && flag == "--exec" => Ok(Self::Exec(None)),
             [cmd, flag, cases, path]
@@ -78,7 +81,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
+                "usage: cargo run -p xtask -- {plugins | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
             )),
         }
     }
@@ -109,6 +112,7 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
         Oracle::Suites { compare, names } => return terminal::run(*compare, names),
         Oracle::Exec(custom) => return execution::run(true, custom.clone()),
         Oracle::ExecCorpus => return execution::run(false, None),
+        Oracle::Plugins => return plugins::run(),
         Oracle::Upstream => corpus()?,
         Oracle::Cases(path) => case_chunks(&path.to_string_lossy(), &fs::read(path)?),
     };

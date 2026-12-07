@@ -159,6 +159,7 @@ impl Shell<'_> {
         let pipeline = self.pipeline.clone();
         let jump = self.jump.take();
         self.in_trap = true;
+        self.eval_context.push("trap".into());
         let result = if let Some(body) = body {
             self.evaluate(&body, self.name, fds, None)
         } else {
@@ -172,6 +173,7 @@ impl Shell<'_> {
             }
             r
         };
+        self.eval_context.pop();
         self.in_trap = false;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
         if self.jump.is_none() {

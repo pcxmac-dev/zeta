@@ -171,11 +171,23 @@ fn run(
     if check || dump {
         Ok(0)
     } else {
-        Ok(
-            zeta_exec::execute_cli(&ast, &source, &name, positional, rcs, interactive)
-                .map_err(io_error)?
-                .last,
+        Ok(zeta_exec::execute_cli_input(
+            &ast,
+            &source,
+            &name,
+            positional,
+            rcs,
+            interactive,
+            if command {
+                zeta_exec::CliInput::Command
+            } else if args.is_empty() {
+                zeta_exec::CliInput::Stdin
+            } else {
+                zeta_exec::CliInput::Script
+            },
         )
+        .map_err(io_error)?
+        .last)
     }
 }
 

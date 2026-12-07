@@ -120,7 +120,20 @@ pub(super) fn subscript_flag(flag: &str) -> bool {
     flag.starts_with("ib:")
         || matches!(
             flag,
-            "e" | "r" | "re" | "er" | "R" | "Re" | "eR" | "i" | "I" | "k" | "K"
+            "e" | "r"
+                | "re"
+                | "er"
+                | "R"
+                | "Re"
+                | "eR"
+                | "Ie"
+                | "eI"
+                | "ie"
+                | "ei"
+                | "i"
+                | "I"
+                | "k"
+                | "K"
         )
 }
 
@@ -213,6 +226,9 @@ impl Shell<'_> {
             "?" | "status" => self.last.to_string(),
             "#" | "ARGC" => self.positional.len().to_string(),
             "@" | "*" | "argv" => return Some(Data::Array(self.positional.clone())),
+            "0" if self.options.contains("posixargzero") => {
+                return Some(Data::Scalar(self.invocation_name.clone()));
+            }
             "0" => return Some(Data::Scalar(self.argzero.clone())),
             "$" => self.shell_pid.to_string(),
             "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
@@ -254,7 +270,9 @@ impl Shell<'_> {
                 (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
             }
             "OPTIND" if !self.variables.contains_key(name) => "1".into(),
-            "ZSH_VERSION" => "5.9.999.3-test".into(),
+            "ZSH_SUBSHELL" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context" => {
+                return Some(self.current(name).data);
+            }
             "LINENO" => self.line.to_string(),
             "KEYTIMEOUT" | "WORDCHARS" | "PS1" | "PS2" | "RPS1"
                 if self.options.contains("interactive")
@@ -403,6 +421,29 @@ impl Shell<'_> {
         Ok(())
     }
     pub fn current(&self, name: &str) -> Parameter {
+        let dynamic = match name {
+            "ZSH_SUBSHELL" => Some(Data::Scalar(self.subshell_level.to_string().into_bytes())),
+            "ZSH_EVAL_CONTEXT" => Some(Data::Scalar(self.eval_context.join(":").into_bytes())),
+            "zsh_eval_context" => Some(Data::Array(
+                self.eval_context
+                    .iter()
+                    .map(|s| s.as_bytes().into())
+                    .collect(),
+            )),
+            _ => None,
+        };
+        if let Some(data) = dynamic {
+            return Parameter {
+                data,
+                readonly: true,
+                number: if name == "ZSH_SUBSHELL" {
+                    Numeric::Integer(10)
+                } else {
+                    Numeric::None
+                },
+                ..Default::default()
+            };
+        }
         if name == "argv" {
             return Parameter {
                 data: Data::Array(self.positional.clone()),
@@ -517,6 +558,9 @@ impl Shell<'_> {
             && let Ok(i) = name.parse::<usize>()
         {
             let slot = if i == 0 {
+                if self.options.contains("posixargzero") {
+                    return Err(Fault::error("read-only variable: 0"));
+                }
                 &mut self.argzero
             } else if i <= 1_000_000 {
                 if self.positional.len() < i {
@@ -766,6 +810,14 @@ impl Shell<'_> {
                 "re" | "er" => {
                     exact = true;
                     "r"
+                }
+                "Ie" | "eI" => {
+                    exact = true;
+                    "I"
+                }
+                "ie" | "ei" => {
+                    exact = true;
+                    "i"
                 }
                 "Re" | "eR" => {
                     exact = true;

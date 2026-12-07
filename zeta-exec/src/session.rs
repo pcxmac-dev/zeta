@@ -202,7 +202,7 @@ impl Interactive {
     }
     pub fn cooked_prompt(&mut self, continuation: bool) -> io::Result<()> {
         self.shell.notify_jobs(&self.fds);
-        let prompt = self.shell.prompts(continuation, 80).0;
+        let prompt = self.shell.prompts(continuation, 80, &self.fds).0;
         let mut err = platform::file(&self.fds, 2)?;
         err.write_all(prompt.as_bytes())?;
         err.flush()

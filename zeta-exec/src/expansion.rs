@@ -38,6 +38,7 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Argument,
+    Prompt,
     Scalar,
     Pattern,
 }
@@ -367,6 +368,7 @@ impl Shell<'_> {
         let mut cloned = fds.clone();
         cloned.insert(1, Some(file.clone()));
         let mut child = self.subshell();
+        child.eval_context.push("cmdsubst".into());
         child.last = child.evaluate(code, self.name, &cloned, None)?;
         child.dispatch_trap("EXIT", &cloned);
         let status = child.last;
@@ -396,7 +398,7 @@ impl Shell<'_> {
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
         let fields = self.word_fields(raw, fds, mode, 0)?;
-        if mode == Mode::Pattern {
+        if matches!(mode, Mode::Pattern | Mode::Prompt) {
             return Ok(fields);
         }
         let mut out = vec![];
@@ -415,7 +417,7 @@ impl Shell<'_> {
         if depth >= 64 {
             return Err(Fault::error("array expansion nested too deeply"));
         }
-        let single = matches!(mode, Mode::Scalar | Mode::Pattern);
+        let single = mode != Mode::Argument;
         #[cfg(windows)]
         let native_path = mode == Mode::Argument
             && raw.split_once('\\').is_some_and(|(prefix, tail)| {
@@ -432,14 +434,14 @@ impl Shell<'_> {
                         && (prefix.contains(['*', '?', '[']) || self.cwd.join(prefix).is_dir())
             });
         let mut fields = vec![Field::default()];
-        let mut quote = None;
+        let mut quote = (mode == Mode::Prompt).then_some('"');
         let mut i = 0;
         while i < raw.len() {
             let c = raw[i..].chars().next().unwrap();
             i += c.len_utf8();
             let tail = &raw[i..];
             let field = fields.last_mut().unwrap();
-            if quote == Some(c) {
+            if mode != Mode::Prompt && quote == Some(c) {
                 if c == '\'' && tail.starts_with('\'') && self.rc_quotes {
                     field.bytes.push(b'\'');
                     i += 1;
@@ -1064,11 +1066,12 @@ impl Shell<'_> {
             let p = self.pattern_argument(pat, fds)?;
             let p = self.compile_pattern(&p)?;
             let array = matches!(data, Data::Array(_));
-            let selected = data
-                .fields()
-                .into_iter()
-                .filter(|v| p.matches(v) == flags.contains('M'))
-                .collect::<Vec<_>>();
+            let mut selected = Vec::new();
+            for value in data.fields() {
+                if self.match_pattern(&p, &value, fds)? == flags.contains('M') {
+                    selected.push(value);
+                }
+            }
             data = if array {
                 Data::Array(selected)
             } else {
@@ -1426,7 +1429,7 @@ impl Shell<'_> {
                 let s = String::from_utf8_lossy(field);
                 *field = s
                     .replace("%N", self.name)
-                    .replace("%x", self.name)
+                    .replace("%x", &self.file_location(self.line).0)
                     .into_bytes();
             }
             if flags.contains('U') {

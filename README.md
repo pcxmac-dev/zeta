@@ -22,6 +22,16 @@ Run `cargo run -p xtask -- oracle --exec` in Linux or WSL to compare the same ca
 
 Run `cargo run -p xtask -- oracle --exec --suites all` on Linux to run every upstream suite under its own driver with both native zsh and zeta. On Windows use `cargo run -p xtask -- exec-corpus --suites all` for the zeta run. Replace `all` with comma-separated file stems such as `A01grammar,A06assign` to rerun specific suites. See the [Windows suite results](docs/T72.md).
 
+## Loading zsh plugins
+
+Source the plugin's original entry point from your `.zshrc`. Scripts see `ZSH_NAME=zsh`, the fork's `ZSH_VERSION` and `ZSH_PATCHLEVEL`, and zeta's own `ZETA_VERSION`.
+
+At startup, an inherited `FPATH` takes precedence, including an explicitly empty value. Otherwise `ZETA_FPATH` can supply the initial directory list. Use semicolons on Windows and colons on Unix. Both settings feed the normal tied `FPATH` scalar and `fpath` array, so a plugin can append its own completion directory.
+
+With neither variable set, zeta looks beside a `zsh` executable on `PATH` for the prefix's installed `share/zsh` library. It supports flat and grouped function directories. The fallback reads the fork's `Functions` and `Completion` trees from the checkout containing `ZETA_ZSH_TEST_DIR`, or from `~/source/zsh-forks/zsh`.
+
+Run `cargo run --locked -p xtask -- plugins` for the [plugin checks and platform results](docs/T76.md).
+
 ## Parse-only front end
 
 Run `zeta -n FILE` or `zeta -n -c STRING` to check syntax. Pass `--dump-ast` with either input to print the tree. With no input argument, both modes read standard input.

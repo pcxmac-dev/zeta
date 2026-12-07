@@ -572,6 +572,23 @@ impl Shell<'_> {
                 writeln!(out)?;
                 continue;
             }
+            if value.is_none()
+                && flags.is_empty()
+                && remove.is_empty()
+                && matches!(kind, "typeset" | "local")
+                && self
+                    .scopes
+                    .last()
+                    .is_none_or(|scope| scope.contains_key(name))
+                && self.get(name).is_some()
+            {
+                if !self.options.contains("typesetsilent") && !p.hide_value {
+                    let mut out = platform::file(fds, 1)?;
+                    out.write_all(&p.assignment_text(name, false, true))?;
+                    writeln!(out)?;
+                }
+                continue;
+            }
             if !self.scopes.is_empty() && !flags.contains('g') && kind != "export" {
                 let saved = self.snapshot(name);
                 if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -870,7 +887,9 @@ impl Shell<'_> {
             }
             "eval" => {
                 let outer = std::mem::replace(&mut self.in_eval, true);
+                self.eval_context.push("eval".into());
                 let result = self.evaluate(&args.join(&b' '), "(eval)", fds, None);
+                self.eval_context.pop();
                 self.in_eval = outer;
                 if self.jump == Some(Jump::EndEval) {
                     self.jump = None;
@@ -899,12 +918,7 @@ impl Shell<'_> {
                 } else {
                     Some(std::mem::replace(&mut self.positional, argv.to_vec()))
                 };
-                let zero = self.argzero.clone();
-                if self.options.contains("functionargzero") {
-                    self.argzero = file.clone();
-                }
-                let result = self.evaluate(&code, &path.to_string_lossy(), fds, None);
-                self.argzero = zero;
+                let result = self.evaluate_file(&code, &path.to_string_lossy(), file, fds);
                 if let Some(old) = old {
                     self.positional = old;
                 }
@@ -1301,6 +1315,7 @@ impl Shell<'_> {
                 | "localoptions"
                 | "localloops"
                 | "functionargzero"
+                | "posixargzero"
                 | "allexport"
                 | "multios"
                 | "clobber"
@@ -1348,11 +1363,15 @@ impl Shell<'_> {
                 | "posixbuiltins"
                 | "posixidentifiers"
                 | "shglob"
+                | "typesetsilent"
                 | "typesettounset"
                 | "warnnestedvar"
                 | "warncreateglobal"
                 | "bashrematch"
                 | "zle"
+                | "beep"
+                | "promptpercent"
+                | "promptsubst"
                 | "alwayslastprompt"
                 | "automenu"
                 | "bashautolist"
@@ -1446,6 +1465,7 @@ impl Shell<'_> {
                     b"-d" => path.is_dir(),
                     b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
                     b"-L" | b"-h" => path.is_symlink(),
+                    b"-r" if path.is_dir() => path.read_dir().is_ok(),
                     b"-r" => std::fs::File::open(path).is_ok(),
                     b"-x" => platform::executable(&path, &self.environment),
                     b"-w" => path.metadata().is_ok_and(|m| !m.permissions().readonly()),

@@ -296,6 +296,9 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     let shell_pid = read_number(&mut bytes)?;
     let last_pid = read_number(&mut bytes)?;
     let status = read_number(&mut bytes)? as i32;
+    let level = read_number(&mut bytes)?;
+    let contexts = read_field(&mut bytes)?;
+    let invocation = read_field(&mut bytes)?;
     let argzero = read_field(&mut bytes)?;
     let options = read_field(&mut bytes)?;
     let prelude = read_field(&mut bytes)?;
@@ -322,7 +325,13 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
     shell.pipeline_result = pipeline_result;
+    shell.invocation_name = invocation.into();
     shell.argzero = argzero.into();
+    shell.subshell_level = level;
+    shell.eval_context = String::from_utf8_lossy(contexts)
+        .split(':')
+        .map(str::to_owned)
+        .collect();
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
@@ -523,7 +532,12 @@ impl Shell<'_> {
                 _ => 0,
             }])?;
         }
-        for n in [self.shell_pid, self.last_pid, self.last as u32] {
+        for n in [
+            self.shell_pid,
+            self.last_pid,
+            self.last as u32,
+            self.subshell_level + 1,
+        ] {
             file.write_all(&n.to_le_bytes())?;
         }
         let options = self
@@ -533,7 +547,13 @@ impl Shell<'_> {
             .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
             .collect::<Vec<_>>()
             .join(&0);
-        for field in [&self.argzero, &options, &self.worker_source()] {
+        for field in [
+            &self.eval_context.join(":").into_bytes(),
+            &self.invocation_name,
+            &self.argzero,
+            &options,
+            &self.worker_source(),
+        ] {
             let length =
                 u32::try_from(field.len()).map_err(|_| Fault::error("worker state too large"))?;
             file.write_all(&length.to_le_bytes())?;

@@ -32,6 +32,128 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("plugin.zsh"),
+        r#"f() {
+        print -r -- "$0 $ZSH_ARGZERO $ZSH_EVAL_CONTEXT $ZSH_SUBSHELL"
+        eval 'print -r -- $zsh_eval_context[-1]'
+        (print -r -- "$(print -r -- $ZSH_EVAL_CONTEXT $ZSH_SUBSHELL)")
+    }
+    f
+    print -r -- "$0 $ZSH_EVAL_CONTEXT""#,
+    )
+    .unwrap();
+    let (status, out, err) = eval_at(
+        r#"
+        [[ $ZSH_NAME == zsh && -n $ZSH_PATCHLEVEL && -n $ZETA_VERSION && $ZSH_VERSION == 5.* ]] || exit 1
+        source plugin.zsh
+        print -r -- "$0 $ZSH_ARGZERO $ZSH_EVAL_CONTEXT $ZSH_SUBSHELL"
+        unset ZSH_VERSION
+        [[ -z ${ZSH_VERSION+x} ]]
+    "#,
+        dir.path(),
+    );
+    assert_eq!(err, "");
+    assert_eq!(status.last, 0);
+    assert_eq!(
+        out,
+        "f zsh toplevel:file:shfunc 0\neval\ntoplevel:file:shfunc:cmdsubst 2\nplugin.zsh toplevel:file\nzsh zsh toplevel 0\n"
+    );
+    for name in ["ZSH_EVAL_CONTEXT", "zsh_eval_context", "ZSH_SUBSHELL"] {
+        assert!(eval(&format!("unset {name}")).2.contains("read-only"));
+    }
+}
+
+#[test]
+fn default_library_loads_standard_functions_and_obeys_replacement() {
+    expect(
+        "autoload -Uz is-at-least compinit add-zsh-hook vcs_info; autoload +X is-at-least compinit add-zsh-hook vcs_info && is-at-least 5.9 && ! is-at-least 6 && zstyle ':vcs_info:*' enable none && vcs_info && (( $+functions[VCS_INFO_detect_git] )) && add-zsh-hook precmd example && print $precmd_functions",
+        0,
+        "example\n",
+    );
+    expect(
+        "fpath=(); autoload -Uz is-at-least; autoload +X is-at-least 2>/dev/null",
+        1,
+        "",
+    );
+}
+
+#[test]
+fn command_lookup_reports_functions_and_silently_misses_optional_programs() {
+    expect(
+        "f() { : }; command -v f; command -v definitely_absent_t76",
+        1,
+        "f\n",
+    );
+}
+
+#[test]
+fn typeset_silent_controls_repeated_local_declarations() {
+    expect(
+        "f() { local answer=42; local answer; setopt typeset_silent; local answer; typeset -p answer }; f",
+        0,
+        "answer=42\ntypeset answer=42\n",
+    );
+}
+
+#[test]
+fn posix_argzero_reads_original_invocation_even_after_parameter_assignment() {
+    expect(
+        "ZSH_ARGZERO=custom; f() { emulate -L zsh; print $0; setopt posixargzero; print $0 $ZSH_ARGZERO; unsetopt posixargzero; print $0 }; f",
+        0,
+        "f\nzsh custom\nf\n",
+    );
+    assert!(
+        eval("setopt posixargzero; 0=custom")
+            .2
+            .contains("read-only variable: 0")
+    );
+}
+
+#[test]
+fn nested_functions_remember_their_definition_file_after_source_returns() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("library"),
+        "\nouter() {\n  inner() { print -r -- $funcsourcetrace[1] $funcfiletrace[1] }; inner\n}\n",
+    )
+    .unwrap();
+    let (status, out, err) = eval_at("source library; outer; inner", dir.path());
+    assert_eq!(status.last, 0);
+    assert_eq!(err, "");
+    let file = dir.path().join("library");
+    let file = file.display();
+    assert_eq!(out, format!("{file}:3 {file}:3\n{file}:3 zsh:1\n"));
+}
+
+#[cfg(windows)]
+#[test]
+fn command_table_includes_extensionless_names_in_pathext_order() {
+    let dir = tempdir().unwrap();
+    for name in ["sample.exe", "sample.cmd"] {
+        fs::write(dir.path().join(name), []).unwrap();
+    }
+    let (status, out, err) = eval_at(
+        "path=(.); PATHEXT='.CMD;.EXE'; print ${commands[sample]:t} ${commands[sample.exe]:t}",
+        dir.path(),
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(err, "");
+    assert_eq!(out, "sample.cmd sample.exe\n");
+}
+
+#[test]
+fn exact_reverse_subscript_index_matches_literal_metacharacters() {
+    expect(
+        "a=('a?' ab 'a?'); print ${a[(Ie)a?]} ${a[(ie)a?]} ${a[(Ie)a*]}",
+        0,
+        "3 1 0\n",
+    );
+}
+
+#[test]
 fn function_listings_indent_syntax_and_keep_quoted_whitespace() {
     expect(
         "foo() { : && !; ( print 'x  y' ) | { :; } }; functions -x 2 foo",

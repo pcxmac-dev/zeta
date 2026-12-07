@@ -62,7 +62,12 @@ impl Shell<'_> {
             |d| String::from_utf8_lossy(&d.scalar()).into_owned(),
         )
     }
-    pub(super) fn prompts(&mut self, continuation: bool, columns: usize) -> (String, String) {
+    pub(super) fn prompts(
+        &mut self,
+        continuation: bool,
+        columns: usize,
+        fds: &Descriptors,
+    ) -> (String, String) {
         let left = if continuation {
             self.setting("PS2", "> ")
         } else {
@@ -73,6 +78,31 @@ impl Shell<'_> {
         } else {
             self.setting("RPS1", "")
         };
+        let substitute = |s: &mut Self, text: String| {
+            if !s.options.contains("promptsubst") {
+                return text;
+            }
+            let saved = s.substitution_status;
+            let result = s.fields(&text, fds, expansion::Mode::Prompt);
+            s.substitution_status = saved;
+            result
+                .map(|fields| {
+                    String::from_utf8_lossy(
+                        &fields
+                            .into_iter()
+                            .map(|f| f.bytes)
+                            .collect::<Vec<_>>()
+                            .join(&b' '),
+                    )
+                    .into_owned()
+                })
+                .unwrap_or(text)
+        };
+        let left = substitute(self, left);
+        let right = substitute(self, right);
+        if !self.options.contains("promptpercent") {
+            return (left, right);
+        }
         self.with_prompt(continuation, columns, |prompt| {
             (prompt.expand(&left), prompt.expand(&right))
         })
@@ -350,10 +380,10 @@ fn effective_ids() -> Option<(u32, u32)> {
     }
 }
 
-fn perform(
+fn perform<T: Terminal>(
     shell: &mut Shell<'_>,
     fds: &Descriptors,
-    t: &mut impl Terminal,
+    t: &mut T,
     decoder: &mut Decoder,
     wait: Option<Duration>,
 ) -> io::Result<()> {
@@ -398,6 +428,10 @@ fn perform(
             shell.fd_handlers.remove(&fd);
         }
     }
+    let beep = shell.options.contains("beep");
+    let bell = |t: &mut T| {
+        if beep { t.write(b"\x07") } else { Ok(()) }
+    };
     let e = shell.editor.as_ref().unwrap();
     if let Some(w) = e.pending.clone() {
         if let Input::Byte(b) = decoder.raw(t, None)? {
@@ -413,7 +447,7 @@ fn perform(
             let ok = e.literal(&w, c);
             e.finish_change(ok);
             if !ok {
-                t.write(b"\x07")?;
+                bell(t)?;
             }
             e.remember(old);
             e.numeric = None;
@@ -464,7 +498,7 @@ fn perform(
         Binding::Widget(w) => w,
         Binding::String(s) => {
             if !decoder.expand(&s) {
-                t.write(b"\x07")?;
+                bell(t)?;
             }
             return Ok(());
         }
@@ -521,12 +555,12 @@ fn perform(
             }
             "backward-delete-char" | "vi-backward-delete-char" => {
                 if search.query.pop().is_none() {
-                    t.write(b"\x07")?;
+                    bell(t)?;
                 }
             }
             "backward-kill-word" | "vi-backward-kill-word" => {
                 if search.query.is_empty() {
-                    t.write(b"\x07")?;
+                    bell(t)?;
                 } else {
                     let trimmed = search.query.trim_end();
                     let stop = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
@@ -541,7 +575,7 @@ fn perform(
                     .unwrap()
                     .finish_vi_search(&state.history)
                 {
-                    t.write(b"\x07")?;
+                    bell(t)?;
                 }
                 return Ok(());
             }
@@ -568,7 +602,7 @@ fn perform(
                 repeat = true;
             }
             "send-break" => {
-                t.write(b"\x07")?;
+                bell(t)?;
                 e.line = search.origin.clone();
                 e.search = None;
                 return Ok(());
@@ -582,7 +616,7 @@ fn perform(
             }
             _ => {
                 if failed {
-                    t.write(b"\x07")?;
+                    bell(t)?;
                 }
                 if !search.query.is_empty() {
                     e.memory.last_search = search.query.clone();
@@ -596,7 +630,7 @@ fn perform(
             }
             let s = &mut shell.state;
             if !s.editor.as_mut().unwrap().search(&s.history, repeat) && !failed {
-                t.write(b"\x07")?;
+                bell(t)?;
             }
             return Ok(());
         }
@@ -638,7 +672,7 @@ fn perform(
         if let Some(keys) = e.repeat_change() {
             decoder.push(&keys);
         } else {
-            t.write(b"\x07")?;
+            bell(t)?;
         }
         return Ok(());
     }
@@ -660,7 +694,7 @@ fn perform(
         }
         shell.editor.as_mut().unwrap().finish_change(code == 0);
         if code != 0 {
-            t.write(b"\x07")?;
+            bell(t)?;
         }
     }
     shell.last = status;
@@ -746,7 +780,7 @@ impl Interactive {
                 term.enter()?;
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);
-                let (left, right) = self.shell.prompts(!pre.is_empty(), size.0);
+                let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 self.shell.editor_hook("zle-line-init", &self.fds);
                 let mut display = Display::default();
                 loop {

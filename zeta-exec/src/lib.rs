@@ -4,6 +4,7 @@ mod arithmetic;
 mod builtins;
 mod expansion;
 mod fc;
+mod fpath;
 mod functions;
 mod modules;
 mod session;
@@ -124,8 +125,18 @@ struct Shell<'a> {
     state: Runtime,
 }
 
+type SourceLocation = (String, usize);
+
+#[derive(Clone)]
+struct CallFrame {
+    name: Vec<u8>,
+    source: SourceLocation,
+    caller: SourceLocation,
+}
+
 #[derive(Clone)]
 struct Definition {
+    location: SourceLocation,
     no_alias: bool,
     rc_quotes: bool,
     definition: Arc<[u8]>,
@@ -162,7 +173,7 @@ struct Runtime {
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
     functions: HashMap<Vec<u8>, functions::Function>,
-    callstack: Vec<Vec<u8>>,
+    callstack: Vec<CallFrame>,
     aliases: BTreeMap<Vec<u8>, Vec<u8>>,
     active_aliases: HashSet<Vec<u8>>,
     no_alias: bool,
@@ -175,6 +186,7 @@ struct Runtime {
     scopes: Vec<HashMap<String, Saved>>,
     positional: Vec<Vec<u8>>,
     argzero: Vec<u8>,
+    invocation_name: Vec<u8>,
     shell_pid: u32,
     previous_arg: Vec<u8>,
     line: usize,
@@ -192,6 +204,8 @@ struct Runtime {
     depth: usize,
     calls: usize,
     in_eval: bool,
+    eval_context: Vec<String>,
+    subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
 }
@@ -241,6 +255,13 @@ pub fn execute_with_worker(
     Ok(run(script, source, name, state, &fds))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CliInput {
+    Stdin,
+    Script,
+    Command,
+}
+
 /// CLI startup shares the same state as the command or script it precedes.
 pub fn execute_cli(
     script: &Script<'_>,
@@ -249,6 +270,26 @@ pub fn execute_cli(
     args: &[std::ffi::OsString],
     rcs: bool,
     interactive: bool,
+) -> io::Result<Status> {
+    execute_cli_input(
+        script,
+        source,
+        name,
+        args,
+        rcs,
+        interactive,
+        CliInput::Stdin,
+    )
+}
+
+pub fn execute_cli_input(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+    args: &[std::ffi::OsString],
+    rcs: bool,
+    interactive: bool,
+    input: CliInput,
 ) -> io::Result<Status> {
     let mut fds = platform::inherited()?;
     let (src, encoding) = source.source();
@@ -272,7 +313,22 @@ pub fn execute_cli(
     if interactive {
         shell.initialize_signals()?;
     }
+    let input_parameter = match input {
+        CliInput::Command => Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding))),
+        CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
+        CliInput::Stdin => None,
+    };
+    if let Some((key, value)) = input_parameter {
+        let mut p = shell.current(key);
+        p.data = Data::Scalar(value);
+        shell
+            .store_param(key, p)
+            .map_err(|e| io::Error::other(e.message))?;
+    }
     shell.startup(&mut fds)?;
+    if input == CliInput::Command {
+        shell.eval_context = vec!["cmdarg".into()];
+    }
     Ok(run(script, source, name, shell.state, &fds))
 }
 fn run(
@@ -320,6 +376,44 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         environment.set("HOME", &home);
     }
     environment.set("PWD", cwd.as_os_str());
+    let mut variables = BTreeMap::new();
+    let os = match env::consts::OS {
+        "macos" => "darwin",
+        "linux" if cfg!(target_env = "gnu") => "linux-gnu",
+        os => os,
+    };
+    for (key, value) in [
+        ("ZSH_NAME", "zsh"),
+        ("ZSH_VERSION", "5.9.999.3-test"),
+        ("ZSH_PATCHLEVEL", "zsh-5.9.0.3-test-534-ga37653f"),
+        ("ZSH_ARGZERO", name),
+        ("ZETA_VERSION", env!("CARGO_PKG_VERSION")),
+        ("MACHTYPE", env::consts::ARCH),
+        ("CPUTYPE", env::consts::ARCH),
+        ("OSTYPE", os),
+    ] {
+        let exported = environment.get(key).is_some();
+        if exported {
+            environment.set(key, value.as_ref());
+        }
+        variables.insert(
+            key.into(),
+            Parameter {
+                data: Data::Scalar(value.as_bytes().into()),
+                exported,
+                ..Default::default()
+            },
+        );
+    }
+    if environment.get("FPATH").is_none() {
+        variables.insert(
+            "FPATH".into(),
+            Parameter {
+                data: Data::Scalar(fpath::default_path().as_encoded_bytes().into()),
+                ..Default::default()
+            },
+        );
+    }
     Runtime {
         ptys: Default::default(),
         pipeline_result: None,
@@ -358,14 +452,17 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         no_alias: false,
         optchar: 0,
         emulation: "zsh".into(),
-        variables: BTreeMap::new(),
+        variables,
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
         argzero: name.as_bytes().to_vec(),
+        invocation_name: name.as_bytes().to_vec(),
         shell_pid: std::process::id(),
         previous_arg: vec![],
         line: 1,
         options: [
+            "beep",
+            "promptpercent",
             "alwayslastprompt",
             "automenu",
             "autolist",
@@ -403,6 +500,8 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         depth: 0,
         calls: 0,
         in_eval: false,
+        subshell_level: 0,
+        eval_context: vec!["toplevel".into()],
         loops: 0,
         ancestor_loops: false,
     }
@@ -411,6 +510,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
 impl<'a> Shell<'a> {
     fn subshell(&self) -> Self {
         let mut child = self.clone();
+        child.subshell_level += 1;
         child.host = None;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;
@@ -443,7 +543,15 @@ impl<'a> Shell<'a> {
                 Err(e) => return Err(e),
             };
             let revision = self.fd_revision;
-            if let Err(f) = self.evaluate(&source, &path.to_string_lossy(), fds, None) {
+            let outer = std::mem::take(&mut self.eval_context);
+            let result = self.evaluate_file(
+                &source,
+                &path.to_string_lossy(),
+                &word::directory_bytes(&path),
+                fds,
+            );
+            self.eval_context = outer;
+            if let Err(f) = result {
                 self.report(f, fds, None);
             }
             self.update_descriptors(revision, fds);
@@ -452,6 +560,25 @@ impl<'a> Shell<'a> {
             }
         }
         Ok(())
+    }
+    fn evaluate_file(
+        &mut self,
+        source: &[u8],
+        path: &str,
+        argzero: &[u8],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let saved = self.argzero.clone();
+        if self.options.contains("functionargzero") {
+            self.argzero = argzero.into();
+        }
+        self.push_frame(path.as_bytes(), (path.into(), 0));
+        self.eval_context.push("file".into());
+        let result = self.evaluate(source, path, fds, None);
+        self.eval_context.pop();
+        self.callstack.pop();
+        self.argzero = saved;
+        result
     }
     fn evaluate(
         &mut self,
@@ -1007,15 +1134,19 @@ impl<'a> Shell<'a> {
                 if *traced {
                     return Err(Fault::unsupported("traced functions"));
                 }
+                let location = self.file_location(self.source_line(definition).unwrap_or(1));
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
-                    let source = std::mem::replace(&mut self.source, definition);
-                    let name = std::mem::replace(&mut self.name, "(anon)");
-                    let first_line = std::mem::replace(&mut self.first_line, 0);
-                    let status = self.function_scope(None, &args, fds, |sh| Ok(sh.list(body, fds)));
-                    self.source = source;
-                    self.name = name;
-                    self.first_line = first_line;
+                    let status = self.function_scope(None, location, &args, fds, |sh| {
+                        let source = std::mem::replace(&mut sh.source, definition);
+                        let name = std::mem::replace(&mut sh.name, "(anon)");
+                        let first_line = std::mem::replace(&mut sh.first_line, 0);
+                        let result = sh.list(body, fds);
+                        sh.source = source;
+                        sh.name = name;
+                        sh.first_line = first_line;
+                        Ok(result)
+                    });
                     self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
@@ -1028,6 +1159,7 @@ impl<'a> Shell<'a> {
                         self.traps.remove(sig);
                     }
                     let saved = Definition {
+                        location: location.clone(),
                         no_alias: self.no_alias,
                         rc_quotes: self.rc_quotes,
                         definition: word::bytes(definition, self.encoding).into(),
@@ -1075,9 +1207,26 @@ impl<'a> Shell<'a> {
         self.suppress_error = saved;
         code
     }
+    fn file_location(&self, line: usize) -> SourceLocation {
+        if let Some(frame) = self.callstack.last()
+            && frame.name == self.name.as_bytes()
+        {
+            return (frame.source.0.clone(), frame.source.1 + line);
+        }
+        (self.name.into(), line)
+    }
+    fn push_frame(&mut self, name: &[u8], source: SourceLocation) {
+        let caller = self.file_location(self.line);
+        self.callstack.push(CallFrame {
+            name: name.into(),
+            source,
+            caller,
+        });
+    }
     fn function_scope(
         &mut self,
         name: Option<&[u8]>,
+        location: SourceLocation,
         args: &[Vec<u8>],
         fds: &Descriptors,
         work: impl FnOnce(&mut Self) -> Result<i32>,
@@ -1096,7 +1245,7 @@ impl<'a> Shell<'a> {
         self.scopes.push(HashMap::new());
         let opts = self.options.clone();
         let emulation = self.emulation.clone();
-        self.callstack.push(name.unwrap_or(b"(anon)").into());
+        self.push_frame(name.unwrap_or(b"(anon)"), location);
         let optind = self.snapshot("OPTIND");
         let optchar = self.optchar;
         if !self.options.contains("posixbuiltins") {
@@ -1112,7 +1261,9 @@ impl<'a> Shell<'a> {
             .collect::<Vec<_>>();
         let exit = self.traps.remove("EXIT");
         let exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
+        self.eval_context.push("shfunc".into());
         let mut status = work(self);
+        self.eval_context.pop();
         let local_exit = self.traps.remove("EXIT");
         let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
         if self.options.contains("localtraps") {
@@ -1194,6 +1345,13 @@ impl<'a> Shell<'a> {
         }
         if precommand.is_none() && name == b"command" && !args.is_empty() {
             return self.simple(args, fds, Some("command"));
+        }
+        if precommand == Some("command") && matches!(name.as_slice(), b"-v" | b"-V") {
+            let lookup: &[u8] = if name == b"-v" { b"whence" } else { b"type" };
+            return self
+                .builtin(lookup, args, fds)
+                .unwrap()
+                .map(Stage::Finished);
         }
         if precommand.is_none() && name.starts_with(b"%") {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);

@@ -54,6 +54,16 @@ fn compiled_caps(data: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
         (17, "cuf1"),
         (19, "cuu1"),
         (20, "cvvis"),
+        (59, "kdch1"),
+        (61, "kcud1"),
+        (76, "khome"),
+        (77, "kich1"),
+        (79, "kcub1"),
+        (81, "knp"),
+        (82, "kpp"),
+        (83, "kcuf1"),
+        (87, "kcuu1"),
+        (164, "kend"),
         (26, "blink"),
         (27, "bold"),
         (34, "smso"),
@@ -80,6 +90,9 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "PWD",
     "OLDPWD",
     "HISTCMD",
+    "ZSH_SUBSHELL",
+    "ZSH_EVAL_CONTEXT",
+    "zsh_eval_context",
     "HISTSIZE",
     "SAVEHIST",
     "SECONDS",
@@ -102,17 +115,45 @@ impl Shell<'_> {
     }
     pub(crate) fn command_paths(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut paths = BTreeMap::new();
+        #[cfg(windows)]
+        let extensions = self
+            .environment
+            .get("PATHEXT")
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or(".COM;.EXE;.BAT;.CMD")
+            .split(';')
+            .map(|ext| ext.trim_start_matches('.'))
+            .collect::<Vec<_>>();
         for dir in env::split_paths(self.environment.get("PATH").unwrap_or_default()) {
-            let Ok(entries) = self.cwd.join(dir).read_dir() else {
+            #[cfg(windows)]
+            let mut stems = BTreeMap::new();
+            let Ok(entries) = self.cwd.join(&dir).read_dir() else {
                 continue;
             };
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file() && platform::executable(&p, &self.environment) {
+                    #[cfg(windows)]
+                    if let (Some(stem), Some(ext)) =
+                        (p.file_stem(), p.extension().and_then(|e| e.to_str()))
+                        && let Some(rank) =
+                            extensions.iter().position(|e| ext.eq_ignore_ascii_case(e))
+                    {
+                        let candidate = stems.entry(stem.to_owned()).or_insert((rank, p.clone()));
+                        if rank < candidate.0 {
+                            *candidate = (rank, p.clone());
+                        }
+                    }
                     paths
                         .entry(e.file_name().as_encoded_bytes().into())
                         .or_insert_with(|| p.as_os_str().as_encoded_bytes().into());
                 }
+            }
+            #[cfg(windows)]
+            for (stem, (_, path)) in stems {
+                paths
+                    .entry(stem.as_encoded_bytes().into())
+                    .or_insert_with(|| word::directory_bytes(&path));
             }
         }
         paths
@@ -152,7 +193,12 @@ impl Shell<'_> {
                             )) => "float",
                             Some((_, Data::Association(_))) => "association",
                             Some((_, Data::Array(_))) => "array",
-                            None if matches!(n, "path" | "fpath" | "argv" | "pipestatus") => {
+                            None if n == "ZSH_SUBSHELL" => "integer",
+                            None if matches!(
+                                n,
+                                "zsh_eval_context" | "path" | "fpath" | "argv" | "pipestatus"
+                            ) =>
+                            {
                                 "array"
                             }
                             _ => "scalar",
@@ -203,7 +249,27 @@ impl Shell<'_> {
                     .map(|e| (e.number.to_string().into_bytes(), e.command.clone()))
                     .collect(),
             ),
-            "funcstack" => Data::Array(self.callstack.iter().rev().cloned().collect()),
+            "funcsourcetrace" | "funcfiletrace" => Data::Array(
+                self.callstack
+                    .iter()
+                    .rev()
+                    .map(|frame| {
+                        let (file, line) = if name == "funcfiletrace" {
+                            &frame.caller
+                        } else {
+                            &frame.source
+                        };
+                        format!("{file}:{line}").into_bytes()
+                    })
+                    .collect(),
+            ),
+            "funcstack" => Data::Array(
+                self.callstack
+                    .iter()
+                    .rev()
+                    .map(|f| f.name.clone())
+                    .collect(),
+            ),
             "jobstates" | "jobtexts" => self.jobs.parameter(name),
             "sysparams" => Data::Association(BTreeMap::from([(
                 b"pid".into(),
@@ -277,6 +343,16 @@ impl Shell<'_> {
             ("cud1", "\n"),
             ("cub1", "\x08"),
             ("cuf1", "\x1b[C"),
+            ("kcuu1", "\x1bOA"),
+            ("kcud1", "\x1bOB"),
+            ("kcuf1", "\x1bOC"),
+            ("kcub1", "\x1bOD"),
+            ("khome", "\x1bOH"),
+            ("kend", "\x1bOF"),
+            ("kich1", "\x1b[2~"),
+            ("kdch1", "\x1b[3~"),
+            ("kpp", "\x1b[5~"),
+            ("knp", "\x1b[6~"),
             ("bold", "\x1b[1m"),
             ("sgr0", "\x1b[0m"),
         ]
