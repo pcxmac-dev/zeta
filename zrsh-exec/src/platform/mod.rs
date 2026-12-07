@@ -50,6 +50,10 @@ impl Environment {
         let key = self.key(name);
         Arc::make_mut(&mut self.0).insert(key, value.into());
     }
+    pub fn remove(&mut self, name: &str) {
+        let key = self.key(name);
+        Arc::make_mut(&mut self.0).remove(&key);
+    }
     fn entries(&self) -> impl Iterator<Item = OsString> + '_ {
         self.0.iter().map(|(k, v)| {
             let mut entry = k.clone();
@@ -105,6 +109,35 @@ pub(crate) fn spawn(
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
+    let mut denied = None;
+    for candidate in paths(name, cwd, environment) {
+        match candidate.metadata() {
+            Ok(meta) if !meta.is_file() => {
+                denied = Some(io::ErrorKind::PermissionDenied.into());
+                continue;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.kind() == io::ErrorKind::NotADirectory =>
+            {
+                continue;
+            }
+            Err(e) => {
+                denied = Some(e);
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match os::spawn(&candidate, name, args, cwd, fds, environment) {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(denied.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
+}
+
+pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
     let path = Path::new(name);
     let dirs = if path.components().count() > 1
         || name.as_encoded_bytes().contains(&b'/')
@@ -116,32 +149,7 @@ pub(crate) fn spawn(
             .map(|dir| cwd.join(dir))
             .collect()
     };
-    let mut denied = None;
-    for dir in dirs {
-        for candidate in os::candidates(dir.join(path), environment) {
-            match candidate.metadata() {
-                Ok(meta) if !meta.is_file() => {
-                    denied = Some(io::ErrorKind::PermissionDenied.into());
-                    continue;
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        || e.kind() == io::ErrorKind::NotADirectory =>
-                {
-                    continue;
-                }
-                Err(e) => {
-                    denied = Some(e);
-                    continue;
-                }
-                Ok(_) => {}
-            }
-            match os::spawn(&candidate, name, args, cwd, fds, environment) {
-                Ok(child) => return Ok(child),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Err(denied.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
+    dirs.into_iter()
+        .flat_map(|dir| os::candidates(dir.join(path), environment))
+        .collect()
 }

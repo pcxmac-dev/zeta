@@ -12,7 +12,7 @@ fn eval(source: &str) -> (Status, String, String) {
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let script = zrsh_parse::parse(source).unwrap();
-    let status = run(&script, source, "zsh", dir.path().to_owned(), &fds);
+    let status = run(&script, source, "zsh", dir.path().to_owned(), &fds, &[]);
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();
@@ -101,17 +101,12 @@ fn literal_words_and_unsupported_expansions() {
         0,
         "a bc\n\n$x\n$x\n*\ns:1\n~\n",
     );
-    for raw in [
-        "$x",
-        "$(true)",
-        "\u{60}true\u{60}",
-        "*",
-        "~user",
-        "{a,b}",
-        "=(echo x)",
-        "$((2))",
-        "a[bc]",
-    ] {
+    expect(
+        "print -rl -- * a[bc] {a,b} $((2))",
+        0,
+        "*\na[bc]\na\nb\n2\n",
+    );
+    for raw in ["=(echo x)", "<(echo x)"] {
         let (status, out, err) = eval(&format!("! print {raw}; echo lost"));
         assert_eq!((status.last, out.as_str()), (1, ""), "{raw}");
         assert!(err.contains("not yet supported"), "{raw}: {err}");
@@ -159,9 +154,7 @@ fn heredocs_bind_by_index_and_definition_time() {
         0,
         "$x 'raw'\n$v\n",
     );
-    let (s, _, err) = eval("<<E\n$x\nE\n");
-    assert_eq!(s.last, 1);
-    assert!(err.contains("not yet supported"));
+    expect("x=value; <<E\n$x\nE\n", 0, "value\n");
 }
 #[test]
 fn large_pipeline_finishes_on_eof_or_early_close() {
@@ -172,4 +165,97 @@ fn large_pipeline_finishes_on_eof_or_early_close() {
     assert_eq!((s.last, out.len(), err.len()), (0, line.len() + 1, 0));
     let (s, _, _) = eval(&format!("{{ echo '{line}'; exit 19; }} | true"));
     assert_eq!(s.pipeline, vec![141, 0]);
+}
+
+#[test]
+fn declarations_follow_dynamic_scope_and_preserve_types() {
+    expect(
+        "export outer=before; f(){ local -i outer=3+2; g; print $outer; }; g(){ (( outer *= 2 )); global=$outer; }; f; print $outer $global",
+        0,
+        "10\nbefore 10\n",
+    );
+    expect(
+        "typeset -A h=(two blue one red); h[two]+=berry; print ${(ok)h} ${h[two]}; unset 'h[one]'; print ${#h}",
+        0,
+        "one two blueberry\n1\n",
+    );
+    expect(
+        "a=(a '' c); a[-1]=d; a[1,2]=(x y); print ${a[(i)y]} ${a[(R)d]} ${a[-2,-1]}",
+        0,
+        "2 d y d\n",
+    );
+    let (s, out, e) = eval("readonly x=one; x=two; print lost");
+    assert_eq!(s.last, 1);
+    assert!(out.is_empty());
+    assert!(e.contains("read-only variable: x"));
+}
+#[test]
+fn parameters_keep_fields_through_quotes_slices_and_operators() {
+    expect(
+        r#"a=("two words" '' three); printf '<%s>\n' "${(@)a}"; print ${(j:,:)a}; print ${(s:,:)a[1]}; x=abcabc; print ${x#a*} ${x%*c} ${x/ab/Q} ${x:2:3}"#,
+        0,
+        "<two words>\n<>\n<three>\ntwo words,,three\ntwo words\nbcabc abcab Qcabc cab\n",
+    );
+    expect(
+        "unset t62; print ${t62:=hi} ${t62:+yes} ${t62:-no}; f(){ print $#; }; x='hi there'; f $x; setopt SH_WORD_SPLIT; f $x; unsetopt shwordsplit; f $x",
+        0,
+        "hi yes hi\n1\n2\n1\n",
+    );
+    expect(
+        "HOME=sub; print ~/foo {1..3} *; x='a b'; print -r -- ${(q)x}; indirect=x; print ${(UP)indirect}",
+        0,
+        "sub/foo 1 2 3 *\na\\ b\nA B\n",
+    );
+}
+#[test]
+fn special_parameters_and_function_positions() {
+    expect(
+        r#"f(){ printf '[%s]' "$0" "$#" "$@"; print; shift; print "$*" "$1"; }; set -- one two; f 'x y' '' z; print "$@" "$#"; false | true; print "$?" "$pipestatus""#,
+        0,
+        "[f][3][x y][][z]\n z \none two 2\n0 1 0\n",
+    );
+    expect(
+        "true foo; print $_; print $LINENO\nprint $LINENO; test $$ -gt 0 && test $RANDOM -lt 32768 && test $SECONDS -ge 0",
+        0,
+        "foo\n1\n2\n",
+    );
+}
+#[test]
+fn arithmetic_promotes_floats_and_short_circuits() {
+    expect(
+        "integer n=7; float f=3.5; print $((n/2)) $((n/f)); ((0 && ++n)); ((1 || 1/0)); let 'n=n**2'; print $n $((0 ? 1/0 : n-7))",
+        0,
+        "3 2.\n49 42\n",
+    );
+    expect(
+        "a=(9); n=0; (( a[++n]++ )); print $n $a; x=1; print $((x++ + 4)); print $x",
+        0,
+        "1 10\n5\n2\n",
+    );
+    for bad in ["1/0", "2+", "3=4", "2#9"] {
+        let (s, _, err) = eval(&format!("print $(({bad}))"));
+        assert_eq!(s.last, 1);
+        assert!(!err.is_empty());
+    }
+}
+#[test]
+fn eval_and_source_share_the_callers_parameters_and_functions() {
+    expect(
+        r#"print -r 'f(){ print "$x:$1"; }; x=new; return 9' >defs; x=old; source ./defs hello; print $?; eval 'x+=er'; f value; . ./defs; print $?"#,
+        0,
+        "9\nnewer:value\n9\n",
+    );
+    expect(
+        "x=outer; print \"$(x=inner; print $x; print)\" $x; f(){ print $1; }; print \"$(f 'two words')\"",
+        0,
+        "inner outer\ntwo words\n",
+    );
+}
+#[test]
+fn test_shift_and_command_lookup() {
+    expect(
+        "set -- 'one two' ''; [ $# -eq 2 ] && test -z \"$2\"; print $?; shift; print $#; f(){ :; }; whence -w f print missing; print $?; type print",
+        0,
+        "0\n1\nf: function\nprint: builtin\nmissing: none\n1\nprint is a shell builtin\n",
+    );
 }

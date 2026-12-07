@@ -1,16 +1,21 @@
 // Follows zsh Src/exec.c (execlist, execpline, execpline2) and Src/jobs.c
 // (storepipestats). Paul Falstad's zsh notice applies; see LICENSE.md.
+mod arithmetic;
+mod builtins;
+mod expansion;
 mod output;
+mod params;
 mod platform;
 mod redirect;
 #[cfg(test)]
 mod tests;
 mod word;
 
+use params::{Data, Parameter, Saved};
 use platform::Descriptors;
 use redirect::{Connected, Direction, Redirections};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
     io::{self, Write},
     path::PathBuf,
@@ -89,10 +94,33 @@ struct Shell<'a> {
     source: &'a str,
     encoding: SourceEncoding,
     name: &'a str,
+    state: Runtime,
+}
+
+#[derive(Clone)]
+struct Function {
+    definition: Arc<[u8]>,
+    documents: Vec<zrsh_lex::heredoc::HereDoc>,
+}
+
+#[derive(Clone)]
+struct Runtime {
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
-    functions: HashMap<Vec<u8>, &'a Command<'a>>,
-    variables: HashMap<String, Vec<u8>>,
+    functions: HashMap<Vec<u8>, Function>,
+    variables: BTreeMap<String, Parameter>,
+    scopes: Vec<HashMap<String, Saved>>,
+    positional: Vec<Vec<u8>>,
+    argzero: Vec<u8>,
+    previous_arg: Vec<u8>,
+    line: usize,
+    options: HashSet<String>,
+    seconds: std::time::Instant,
+    seconds_offset: i64,
+    math_depth: usize,
+    expand_depth: usize,
+    random: u32,
+    substitution_status: Option<i32>,
     environment: platform::Environment,
     last: i32,
     pipeline: Vec<i32>,
@@ -101,14 +129,35 @@ struct Shell<'a> {
     calls: usize,
 }
 
+impl std::ops::Deref for Shell<'_> {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        &self.state
+    }
+}
+impl std::ops::DerefMut for Shell<'_> {
+    fn deref_mut(&mut self) -> &mut Runtime {
+        &mut self.state
+    }
+}
+
 pub fn execute(
     script: &Script<'_>,
     source: &(impl ParseSource + ?Sized),
     name: &str,
 ) -> io::Result<Status> {
+    execute_with_args(script, source, name, &[])
+}
+
+pub fn execute_with_args(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+    args: &[std::ffi::OsString],
+) -> io::Result<Status> {
     let cwd = env::current_dir()?;
     let fds = platform::inherited()?;
-    Ok(run(script, source, name, cwd, &fds))
+    Ok(run(script, source, name, cwd, &fds, args))
 }
 
 fn run(
@@ -117,36 +166,100 @@ fn run(
     name: &str,
     cwd: PathBuf,
     fds: &Descriptors,
+    args: &[std::ffi::OsString],
 ) -> Status {
     let (source, encoding) = source.source();
     let mut environment = platform::Environment::inherited();
+    #[cfg(windows)]
+    if environment.get("HOME").is_none()
+        && environment.get("ARGV0") != Some(std::ffi::OsStr::new("sh"))
+        && let Some(home) = environment
+            .get("USERPROFILE")
+            .map(std::ffi::OsStr::to_owned)
+    {
+        environment.set("HOME", &home);
+    }
     environment.set("PWD", cwd.as_os_str());
     let mut shell = Shell {
         script,
         source,
         encoding,
         name,
-        cwd,
-        old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
-        functions: HashMap::new(),
-        variables: HashMap::new(),
-        environment,
-        last: 0,
-        pipeline: vec![0],
-        jump: None,
-        depth: 0,
-        calls: 0,
+        state: Runtime {
+            cwd,
+            old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+            functions: HashMap::new(),
+            variables: BTreeMap::new(),
+            scopes: vec![],
+            positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
+            argzero: name.as_bytes().to_vec(),
+            previous_arg: vec![],
+            line: 1,
+            options: ["functionargzero", "multios"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            seconds: std::time::Instant::now(),
+            seconds_offset: 0,
+            math_depth: 0,
+            expand_depth: 0,
+            random: std::process::id()
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos(),
+            substitution_status: None,
+            environment,
+            last: 0,
+            pipeline: vec![0],
+            jump: None,
+            depth: 0,
+            calls: 0,
+        },
     };
     let last = shell.list(&script.list, fds);
     Status {
         last,
-        pipeline: shell.pipeline,
+        pipeline: shell.state.pipeline,
     }
 }
 
 impl<'a> Shell<'a> {
-    fn literal(&self, raw: &str) -> Result<Vec<u8>> {
-        word::literal(raw, self.last, self.encoding)
+    fn evaluate(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        fds: &Descriptors,
+        function: Option<&Function>,
+    ) -> Result<i32> {
+        let source = zrsh_parse::decode_source(bytes);
+        let mut script = zrsh_parse::parse(&source).map_err(|e| Fault::error(e.message))?;
+        if let Some(def) = function {
+            script.documents.clone_from(&def.documents);
+        }
+        let mut nested = Shell {
+            script: &script,
+            source: &source,
+            encoding: source.encoding(),
+            name,
+            state: self.state.clone(),
+        };
+        let result = if function.is_some() {
+            let cmd = &script.list[0].first.commands[0];
+            let Form::Function { body, .. } = &cmd.form else {
+                return Err(Fault::error("invalid function definition"));
+            };
+            let mut io = Redirections::new(fds.clone(), Connected::new());
+            let result = io
+                .apply(&mut nested, &cmd.redirections)
+                .map(|()| nested.list(body, &io.fds));
+            io.finish()?;
+            result
+        } else {
+            Ok(nested.list(&script.list, fds))
+        };
+        self.state = nested.state;
+        result
     }
     fn report(&mut self, e: Fault, fds: &Descriptors, token: Option<&str>) -> i32 {
         if e.code == 141 {
@@ -233,7 +346,16 @@ impl<'a> Shell<'a> {
             Ok(statuses) => statuses,
             Err(e) => vec![self.report(e, fds, None)],
         };
-        let last = *self.pipeline.last().unwrap();
+        let last = if self.options.contains("pipefail") {
+            self.pipeline
+                .iter()
+                .rev()
+                .copied()
+                .find(|&v| v != 0)
+                .unwrap_or(0)
+        } else {
+            *self.pipeline.last().unwrap()
+        };
         self.last = if self.jump == Some(Jump::Unsupported) {
             1
         } else if pipe.prefix == Some(Prefix::Not) && self.jump.is_none() {
@@ -294,9 +416,32 @@ impl<'a> Shell<'a> {
         // Named functions save their redirections and open them at call time.
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
+        let token = match &cmd.form {
+            Form::Simple(parts) => parts.iter().find_map(|p| match p {
+                Part::Word(w) => Some(*w),
+                Part::Assignment { name, .. } => Some(*name),
+                _ => None,
+            }),
+            Form::Arithmetic(expr) => Some(*expr),
+            _ => None,
+        };
+        if let Some(prefix) = token
+            .and_then(|w| (w.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize))
+            .and_then(|i| self.source.get(..i))
+        {
+            self.line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+        }
+        let mut temporary = HashMap::new();
         let result = (|| {
             let words = match &cmd.form {
-                Form::Simple(parts) => Some(self.words(parts)?),
+                Form::Simple(parts) => Some(
+                    self.prepare(parts, &io.fds, &mut temporary)
+                        .inspect_err(|e| {
+                            if !e.fatal {
+                                self.jump = Some(Jump::Exit);
+                            }
+                        })?,
+                ),
                 _ => None,
             };
             if !defining {
@@ -306,20 +451,11 @@ impl<'a> Shell<'a> {
                 io.pipe_stderr()?;
             }
             match words {
-                Some(words) => self.simple(&words, &io.fds),
+                Some(prepared) => self.execute_simple(prepared, &io.fds),
                 None => self.form(cmd, &io.fds).map(Stage::Finished),
             }
         })();
-        let token = match &cmd.form {
-            Form::Simple(parts) => parts.iter().find_map(|part| {
-                if let Part::Word(w) = part {
-                    Some(*w)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        };
+        self.restore(temporary);
         let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
@@ -379,25 +515,19 @@ impl<'a> Shell<'a> {
                 Ok(result)
             }
             Form::For {
-                header:
-                    Iteration::Words {
-                        names,
-                        words: Some(words),
-                    },
+                header: Iteration::Words { names, words },
                 body,
             } => {
-                let words = words
-                    .iter()
-                    .map(|w| self.literal(w))
-                    .collect::<Result<Vec<_>>>()?;
+                let words = if let Some(words) = words {
+                    self.expand_words(words, fds)?
+                } else {
+                    self.positional.clone()
+                };
                 let mut code = 0;
                 for values in words.chunks(names.len()) {
                     for (i, name) in names.iter().enumerate() {
                         let value = values.get(i).cloned().unwrap_or_default();
-                        if self.environment.get(name).is_some() {
-                            self.environment.set(name, word::native(&value)?);
-                        }
-                        self.variables.insert((*name).into(), value);
+                        self.assign(name, Data::Scalar(value), false, fds)?;
                     }
                     code = self.list(body, fds);
                     if self.jump.is_some() {
@@ -407,7 +537,7 @@ impl<'a> Shell<'a> {
                 Ok(code)
             }
             Form::Case { subject, arms } => {
-                let subject = self.literal(subject)?;
+                let subject = self.scalar(subject, fds)?;
                 let mut fall_through = false;
                 let mut result = 0;
                 for arm in arms {
@@ -416,7 +546,7 @@ impl<'a> Shell<'a> {
                         if matches {
                             break;
                         }
-                        matches = self.literal(pattern)? == subject;
+                        matches = self.scalar(pattern, fds)? == subject;
                     }
                     if matches {
                         result = self.list(&arm.body, fds);
@@ -433,26 +563,31 @@ impl<'a> Shell<'a> {
                 arguments,
                 body,
                 traced,
+                definition,
+                documents,
             } => {
                 if *traced {
                     return Err(Fault::unsupported("traced functions"));
                 }
                 if names.is_empty() {
-                    for arg in arguments {
-                        self.literal(arg)?;
-                    }
-                    return self.call(body, fds);
+                    let args = self.expand_words(arguments, fds)?;
+                    return self.function_scope(None, &args, |sh| Ok(sh.list(body, fds)));
                 }
                 for name in names {
-                    self.functions.insert(self.literal(name)?, cmd);
+                    let key = self.scalar(name, fds)?;
+                    let saved = Function {
+                        definition: word::bytes(definition, self.encoding).into(),
+                        documents: self.script.documents[documents.clone()].to_vec(),
+                    };
+                    self.functions.insert(key, saved);
                 }
                 Ok(0)
             }
+            Form::Arithmetic(expr) => Ok(i32::from(!self.math(expr)?.truth())),
             other => Err(Fault::unsupported(match other {
                 Form::For { .. } => "non-literal for loop",
                 Form::Select { .. } => "select",
                 Form::Repeat { .. } => "repeat",
-                Form::Arithmetic(_) => "arithmetic",
                 Form::Test(_) => "[[",
                 Form::Always { .. } => "always",
                 Form::Time(_) => "time",
@@ -461,28 +596,38 @@ impl<'a> Shell<'a> {
         }
     }
 
-    fn call(&mut self, body: &'a List<'a>, fds: &Descriptors) -> Result<i32> {
+    fn function_scope(
+        &mut self,
+        name: Option<&[u8]>,
+        args: &[Vec<u8>],
+        work: impl FnOnce(&mut Self) -> Result<i32>,
+    ) -> Result<i32> {
         if self.calls >= 500 {
             return Err(Fault::error("maximum nested function level reached"));
         }
         self.calls += 1;
-        let status = self.list(body, fds);
+        let argv = std::mem::replace(&mut self.positional, args.to_vec());
+        let zero = self.argzero.clone();
+        if let Some(name) = name
+            && self.options.contains("functionargzero")
+        {
+            self.argzero = name.into();
+        }
+        self.scopes.push(HashMap::new());
+        let opts = self.options.clone();
+        let status = work(self);
+        if self.options.contains("localoptions") {
+            self.options = opts;
+        }
+        let scope = self.scopes.pop().unwrap();
+        self.restore(scope);
+        self.positional = argv;
+        self.argzero = zero;
         self.calls -= 1;
         if self.jump == Some(Jump::Return) {
             self.jump = None;
         }
-        Ok(status)
-    }
-
-    fn words(&self, parts: &[Part<'_>]) -> Result<Vec<Vec<u8>>> {
-        parts
-            .iter()
-            .map(|part| match part {
-                Part::Word(raw) => self.literal(raw),
-                Part::Assignment { .. } => Err(Fault::unsupported("assignment")),
-                Part::Precommand(p) => Err(Fault::unsupported(format!("precommand {p}"))),
-            })
-            .collect()
+        status
     }
 
     fn simple(&mut self, words: &[Vec<u8>], fds: &Descriptors) -> Result<Stage> {
@@ -491,23 +636,31 @@ impl<'a> Shell<'a> {
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
             return Ok(Stage::Finished(0));
         };
-        if let Some(&def) = self.functions.get(name) {
-            let Form::Function { body, .. } = &def.form else {
-                unreachable!()
-            };
-            let mut io = Redirections::new(fds.clone(), Connected::new());
-            let result = io
-                .apply(self, &def.redirections)
-                .and_then(|()| self.call(body, &io.fds))
-                .unwrap_or_else(|e| self.report(e, &io.fds, None));
-            io.finish()?;
+        if let Some(def) = self.functions.get(name).cloned() {
+            let result = self.function_scope(Some(name), args, |sh| {
+                sh.evaluate(
+                    &def.definition,
+                    &String::from_utf8_lossy(name),
+                    fds,
+                    Some(&def),
+                )
+            })?;
             return Ok(Stage::Finished(result));
+        }
+        if let Some(result) = self.builtin(name, args, fds) {
+            return result.map(Stage::Finished);
         }
         let status = match name.as_slice() {
             b":" | b"true" => Ok(0),
             b"false" => Ok(1),
-            b"echo" | b"print" => {
-                let bytes = output::output(name == b"echo", args)?;
+            b"echo" => {
+                let bytes = if self.options.contains("bsdecho") {
+                    let mut a = vec![b"-E".to_vec()];
+                    a.extend_from_slice(args);
+                    output::output(true, &a)?
+                } else {
+                    output::output(true, args)?
+                };
                 if let Ok(mut out) = platform::file(fds, 1) {
                     out.write_all(&bytes)?;
                 }
@@ -517,12 +670,7 @@ impl<'a> Shell<'a> {
                 let name = String::from_utf8_lossy(name);
                 let code = match args {
                     [] => self.last,
-                    [n] => String::from_utf8_lossy(n).parse::<i64>().map_err(|_| {
-                        Fault::unsupported(format!(
-                            "{name} arithmetic argument {}",
-                            String::from_utf8_lossy(n)
-                        ))
-                    })? as i32,
+                    [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
                     _ => return Err(Fault::error(format!("{name}: too many arguments"))),
                 };
                 self.jump = Some(if name == "exit" {
@@ -549,15 +697,12 @@ impl<'a> Shell<'a> {
             args
         };
         let dest = match args {
-            [] if self.variables.contains_key("HOME") => {
-                PathBuf::from(word::native(&self.variables["HOME"])?)
-            }
-            [] => self
-                .environment
-                .get("HOME")
-                .or_else(|| self.environment.get("USERPROFILE"))
-                .map(PathBuf::from)
-                .ok_or_else(|| Fault::error("HOME not set"))?,
+            [] => PathBuf::from(word::native(
+                &self
+                    .get("HOME")
+                    .ok_or_else(|| Fault::error("HOME not set"))?
+                    .scalar(),
+            )?),
             [s] if s == b"-" => self
                 .old_cwd
                 .clone()
@@ -565,13 +710,26 @@ impl<'a> Shell<'a> {
             [s] => PathBuf::from(word::native(s)?),
             _ => return Err(Fault::error("too many arguments")),
         };
-        let path = platform::directory(&self.cwd.join(&dest))
-            .map_err(|e| Fault::path(&dest.to_string_lossy(), e))?;
+        let direct = platform::directory(&self.cwd.join(&dest));
+        let mut searched = false;
+        let path = match direct {
+            Ok(path) => path,
+            Err(e) if dest.is_relative() && !dest.starts_with(".") && !dest.starts_with("..") => {
+                let cdpath = self.get("CDPATH").unwrap_or_default().scalar();
+                let path = env::split_paths(word::native(&cdpath)?)
+                    .find_map(|dir| platform::directory(&self.cwd.join(dir).join(&dest)).ok())
+                    .ok_or_else(|| Fault::path(&dest.to_string_lossy(), e))?;
+                searched = true;
+                path
+            }
+            Err(e) => return Err(Fault::path(&dest.to_string_lossy(), e)),
+        };
         self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
-        self.environment
-            .set("OLDPWD", self.old_cwd.as_ref().unwrap().as_os_str());
-        self.environment.set("PWD", self.cwd.as_os_str());
-        if args.first().is_some_and(|s| s == b"-") {
+        let old = self.old_cwd.clone().unwrap();
+        let cwd = self.cwd.clone();
+        self.environment.set("OLDPWD", old.as_os_str());
+        self.environment.set("PWD", cwd.as_os_str());
+        if searched || args.first().is_some_and(|s| s == b"-") {
             writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
         }
         Ok(0)

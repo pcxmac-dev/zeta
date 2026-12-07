@@ -29,21 +29,25 @@ fn run(
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
-    let (name, bytes) = match args {
-        [flag, source] if flag == "-c" => ("zsh".into(), source.as_encoded_bytes().to_vec()),
+    let (name, bytes, positional) = match args {
+        [flag, source, rest @ ..] if flag == "-c" => (
+            rest.first()
+                .map_or_else(|| "zsh".into(), |s| s.to_string_lossy()),
+            source.as_encoded_bytes().to_vec(),
+            rest.get(1..).unwrap_or_default(),
+        ),
         [] => {
             let mut bytes = vec![];
             stdin.read_to_end(&mut bytes).map_err(io_error)?;
-            ("zsh".into(), bytes)
+            ("zsh".into(), bytes, &[][..])
         }
         [flag] if flag == "-c" => return Err(usage()),
-        [file] => {
+        [file, rest @ ..] => {
             let name = file.to_string_lossy();
             let bytes = fs::read(file)
                 .map_err(|_| (127, format!("zrsh: can't open input file: {name}")))?;
-            (name, bytes)
+            (name, bytes, rest)
         }
-        _ => return Err(usage()),
     };
     let source = decode_source(&bytes);
     let ast = parse(&source).map_err(|err| {
@@ -61,9 +65,11 @@ fn run(
     if check || dump {
         Ok(0)
     } else {
-        Ok(zrsh_exec::execute(&ast, &source, &name)
-            .map_err(io_error)?
-            .last as u8)
+        Ok(
+            zrsh_exec::execute_with_args(&ast, &source, &name, positional)
+                .map_err(io_error)?
+                .last as u8,
+        )
     }
 }
 

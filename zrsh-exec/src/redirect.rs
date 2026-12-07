@@ -35,7 +35,7 @@ impl Redirections {
             workers: Vec::new(),
         }
     }
-    pub fn apply(&mut self, shell: &Shell<'_>, redirects: &[Redirect<'_>]) -> Result<()> {
+    pub fn apply(&mut self, shell: &mut Shell<'_>, redirects: &[Redirect<'_>]) -> Result<()> {
         for redir in redirects {
             let input = redir.operator.starts_with('<');
             let fd = match redir.fd {
@@ -48,15 +48,41 @@ impl Redirections {
             };
             let file = if let Some(i) = redir.document {
                 let doc = &shell.script.documents[i];
-                let body = word::document(&doc.text, doc.quoted, shell.encoding)?;
+                let body = if doc.quoted {
+                    word::bytes(&doc.text, shell.encoding)
+                } else {
+                    // Here-documents have double-quote backslash rules and literal quotes.
+                    let mut raw = String::from("\"");
+                    let mut it = doc.text.chars().peekable();
+                    while let Some(c) = it.next() {
+                        match c {
+                            '"' => raw.push_str("\\\""),
+                            '\\' if it.peek().is_some_and(|c| "\\$\x60\n".contains(*c)) => {
+                                raw.push(c);
+                                raw.push(it.next().unwrap());
+                            }
+                            '\\' => raw.push_str("\\\\"),
+                            _ => raw.push(c),
+                        }
+                    }
+                    raw.push('"');
+                    shell.scalar(&raw, &self.fds)?
+                };
                 let mut file = tempfile::tempfile()?;
                 file.write_all(&body)?;
                 file.rewind()?;
                 Arc::new(file)
             } else {
-                let bytes = shell.literal(redir.target)?;
+                let bytes = shell.scalar(redir.target, &self.fds)?;
                 let name = String::from_utf8_lossy(&bytes);
                 match redir.operator {
+                    "<<<" => {
+                        let mut file = tempfile::tempfile()?;
+                        file.write_all(&bytes)?;
+                        file.write_all(b"\n")?;
+                        file.rewind()?;
+                        Arc::new(file)
+                    }
                     ">&" | "<&" if name == "-" => {
                         self.fds.insert(fd, None);
                         self.connected.remove(&fd);
