@@ -10,12 +10,35 @@ enum Case {
     Exact,
     Fold,
     Lower,
+    Filesystem,
 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct Flags {
     case: Case,
     capture: bool,
     approximate: bool,
+}
+impl Flags {
+    pub fn filename() -> Self {
+        Self {
+            case: if cfg!(windows) {
+                Case::Filesystem
+            } else {
+                Case::Exact
+            },
+            ..Self::default()
+        }
+    }
+    pub fn exclusion(self) -> Self {
+        Self {
+            approximate: false,
+            capture: false,
+            ..self
+        }
+    }
+    pub fn scan_literals(self) -> bool {
+        matches!(self.case, Case::Fold | Case::Lower) || self.approximate
+    }
 }
 
 enum Member {
@@ -41,12 +64,14 @@ enum Node {
 pub(crate) struct Pattern {
     root: Node,
     captures: usize,
+    pub(super) flags: Flags,
 }
 struct Parser {
     chars: Vec<char>,
     at: usize,
     extended: bool,
     captures: usize,
+    end_flags: Flags,
 }
 
 impl Parser {
@@ -74,13 +99,13 @@ impl Parser {
         loop {
             let mut flags = flags;
             let base = self.sequence(&mut flags, depth)?;
+            if depth == 0 {
+                self.end_flags = flags;
+            }
             let mut except = vec![];
             while self.exclusion() {
                 self.at += 1;
-                let mut exclude_flags = Flags {
-                    approximate: false,
-                    ..flags
-                };
+                let mut exclude_flags = flags.exclusion();
                 except.push(self.sequence(&mut exclude_flags, depth)?);
             }
             branches.push(if except.is_empty() {
@@ -214,7 +239,7 @@ impl Atom {
         let lower = |c: char| c.to_lowercase().next().unwrap();
         let in_range = |a: char, b: char| {
             (a..=b).contains(&c)
-                || (matches!(case, Case::Fold)
+                || (matches!(case, Case::Fold | Case::Filesystem)
                     || matches!(case, Case::Lower) && a.is_lowercase() && b.is_lowercase())
                     && (lower(a)..=lower(b)).contains(&lower(c))
         };
@@ -224,7 +249,10 @@ impl Atom {
             Self::Class(negated, set) => {
                 *negated
                     != set.iter().any(|m| match m {
-                        Member::Range(a, b) => (*a..=*b).contains(&c),
+                        Member::Range(a, b) => {
+                            (*a..=*b).contains(&c)
+                                || matches!(case, Case::Filesystem) && in_range(*a, *b)
+                        }
                         Member::Class(name) => class_contains(name, c),
                     })
             }
@@ -443,6 +471,7 @@ impl Pattern {
             at: 0,
             extended,
             captures: 0,
+            end_flags: flags,
         };
         let root = parser
             .expression(flags, 0)
@@ -453,6 +482,7 @@ impl Pattern {
         Ok(Self {
             root,
             captures: parser.captures.min(9),
+            flags: parser.end_flags,
         })
     }
     fn matched(

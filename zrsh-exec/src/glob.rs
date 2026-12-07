@@ -1,0 +1,483 @@
+//! Filename generation follows zsh Src/glob.c. Paul Falstad's notice applies (LICENSE.md).
+use super::{
+    Fault, Result, Shell,
+    pattern::{Flags, Pattern},
+    word,
+};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+#[derive(Default)]
+pub(super) struct Group {
+    matched: bool,
+    missed: bool,
+}
+impl Group {
+    pub fn finish(self) -> Result<()> {
+        if self.missed && !self.matched {
+            Err(Fault::error("no match"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Default)]
+struct Qualifiers {
+    types: Vec<u8>,
+    null: bool,
+    dots: bool,
+    by_time: bool,
+    larger: Option<u64>,
+    index: Option<isize>,
+    modifiers: Vec<u8>,
+}
+
+fn unquote(s: &[u8]) -> Vec<u8> {
+    let mut iter = s.iter().copied();
+    let mut out = vec![];
+    while let Some(c) = iter.next() {
+        out.push(if c == b'\\' {
+            iter.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    out
+}
+
+// Only a final, unescaped parenthesis pair without alternation or nested
+// groups is a bare qualifier. Slash inside the pair is a file-type test.
+fn qualifier_start(s: &[u8]) -> Option<usize> {
+    let mut open = None;
+    let mut escaped = false;
+    for (i, &b) in s.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'(' => open = Some(i),
+            b'|' => open = None,
+            b')' if i + 1 == s.len() => return open.filter(|&j| j > 0 && s[j + 1] != b'#'),
+            b')' => open = None,
+            _ => {}
+        }
+    }
+    None
+}
+impl Qualifiers {
+    fn parse(mut s: &[u8]) -> Result<Self> {
+        let mut q = Self::default();
+        while let Some((&b, rest)) = s.split_first() {
+            s = rest;
+            match b {
+                b'.' | b'/' | b'@' | b'*' => q.types.push(b),
+                b'N' => q.null = true,
+                b'D' => q.dots = true,
+                b'o' if s.starts_with(b"n") || s.starts_with(b"m") => {
+                    q.by_time = s[0] == b'm';
+                    s = &s[1..];
+                }
+                b'L' if s.starts_with(b"+") => {
+                    let len = s[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    q.larger = Some(
+                        std::str::from_utf8(&s[1..1 + len])
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| Fault::error("invalid size qualifier"))?,
+                    );
+                    s = &s[1 + len..];
+                }
+                b'[' => {
+                    let end = s
+                        .iter()
+                        .position(|&c| c == b']')
+                        .ok_or_else(|| Fault::error("invalid glob subscript"))?;
+                    q.index = Some(
+                        std::str::from_utf8(&s[..end])
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| Fault::error("invalid glob subscript"))?,
+                    );
+                    s = &s[end + 1..];
+                }
+                b':' if s.first().is_some_and(|c| b"thre".contains(c)) => {
+                    q.modifiers.push(s[0]);
+                    s = &s[1..];
+                }
+                _ => {
+                    return Err(Fault::error(format!(
+                        "unknown file attribute: {}",
+                        char::from(b)
+                    )));
+                }
+            }
+        }
+        Ok(q)
+    }
+    fn accepts(&self, _path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> bool {
+        self.larger.is_none_or(|n| meta.len() > n)
+            && self.types.iter().all(|b| match b {
+                b'.' => meta.is_file(),
+                b'/' => meta.is_dir(),
+                b'@' => meta.is_symlink(),
+                b'*' => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                    }
+                    #[cfg(windows)]
+                    {
+                        meta.is_file() && super::platform::executable(_path, &_shell.environment)
+                    }
+                }
+                _ => false,
+            })
+    }
+}
+fn modify(mut name: Vec<u8>, mods: &[u8]) -> Vec<u8> {
+    for m in mods {
+        while name.len() > 1 && name.ends_with(b"/") {
+            name.pop();
+        }
+        let tail = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        let dot = name[tail..]
+            .iter()
+            .rposition(|&b| b == b'.')
+            .map(|i| i + tail);
+        match m {
+            b't' => {
+                name.drain(..tail);
+            }
+            b'h' => {
+                if tail == 0 {
+                    name = b".".to_vec();
+                } else {
+                    name.truncate((tail - 1).max(1));
+                }
+            }
+            b'r' => {
+                if let Some(i) = dot {
+                    name.truncate(i);
+                }
+            }
+            b'e' => {
+                name = dot.map_or_else(Vec::new, |i| name[i + 1..].to_vec());
+            }
+            _ => unreachable!(),
+        }
+    }
+    name
+}
+
+fn magic(s: &[u8], extended: bool) -> bool {
+    let mut iter = s.iter().copied();
+    while let Some(c) = iter.next() {
+        if c == b'\\' {
+            iter.next();
+        } else if b"*?[(".contains(&c)
+            || extended && (b"#^".contains(&c) || c == b'~' && iter.len() > 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+// An exclusion after the path matches its complete spelling, including slashes.
+fn exclusions(source: &[u8], extended: bool) -> Vec<&[u8]> {
+    if !extended {
+        return vec![source];
+    }
+    let mut parts = vec![];
+    let (mut start, mut depth, mut class) = (0, 0usize, false);
+    let mut bytes = source.iter().copied().enumerate();
+    while let Some((i, b)) = bytes.next() {
+        match b {
+            b'\\' => {
+                bytes.next();
+            }
+            b']' if class => class = false,
+            _ if class => {}
+            b'[' => class = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'~' if depth == 0 && i + 1 < source.len() => {
+                parts.push(&source[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&source[start..]);
+    parts
+}
+enum Segment {
+    Literal(Vec<u8>),
+    Wild(Pattern),
+    Recursive(bool),
+}
+
+#[derive(Clone)]
+struct Cursor {
+    path: PathBuf,
+    name: Vec<u8>,
+    segment: usize,
+    ancestors: Vec<PathBuf>,
+    edited: bool,
+}
+impl Cursor {
+    fn child(&self, name: &[u8]) -> Result<Self> {
+        let mut child = self.clone();
+        child.path.push(word::native(name)?);
+        if !child.name.is_empty()
+            && !child.name.ends_with(b"/")
+            && !(cfg!(windows) && child.name.len() == 2 && child.name[1] == b':')
+        {
+            child.name.push(b'/');
+        }
+        child.name.extend(name);
+        Ok(child)
+    }
+}
+fn hidden(entry: &fs::DirEntry) -> bool {
+    if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().is_ok_and(|m| m.file_attributes() & 2 != 0)
+    }
+    #[cfg(unix)]
+    false
+}
+
+impl Shell<'_> {
+    /// Receives the expanded bytes and their escaped pattern spelling. Only a
+    /// syntactically active pattern contributes to CSH_NULL_GLOB's group.
+    pub(super) fn generate(
+        &self,
+        bytes: Vec<u8>,
+        source: Vec<u8>,
+        group: &mut Group,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let ext = self.options.contains("extendedglob");
+        let start = self
+            .options
+            .contains("bareglobqual")
+            .then(|| qualifier_start(&source))
+            .flatten();
+        if start.is_none() && !magic(&source, ext) {
+            out.push(bytes);
+            return Ok(());
+        }
+        let mut source = source.as_slice();
+        let mut q = if let Some(start) = start {
+            let q = Qualifiers::parse(&unquote(&source[start + 1..source.len() - 1]))?;
+            source = &source[..start];
+            q
+        } else {
+            Qualifiers::default()
+        };
+        q.dots |= self.options.contains("globdots");
+        let mut matches = self.scan(source, &q, ext)?;
+        matches.sort_by(|a, b| {
+            if q.by_time {
+                b.1.cmp(&a.1).then(a.0.cmp(&b.0))
+            } else {
+                a.0.cmp(&b.0)
+            }
+        });
+        if matches.is_empty() {
+            if q.null || self.options.contains("nullglob") {
+                return Ok(());
+            }
+            if self.options.contains("cshnullglob") {
+                group.missed = true;
+                return Ok(());
+            }
+            if self.options.contains("nomatch") {
+                return Err(Fault::error(format!(
+                    "no matches found: {}",
+                    String::from_utf8_lossy(&bytes)
+                )));
+            }
+            out.push(bytes);
+        } else {
+            group.matched = true;
+            if let Some(n) = q.index {
+                let i = if n < 0 {
+                    matches.len().checked_add_signed(n)
+                } else {
+                    Some(n.saturating_sub(1) as usize)
+                };
+                if let Some(i) = i.filter(|&i| i < matches.len()) {
+                    out.push(matches.swap_remove(i).0);
+                }
+            } else {
+                out.extend(matches.into_iter().map(|(name, _)| name));
+            }
+        }
+        Ok(())
+    }
+
+    fn scan(
+        &self,
+        source: &[u8],
+        q: &Qualifiers,
+        ext: bool,
+    ) -> Result<Vec<(Vec<u8>, Option<SystemTime>)>> {
+        let sections = exclusions(source, ext);
+        let mut source = sections[0];
+        let mut flags = Flags::filename();
+        // Flags before an absolute path apply from its root.
+        if ext
+            && source.starts_with(b"(#")
+            && let Some(end) = source.windows(2).position(|s| s == b")/")
+            && !source[..end].contains(&b')')
+        {
+            flags = Pattern::compile(&source[..=end], true, flags)?.flags;
+            source = &source[end + 1..];
+        }
+        let mut prefix = vec![];
+        if cfg!(windows)
+            && source.len() >= 2
+            && source[0].is_ascii_alphabetic()
+            && source[1] == b':'
+        {
+            prefix.extend(&source[..2]);
+            source = &source[2..];
+        }
+        let rooted = source.iter().take_while(|&&b| b == b'/').count();
+        prefix.extend_from_slice(&source[..rooted]);
+        let path = self.cwd.join(word::native(&prefix)?);
+        let trailing = source.ends_with(b"/");
+        let parts: Vec<_> = source[rooted..]
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut segments = vec![];
+        for (i, part) in parts.iter().enumerate() {
+            let segment = if (i + 1 < parts.len() || trailing) && matches!(*part, b"**" | b"***") {
+                Segment::Recursive(*part == b"***")
+            } else if magic(part, ext) || flags.scan_literals() {
+                let pat = Pattern::compile(part, ext, flags)?;
+                flags = pat.flags;
+                Segment::Wild(pat)
+            } else {
+                Segment::Literal(unquote(part))
+            };
+            segments.push(segment);
+        }
+        let except = sections[1..]
+            .iter()
+            .map(|s| Pattern::compile(s, ext, flags.exclusion()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut todo = vec![Cursor {
+            path,
+            name: prefix,
+            segment: 0,
+            ancestors: vec![],
+            edited: false,
+        }];
+        let mut matches = vec![];
+        let mut names = HashSet::new();
+        while let Some(mut here) = todo.pop() {
+            let Some(segment) = segments.get(here.segment) else {
+                let Ok(meta) = fs::symlink_metadata(&here.path) else {
+                    continue;
+                };
+                if trailing && !here.path.is_dir() || !q.accepts(&here.path, &meta, self) {
+                    continue;
+                }
+                if trailing && !here.name.ends_with(b"/") {
+                    if here.name.is_empty() {
+                        here.name.push(b'.');
+                    }
+                    here.name.push(b'/');
+                }
+                if !except.iter().any(|p| p.matches(&here.name)) && names.insert(here.name.clone())
+                {
+                    matches.push((
+                        modify(here.name, &q.modifiers),
+                        if q.by_time {
+                            meta.modified().ok()
+                        } else {
+                            None
+                        },
+                    ));
+                }
+                continue;
+            };
+            if let Segment::Literal(name) = segment {
+                let mut child = here.child(name)?;
+                child.segment += 1;
+                child.ancestors.clear();
+                todo.push(child);
+                continue;
+            }
+            let recursive = matches!(segment, Segment::Recursive(_));
+            if recursive {
+                if matches!(segment, Segment::Recursive(true)) {
+                    let Ok(real) = here.path.canonicalize() else {
+                        continue;
+                    };
+                    if here.ancestors.contains(&real) {
+                        continue;
+                    }
+                    here.ancestors.push(real);
+                }
+                let mut next = here.clone();
+                next.segment += 1;
+                next.ancestors.clear();
+                todo.push(next);
+            }
+            let Ok(entries) = fs::read_dir(&here.path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let dot = !q.dots && name.as_encoded_bytes().starts_with(b".");
+                if !q.dots && hidden(&entry) && (recursive || !dot) {
+                    continue;
+                }
+                let mut edited = here.edited;
+                match segment {
+                    Segment::Recursive(follow) => {
+                        let directory = if *follow {
+                            entry.path().is_dir()
+                        } else {
+                            entry.file_type().is_ok_and(|t| t.is_dir())
+                        };
+                        if !directory {
+                            continue;
+                        }
+                    }
+                    Segment::Wild(pat) => {
+                        let Some(cost) = pat.filename_match(name.as_encoded_bytes(), edited, dot)
+                        else {
+                            continue;
+                        };
+                        edited = cost;
+                    }
+                    _ => {}
+                }
+                let mut child = here.child(name.as_encoded_bytes())?;
+                child.edited = edited;
+                if !recursive {
+                    child.segment += 1;
+                }
+                todo.push(child);
+            }
+        }
+        Ok(matches)
+    }
+}

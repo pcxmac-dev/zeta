@@ -40,23 +40,32 @@ enum Initializer {
     Value(Data),
     Indexed(Vec<ArrayItem>),
 }
-struct ArrayItem {
+struct ArrayItem<T = Vec<u8>> {
     key: Option<(Vec<u8>, bool)>,
-    value: Vec<u8>,
+    value: T,
 }
 struct Assignment {
     name: String,
     data: Initializer,
     append: bool,
 }
-enum Operand {
-    Word(Vec<u8>),
+enum Operand<T = Vec<u8>> {
+    Word(T),
     Assign(Assignment),
 }
 pub(super) struct Prepared {
     words: Vec<Vec<u8>>,
     declaration: Vec<Operand>,
     nullcmd: bool,
+}
+
+fn option_key(name: &str) -> (&str, bool) {
+    match name {
+        "nounset" | "nomatch" | "norcs" => (name, false),
+        "unset" => ("nounset", true),
+        s if s.starts_with("no") => (&s[2..], true),
+        s => (s, false),
+    }
 }
 
 impl Shell<'_> {
@@ -70,8 +79,9 @@ impl Shell<'_> {
         let data = match value {
             Value::Scalar(s) => Initializer::Value(Data::Scalar(self.scalar(s, fds)?)),
             Value::Array(a) => {
-                let mut items = vec![];
+                let mut fields = vec![];
                 let mut indexed = false;
+                let mut group = glob::Group::default();
                 for &raw in a {
                     if raw.starts_with('[')
                         && let Ok(end) = expansion::balanced(raw, '[', ']')
@@ -81,18 +91,41 @@ impl Shell<'_> {
                             .or_else(|| raw[end..].strip_prefix('=').map(|s| (false, s)))
                     {
                         indexed = true;
-                        items.push(ArrayItem {
+                        fields.push(ArrayItem {
                             key: Some((self.scalar(&raw[1..end - 1], fds)?, append)),
-                            value: self.scalar(rhs, fds)?,
+                            value: expansion::Field::literal(self.scalar(rhs, fds)?),
                         });
                     } else {
-                        items.extend(
-                            self.expand(raw, fds, false)?
+                        fields.extend(
+                            self.fields(raw, fds, expansion::Mode::Argument)?
                                 .into_iter()
                                 .map(|value| ArrayItem { key: None, value }),
                         );
                     }
                 }
+                let mut items = vec![];
+                for item in fields {
+                    if item.key.is_some() {
+                        items.push(ArrayItem {
+                            key: item.key,
+                            value: item.value.bytes,
+                        });
+                    } else {
+                        let mut values = vec![];
+                        item.value.filenames(
+                            self,
+                            self.options.contains("glob"),
+                            &mut group,
+                            &mut values,
+                        )?;
+                        items.extend(
+                            values
+                                .into_iter()
+                                .map(|value| ArrayItem { key: None, value }),
+                        );
+                    }
+                }
+                group.finish()?;
                 if indexed {
                     Initializer::Indexed(items)
                 } else {
@@ -186,24 +219,28 @@ impl Shell<'_> {
         self.substitution_status = None;
         let mut prefix = vec![];
         let mut words = vec![];
-        let mut declaration = vec![];
+        let mut operands = vec![];
         let mut declaring = false;
+        let mut pending = Vec::new();
+        let mut group = glob::Group::default();
+        let mut generate = self.options.contains("glob");
         for part in parts {
             match part {
-                Part::Precommand("noglob" | "nocorrect") => {}
+                Part::Precommand("noglob") => generate = false,
+                Part::Precommand("nocorrect") => {}
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {
-                    let mut fields = self.expand(w, fds, false)?;
+                    let fields = self.fields(w, fds, expansion::Mode::Argument)?;
                     if declaring {
-                        declaration.extend(fields.into_iter().map(Operand::Word));
+                        operands.extend(fields.into_iter().map(Operand::Word));
                     } else {
-                        if words.is_empty() {
+                        if pending.is_empty() {
                             declaring = fields
                                 .first()
-                                .and_then(|f| std::str::from_utf8(f).ok())
+                                .and_then(|f| std::str::from_utf8(&f.bytes).ok())
                                 .is_some_and(|n| DECLARATIONS.contains(&n));
                         }
-                        words.append(&mut fields);
+                        pending.extend(fields);
                     }
                 }
                 Part::Assignment {
@@ -211,7 +248,7 @@ impl Shell<'_> {
                     value,
                     append,
                 } if declaring => {
-                    declaration.push(Operand::Assign(
+                    operands.push(Operand::Assign(
                         self.assignment_value(name, value, *append, fds)?,
                     ));
                 }
@@ -222,6 +259,21 @@ impl Shell<'_> {
                 } => prefix.push((*name, value, *append)),
             }
         }
+        for field in pending {
+            field.filenames(self, generate, &mut group, &mut words)?;
+        }
+        let mut declaration = vec![];
+        for operand in operands {
+            match operand {
+                Operand::Word(field) => {
+                    let mut values = vec![];
+                    field.filenames(self, generate, &mut group, &mut values)?;
+                    declaration.extend(values.into_iter().map(Operand::Word));
+                }
+                Operand::Assign(a) => declaration.push(Operand::Assign(a)),
+            }
+        }
+        group.finish()?;
         // Prefix assignment RHSs expand in order after command arguments.
         for (name, value, append) in prefix {
             let a = self.assignment_value(name, value, append, fds)?;
@@ -718,25 +770,19 @@ impl Shell<'_> {
     }
     fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
         let name = name.to_ascii_lowercase().replace('_', "");
-        let (key, invert) = match &*name {
-            "nounset" => ("nounset", false),
-            "unset" => ("nounset", true),
-            "noglob" => ("glob", true),
-            "norcs" => ("norcs", false),
-            s if s.starts_with("no") => (&s[2..], true),
-            s => (s, false),
-        };
+        let (key, invert) = option_key(&name);
         enable ^= invert;
-        if key == "glob" && enable {
-            return Err(Fault::error(
-                "filename generation is not implemented (NO_GLOB is active)",
-            ));
-        }
         if !matches!(
             key,
             "shwordsplit"
                 | "nounset"
                 | "glob"
+                | "nomatch"
+                | "nullglob"
+                | "cshnullglob"
+                | "globdots"
+                | "globsubst"
+                | "bareglobqual"
                 | "extendedglob"
                 | "ignorebraces"
                 | "cprecedences"
@@ -830,7 +876,8 @@ impl Shell<'_> {
                     b"-w" => path.metadata().is_ok_and(|m| !m.permissions().readonly()),
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");
-                        self.options.contains(&key)
+                        let (name, invert) = option_key(&key);
+                        self.options.contains(name) != invert
                     }
                     b"-v" => self.get(&text(v)).is_some(),
                     _ => return Err(Fault::error(format!("unknown condition: {}", text(op)))),

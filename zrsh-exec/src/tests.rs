@@ -8,11 +8,14 @@ use tempfile::{tempdir, tempfile};
 fn eval(source: &str) -> (Status, String, String) {
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
+    eval_at(source, dir.path())
+}
+fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let script = zrsh_parse::parse(source).unwrap();
-    let status = run(&script, source, "zsh", dir.path().to_owned(), &fds, &[]);
+    let status = run(&script, source, "zsh", cwd.to_owned(), &fds, &[]);
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();
@@ -22,6 +25,7 @@ fn eval(source: &str) -> (Status, String, String) {
     };
     (status, read(1), read(2))
 }
+
 #[test]
 fn extended_patterns_share_captures_and_character_boundaries() {
     expect(
@@ -37,6 +41,129 @@ fn extended_patterns_share_captures_and_character_boundaries() {
         "AbBA 7 1 5 4 5\nupper-is-literal\n0\nok\ncaf fé c_é\nmixed\n",
     );
 }
+#[test]
+fn filenames_expand_after_substitutions_and_before_redirects() {
+    expect(
+        r#"print *.log $(print old >sub.log); print new >s*.log; <sub.log
+        x='*.log'; print -r -- $x "$x" $~x '*.log' \*.log
+        a=(sub/*.txt(N) *.log); print $a; a=(*.new $( : > file.new )); print $a
+        noglob print *.log; print {s*,missing*}(N)
+        print literal <<< *.log"#,
+        0,
+        "sub.log\nnew\n*.log *.log sub.log *.log *.log\nsub.log\nfile.new\n*.log\nsub sub.log\nliteral\n",
+    );
+    let dir = tempdir().unwrap();
+    for f in ["a", "b"] {
+        fs::write(dir.path().join(f), b"keep").unwrap();
+    }
+    let (status, _, err) = eval_at("print lost > [ab]", dir.path());
+    assert_eq!(status.last, 1);
+    assert!(err.contains("ambiguous redirect"));
+    for f in ["a", "b"] {
+        assert_eq!(fs::read(dir.path().join(f)).unwrap(), b"keep");
+    }
+    let (_, _, err) = eval_at("print lost > missing*(N)", dir.path());
+    assert!(err.contains("redirection failed (no match)"));
+}
+
+#[test]
+fn glob_options_apply_per_command_and_per_pattern() {
+    expect(
+        r#"setopt csh_null_glob
+        print missing* sub* missing2*
+        (print missing* literal) 2>/dev/null || print all-missing
+        print sub* missing*(N)
+        setopt null_glob; print a missing* b
+        unsetopt null_glob csh_null_glob nomatch; print missing*
+        setopt no_glob; [[ -o NO_GLOB ]] && print s*; unsetopt no_glob; print s*"#,
+        0,
+        "sub\nall-missing\nsub\na b\nmissing*\ns*\nsub\n",
+    );
+    let (s, out, err) = eval("print missing*; print lost");
+    assert_eq!((s.last, out.as_str()), (1, ""));
+    assert!(err.contains("no matches found: missing*"));
+}
+
+#[test]
+fn glob_qualifiers_filter_sort_select_and_modify_names() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    for (f, size, time) in [
+        ("b.txt", 5, 3),
+        ("a.log", 3, 1),
+        ("c.txt", 1, 2),
+        (".dot", 0, 0),
+    ] {
+        let file = fs::File::create(root.join(f)).unwrap();
+        file.set_len(size).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + time))
+            .unwrap();
+    }
+    fs::write(root.join("sub/name.txt"), b"").unwrap();
+    let (status, out, err) = eval_at(
+        r#"print *(.on); print *(/); print *(.om); print *(.L+3)
+        print *(.[2]) *(.[-1]); print sub/*(:t) sub/*(:h) sub/*(:r) sub/*(:e)
+        print *(.D); setopt glob_dots; print *(.); unsetopt glob_dots; print *(.)
+        setopt extendedglob; print **/*.txt~sub/*
+        print **/*.txt; print ***/*.txt; print (#i)SuB/NAME.TXT; print (.dot|absent)"#,
+        root,
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        concat!(
+            "a.log b.txt c.txt\nsub\nb.txt c.txt a.log\nb.txt\n",
+            "b.txt c.txt\nname.txt sub sub/name txt\n.dot a.log b.txt c.txt\n.dot a.log b.txt c.txt\n",
+            "a.log b.txt c.txt\nb.txt c.txt\nb.txt c.txt sub/name.txt\nb.txt c.txt sub/name.txt\nsub/name.txt\n.dot\n"
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_globs_follow_links_only_for_three_stars() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("real")).unwrap();
+    fs::write(root.join("real/bin"), b"").unwrap();
+    fs::set_permissions(root.join("real/bin"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("real", root.join("link")).unwrap();
+    symlink("absent", root.join("dangling")).unwrap();
+    symlink("..", root.join("real/back")).unwrap();
+    let (s, out, err) = eval_at("print *(@); print **/bin(*); print ***/bin(*)", root);
+    assert_eq!((s.last, err.as_str()), (0, ""));
+    assert_eq!(out, "dangling link\nreal/bin\nlink/bin real/bin\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_globs_preserve_spelling_and_respect_hidden_attributes() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("Sub")).unwrap();
+    fs::write(root.join("Sub/Tool.EXE"), b"").unwrap();
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .attributes(2)
+        .open(root.join("Sub/secret.txt"))
+        .unwrap();
+    let source = format!(
+        r#"print sub\*.exe(*) ; print 'Sub\'*(D:t); print '{}'/*.exe(:t); print Sub/*(:t); print {}\*.EXE(:t)"#,
+        root.join("Sub").display(),
+        root.join("Sub").display().to_string().replace(' ', "' '")
+    );
+    let (s, out, err) = eval_at(&source, root);
+    assert_eq!((s.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "sub/Tool.EXE\nTool.EXE secret.txt\nTool.EXE\nTool.EXE\nTool.EXE\n"
+    );
+}
+
 #[test]
 fn capture_offsets_and_empty_matches_survive_parameter_replacement() {
     expect(
@@ -160,7 +287,7 @@ fn literal_words_and_unsupported_expansions() {
         "a bc\n\n$x\n$x\n*\ns:1\n~\n",
     );
     expect(
-        "print -rl -- * a[bc] {a,b} $((2))",
+        "setopt no_glob; print -rl -- * a[bc] {a,b} $((2))",
         0,
         "*\na[bc]\na\nb\n2\n",
     );
@@ -262,7 +389,7 @@ fn parameters_keep_fields_through_quotes_slices_and_operators() {
     expect(
         "HOME=sub; print ~/foo {1..3} *; x='a b'; print -r -- ${(q)x}; indirect=x; print ${(UP)indirect}",
         0,
-        "sub/foo 1 2 3 *\na\\ b\nA B\n",
+        "sub/foo 1 2 3 sub\na\\ b\nA B\n",
     );
 }
 #[test]

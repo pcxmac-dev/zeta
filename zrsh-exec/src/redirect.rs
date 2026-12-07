@@ -73,7 +73,26 @@ impl Redirections {
                 file.rewind()?;
                 Arc::new(file)
             } else {
-                let bytes = shell.scalar(redir.target, &self.fds)?;
+                let bytes = if matches!(redir.operator, "<<<" | ">&" | "<&") {
+                    shell.scalar(redir.target, &self.fds)?
+                } else {
+                    let mut names = shell.expand_words(&[redir.target], &self.fds)?;
+                    match names.len() {
+                        1 => names.pop().unwrap(),
+                        0 => {
+                            return Err(Fault::error(format!(
+                                "redirection failed (no match): {}",
+                                redir.target
+                            )));
+                        }
+                        _ => {
+                            return Err(Fault::error(format!(
+                                "ambiguous redirect: {}",
+                                redir.target
+                            )));
+                        }
+                    }
+                };
                 let name = String::from_utf8_lossy(&bytes);
                 match redir.operator {
                     "<<<" => {

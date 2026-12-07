@@ -3,6 +3,7 @@
 mod arithmetic;
 mod builtins;
 mod expansion;
+mod glob;
 mod output;
 mod params;
 mod pattern;
@@ -67,11 +68,6 @@ impl Fault {
         }
     }
     fn path(path: &str, e: io::Error) -> Self {
-        if e.kind() == io::ErrorKind::NotFound && path.contains(['*', '?', '[']) {
-            return Self::error(format!(
-                "no such file or directory: {path} (NO_GLOB keeps filename patterns literal)"
-            ));
-        }
         let msg = match e.kind() {
             io::ErrorKind::NotFound => "no such file or directory".into(),
             io::ErrorKind::PermissionDenied => "permission denied".into(),
@@ -206,10 +202,16 @@ fn run(
             argzero: name.as_bytes().to_vec(),
             previous_arg: vec![],
             line: 1,
-            options: ["functionargzero", "multios"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            options: [
+                "functionargzero",
+                "multios",
+                "glob",
+                "nomatch",
+                "bareglobqual",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             seconds: std::time::Instant::now(),
             seconds_offset: 0,
             math_depth: 0,
@@ -855,10 +857,6 @@ impl<'a> Shell<'a> {
                 let (code, message) = if e.kind() == io::ErrorKind::NotFound {
                     let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {
                         Fault::path(&name, e).message
-                    } else if name.contains(['*', '?', '[']) {
-                        format!(
-                            "command not found: {name} (NO_GLOB keeps filename patterns literal)"
-                        )
                     } else {
                         format!("command not found: {name}")
                     };

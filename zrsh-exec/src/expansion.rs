@@ -56,6 +56,13 @@ pub(super) struct Field {
     keep: bool,
 }
 impl Field {
+    pub(super) fn literal(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            syntax: vec![],
+            keep: true,
+        }
+    }
     fn part(&self, range: std::ops::Range<usize>) -> Self {
         let syntax = self
             .syntax
@@ -146,15 +153,49 @@ impl Field {
         }
         Ok(None)
     }
-    fn pattern(&self) -> Vec<u8> {
+    fn pattern(&self, filename: bool) -> Vec<u8> {
         let mut out = Vec::new();
         for (i, &b) in self.bytes.iter().enumerate() {
+            if cfg!(windows) && filename && b == b'\\' {
+                out.push(b'/');
+                continue;
+            }
+            if cfg!(windows)
+                && filename
+                && i == 1
+                && b == b':'
+                && self.bytes[0].is_ascii_alphabetic()
+            {
+                out.push(b);
+                continue;
+            }
             if pattern::META.contains(&b) && self.syntax.binary_search(&i).is_err() {
                 out.push(b'\\');
             }
             out.push(b);
         }
         out
+    }
+    pub(super) fn filenames(
+        self,
+        sh: &Shell<'_>,
+        enabled: bool,
+        group: &mut glob::Group,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        if enabled
+            && self
+                .syntax
+                .iter()
+                .any(|&i| b"*?[(^~#".contains(&self.bytes[i]))
+            && self.bytes != b"["
+        {
+            let source = self.pattern(true);
+            sh.generate(self.bytes, source, group, out)
+        } else {
+            out.push(self.bytes);
+            Ok(())
+        }
     }
     fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>) -> Result<()> {
         let mut pending = vec![self];
@@ -236,20 +277,23 @@ impl Shell<'_> {
     pub fn expand_words(&mut self, words: &[&str], fds: &Descriptors) -> Result<Vec<Vec<u8>>> {
         let mut fields = vec![];
         for word in words {
-            fields.extend(self.expand(word, fds, false)?);
+            fields.extend(self.fields(word, fds, Mode::Argument)?);
         }
-        Ok(fields)
+        let mut group = glob::Group::default();
+        let mut out = Vec::new();
+        for field in fields {
+            field.filenames(self, self.options.contains("glob"), &mut group, &mut out)?;
+        }
+        group.finish()?;
+        Ok(out)
     }
     pub fn scalar(&mut self, word: &str, fds: &Descriptors) -> Result<Vec<u8>> {
-        Ok(self.expand(word, fds, true)?.join(&b' '))
-    }
-    pub fn expand(&mut self, raw: &str, fds: &Descriptors, single: bool) -> Result<Vec<Vec<u8>>> {
-        let mode = if single { Mode::Scalar } else { Mode::Argument };
         Ok(self
-            .fields(raw, fds, mode)?
+            .fields(word, fds, Mode::Scalar)?
             .into_iter()
             .map(|f| f.bytes)
-            .collect())
+            .collect::<Vec<_>>()
+            .join(&b' '))
     }
     pub fn ifs(&mut self) -> Vec<u8> {
         self.get("IFS")
@@ -293,6 +337,19 @@ impl Shell<'_> {
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
         let single = matches!(mode, Mode::Scalar | Mode::Pattern);
+        #[cfg(windows)]
+        let native_path = mode == Mode::Argument
+            && raw.split_once('\\').is_some_and(|(prefix, tail)| {
+                // A drive root or a directory followed by a wildcard identifies a
+                // native pathname. A leading backslash can still quote a shell '*'.
+                prefix.len() == 2
+                    && prefix.ends_with(':')
+                    && prefix.as_bytes()[0].is_ascii_alphabetic()
+                    || !prefix.is_empty()
+                        && !prefix.contains(|c: char| c.is_whitespace() || "'\"`$".contains(c))
+                        && tail.contains(['*', '?', '['])
+                        && (prefix.contains(['*', '?', '[']) || self.cwd.join(prefix).is_dir())
+            });
         let mut fields = vec![Field::default()];
         let mut quote = None;
         let mut i = 0;
@@ -314,6 +371,11 @@ impl Shell<'_> {
                 if tail.starts_with(c) {
                     field.keep = true;
                 }
+                continue;
+            }
+            #[cfg(windows)]
+            if native_path && quote.is_none() && c == '\\' && !tail.starts_with('\\') {
+                field.bytes.push(b'\\');
                 continue;
             }
             if c == '\\' && (quote.is_none() || tail.starts_with(['$', '`', '"', '\\', '\n'])) {
@@ -488,7 +550,7 @@ impl Shell<'_> {
             return Ok((
                 self.fields(raw, fds, Mode::Pattern)?
                     .iter()
-                    .map(|f| f.pattern())
+                    .map(|f| f.pattern(false))
                     .collect::<Vec<_>>()
                     .join(&b' '),
                 "",
