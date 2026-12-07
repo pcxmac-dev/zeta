@@ -55,13 +55,13 @@ impl<'a> Parser<'a> {
             self.expect(Command, "end")?;
             Ok(body)
         } else if self.lex.options.short_loops || short_repeat {
-            Ok(vec![self.sublist()?])
+            self.short_body()
         } else {
             Err(unexpected(self.peek(Command)?))
         }
     }
     pub(super) fn while_loop(&mut self) -> Result<Form<'a>> {
-        let until = self.pop(Command)?.raw == "until";
+        let until = self.pop(Command)?.syntax() == "until";
         let condition = self.list(&["do"])?;
         Ok(Form::While {
             until,
@@ -78,7 +78,7 @@ impl<'a> Parser<'a> {
         })
     }
     pub(super) fn for_loop(&mut self) -> Result<Form<'a>> {
-        let keyword = self.pop(Command)?.raw;
+        let keyword = self.pop(Command)?.syntax();
         if keyword == "for" && self.peek(Command)?.kind == Kind::Arithmetic {
             let t = self.pop(Command)?;
             let header = Iteration::Arithmetic(self.lex.for_clauses(t)?);

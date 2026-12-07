@@ -67,6 +67,59 @@ pub struct Token<'a> {
     pub end: usize,
 }
 
+const KEYWORDS: &[&str] = &[
+    "!",
+    "[[",
+    "]]",
+    "{",
+    "}",
+    "case",
+    "coproc",
+    "declare",
+    "do",
+    "done",
+    "elif",
+    "else",
+    "end",
+    "esac",
+    "export",
+    "fi",
+    "float",
+    "for",
+    "foreach",
+    "function",
+    "if",
+    "integer",
+    "local",
+    "nocorrect",
+    "readonly",
+    "repeat",
+    "select",
+    "then",
+    "time",
+    "typeset",
+    "until",
+    "while",
+    "in",
+    "always",
+];
+
+impl<'a> Token<'a> {
+    /// Grammar spelling after line-continuation removal. The AST keeps raw
+    /// source spelling for words in ordinary argument positions.
+    pub fn syntax(self) -> &'a str {
+        if self.kind == Kind::Operator && self.raw.starts_with('(') && self.raw.ends_with(')') {
+            return "()";
+        }
+        if self.kind == Kind::Word && self.raw.contains("\\\n") {
+            let joined = self.raw.replace("\\\n", "");
+            if let Some(&keyword) = KEYWORDS.iter().find(|k| **k == joined) {
+                return keyword;
+            }
+        }
+        self.raw
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct Error {
     pub offset: usize,
@@ -95,7 +148,13 @@ pub struct Lexer<'a> {
 }
 
 pub fn identifier(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c == '_' || c.is_alphanumeric())
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        return s.bytes().all(|b| b.is_ascii_digit());
+    }
+    let s = s.strip_prefix('.').unwrap_or(s);
+    let mut parts = s.split('.');
+    parts.clone().count() <= 2
+        && parts.all(|p| !p.is_empty() && p.chars().all(|c| c == '_' || c.is_alphanumeric()))
 }
 
 pub fn assignment(s: &str) -> Option<(&str, bool, &str)> {
@@ -105,7 +164,39 @@ pub fn assignment(s: &str) -> Option<(&str, bool, &str)> {
         return None;
     }
     if s[end..].starts_with('[') {
-        end += s[end..].rfind("]=").or_else(|| s[end..].rfind("]+="))? + 1;
+        let mut nesting = 0;
+        let mut quote = None;
+        let mut escaped = false;
+        let mut closing = None;
+        for (i, c) in s[end..].char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' && quote != Some('\'') {
+                escaped = true;
+                continue;
+            }
+            if let Some(q) = quote {
+                if q == c {
+                    quote = None
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '[' => nesting += 1,
+                ']' => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        closing = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        end += closing?;
     }
     let append = s[end..].starts_with('+');
     Some((
@@ -170,11 +261,14 @@ impl<'a> Lexer<'a> {
         if s.starts_with('\n') {
             return Ok(self.take(start, 1, Kind::Newline));
         }
-        let fd = if s.as_bytes()[0].is_ascii_digit() && s[1..].starts_with(['<', '>']) {
+        let fd = if s.as_bytes()[0].is_ascii_digit()
+            && (s[1..].starts_with(['<', '>']) || s[1..].starts_with("&>"))
+        {
             1
         } else if !self.options.ignore_braces
             && let Some((name, tail)) = s.strip_prefix('{').and_then(|v| v.split_once('}'))
-            && identifier(name)
+            && !name.is_empty()
+            && name.chars().all(|c| c == '_' || c.is_alphanumeric())
             && tail.starts_with(['<', '>'])
         {
             name.len() + 2
@@ -209,20 +303,18 @@ impl<'a> Lexer<'a> {
                 return Ok(self.take(start, op.len(), Kind::Operator));
             }
         }
+        if self.options.sh_glob && s.starts_with('(') {
+            let after = s[1..].trim_start_matches([' ', '\t']);
+            if after.starts_with(')') {
+                return Ok(self.take(start, s.len() - after.len() + 1, Kind::Operator));
+            }
+        }
         if s.starts_with('(')
             && (matches!(context, Context::Command | Context::Condition) || self.options.sh_glob)
         {
             return Ok(self.take(start, 1, Kind::Operator));
         }
-        if s.starts_with('{')
-            && context == Context::Command
-            && !self.options.ignore_braces
-            && !s[1..]
-                .split([' ', '\t', '\n', ';', '|', '&', '(', ')'])
-                .next()
-                .unwrap_or("")
-                .contains(['}', ','])
-        {
+        if s.starts_with('{') && context == Context::Command && !self.options.ignore_braces {
             return Ok(self.take(start, 1, Kind::Word));
         }
         self.word(context, start)

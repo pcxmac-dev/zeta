@@ -61,6 +61,7 @@ fn unexpected(t: Token<'_>) -> Error {
 struct Parser<'a> {
     lex: Lexer<'a>,
     cache: Option<(Context, Token<'a>)>,
+    in_time: bool,
     documents: Vec<HereDoc>,
     pending: Vec<usize>,
 }
@@ -75,6 +76,7 @@ impl<'a> Parser<'a> {
                 substitution,
             },
             cache: None,
+            in_time: false,
             documents: vec![],
             pending: vec![],
         }
@@ -114,7 +116,7 @@ impl<'a> Parser<'a> {
         Ok(t)
     }
     fn eat(&mut self, c: Context, raw: &str) -> Result<bool> {
-        if self.peek(c)?.raw == raw {
+        if self.peek(c)?.syntax() == raw {
             self.pop(c)?;
             Ok(true)
         } else {
@@ -123,7 +125,7 @@ impl<'a> Parser<'a> {
     }
     fn expect(&mut self, c: Context, raw: &str) -> Result<()> {
         let t = self.pop(c)?;
-        if t.raw == raw {
+        if t.syntax() == raw {
             Ok(())
         } else {
             Err(unexpected(t))
@@ -152,7 +154,7 @@ impl<'a> Parser<'a> {
         loop {
             self.separators()?;
             let t = self.peek(Command)?;
-            if t.kind == Kind::End || stops.contains(&t.raw) {
+            if t.kind == Kind::End || stops.contains(&t.syntax()) {
                 break;
             }
             let mut item = self.sublist()?;
@@ -177,8 +179,7 @@ impl<'a> Parser<'a> {
         while matches!(self.peek(Command)?.raw, "&&" | "||") {
             let op = self.pop(Command)?;
             self.separators()?;
-            let t = self.peek(Command)?;
-            if t.kind == Kind::End || matches!(t.raw, ")" | "}") {
+            if !self.can_start()? {
                 break;
             }
             rest.push((
@@ -196,8 +197,24 @@ impl<'a> Parser<'a> {
             end: Terminator::Sync,
         })
     }
+    fn can_start(&mut self) -> Result<bool> {
+        let t = self.peek(Command)?;
+        Ok(match t.kind {
+            Kind::Word => !reserved_end(t.syntax()),
+            Kind::Operator => matches!(t.syntax(), "(" | "()"),
+            Kind::End | Kind::Newline => false,
+            _ => true,
+        })
+    }
+    fn short_body(&mut self) -> Result<List<'a>> {
+        if self.can_start()? {
+            Ok(vec![self.sublist()?])
+        } else {
+            Ok(vec![])
+        }
+    }
     fn pipeline(&mut self) -> Result<Pipeline<'a>> {
-        let prefix = match self.peek(Command)?.raw {
+        let prefix = match self.peek(Command)?.syntax() {
             "!" => Some(Prefix::Not),
             "coproc" => Some(Prefix::Coproc),
             _ => None,
@@ -207,8 +224,7 @@ impl<'a> Parser<'a> {
         }
         let mut commands = vec![];
         let mut pipes = vec![];
-        let t = self.peek(Command)?;
-        if prefix.is_none() || !(t.kind == Kind::End || matches!(t.raw, ";" | "\n" | ")" | "}")) {
+        if prefix.is_none() || self.can_start()? {
             commands.push(self.command()?);
             while matches!(self.peek(Command)?.raw, "|" | "|&") {
                 pipes.push(if self.pop(Command)?.raw == "|" {
@@ -236,7 +252,7 @@ impl<'a> Parser<'a> {
             redirections.push(self.redirect(Command)?);
         }
         let t = self.peek(Command)?;
-        let mut form = match t.raw {
+        let mut form = match t.syntax() {
             "for" | "foreach" | "select" => self.for_loop()?,
             "while" | "until" => self.while_loop()?,
             "repeat" => self.repeat()?,
@@ -260,9 +276,16 @@ impl<'a> Parser<'a> {
                     Form::Group(body)
                 }
             }
-            "time" => {
+            "time" if !self.in_time => {
                 self.pop(Command)?;
-                Form::Time(Box::new(self.pipeline()?))
+                self.in_time = true;
+                let timed = if self.can_start()? {
+                    Some(Box::new(self.pipeline()?))
+                } else {
+                    None
+                };
+                self.in_time = false;
+                Form::Time(timed)
             }
             "function" => {
                 self.pop(Command)?;
@@ -383,7 +406,7 @@ impl<'a> Parser<'a> {
                 end: Terminator::Sync,
             }]
         } else if self.lex.options.short_loops {
-            vec![self.sublist()?]
+            self.short_body()?
         } else {
             return Err(unexpected(self.peek(Command)?));
         };
@@ -415,7 +438,7 @@ impl<'a> Parser<'a> {
                 redirections.push(self.redirect(c)?);
                 continue;
             }
-            if t.raw == "()" {
+            if t.syntax() == "()" {
                 if !parts
                     .iter()
                     .all(|p| matches!(p, Part::Word(_) | Part::Precommand(_)))
@@ -446,7 +469,10 @@ impl<'a> Parser<'a> {
                 });
                 continue;
             }
-            if t.kind != Kind::Word || (head && reserved_end(t.raw)) || self.closing_brace(t.raw) {
+            if t.kind != Kind::Word
+                || (head && reserved_end(t.syntax()))
+                || self.closing_brace(t.raw)
+            {
                 break;
             }
             if (head || declaration)

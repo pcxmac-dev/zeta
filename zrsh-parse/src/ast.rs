@@ -84,7 +84,7 @@ pub enum Form<'a> {
         cleanup: List<'a>,
     },
     Arithmetic(&'a str),
-    Time(Box<Pipeline<'a>>),
+    Time(Option<Box<Pipeline<'a>>>),
     Function {
         names: Vec<&'a str>,
         traced: bool,
