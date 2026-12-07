@@ -3,11 +3,20 @@
 use std::{collections::HashMap, path::Path};
 
 #[derive(Clone)]
+pub(super) struct Alignment {
+    pub parts: Vec<(Option<char>, String)>,
+    pub leading_anchors: String,
+    pub gaps: Vec<usize>,
+}
+
+#[derive(Clone)]
 pub(super) struct Candidate {
+    pub alignment: Option<Alignment>,
     pub word: String,
     pub quoted: bool,
     pub ignored_suffix: String,
     pub display: String,
+    pub explicit_display: bool,
     pub kind: &'static str,
     pub add_space: bool,
     pub auto_slash: bool,
@@ -51,6 +60,8 @@ pub(super) struct Group {
     pub name: String,
     pub unsorted: bool,
     pub reverse: bool,
+    pub numeric: bool,
+    pub sort_match: bool,
     pub explanation: Option<String>,
     pub hidden: bool,
     pub lines: bool,
@@ -67,6 +78,8 @@ impl Matches {
             g.name == group.name
                 && g.unsorted == group.unsorted
                 && g.reverse == group.reverse
+                && g.numeric == group.numeric
+                && g.sort_match == group.sort_match
                 && g.explanation == group.explanation
                 && g.hidden == group.hidden
                 && g.lines == group.lines
@@ -81,7 +94,11 @@ impl Matches {
             .iter()
             .flat_map(|g| g.entries.iter().map(|m| m.word.as_str()))
     }
-    pub fn finish(&mut self, colors: &str) -> (Vec<Candidate>, String) {
+    pub fn finish(
+        &mut self,
+        colors: &str,
+        prompt: &super::display::Prompt<'_>,
+    ) -> (Vec<Candidate>, String) {
         let colors: HashMap<_, _> = colors
             .split(':')
             .filter_map(|entry| entry.split_once('='))
@@ -92,7 +109,18 @@ impl Matches {
         let mut explanations = std::collections::HashSet::new();
         for g in &mut self.groups {
             if !g.unsorted {
-                g.entries.sort_by(|a, b| a.display.cmp(&b.display));
+                g.entries.sort_by(|a, b| {
+                    let (a, b) = if g.sort_match {
+                        (&a.word, &b.word)
+                    } else {
+                        (&a.display, &b.display)
+                    };
+                    if g.numeric {
+                        numeric_order(a.as_bytes(), b.as_bytes())
+                    } else {
+                        a.cmp(b)
+                    }
+                });
                 if g.reverse {
                     g.entries.reverse();
                 }
@@ -103,7 +131,7 @@ impl Matches {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                text.push_str(&s.replace("%%", "%"));
+                text.push_str(&prompt.expand(s));
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
@@ -113,7 +141,7 @@ impl Matches {
                 if seen.insert(m.word.clone()) {
                     words.push(m.clone());
                 }
-                if g.hidden || !listed.insert(&m.display) {
+                if g.hidden || !listed.insert((&m.display, m.explicit_display.then_some(&m.word))) {
                     continue;
                 }
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -143,4 +171,29 @@ impl Matches {
         }
         (words, text)
     }
+}
+
+fn numeric_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let (an, tail) = a.split_at(a.iter().take_while(|n| n.is_ascii_digit()).count());
+            a = tail;
+            let (bn, tail) = b.split_at(b.iter().take_while(|n| n.is_ascii_digit()).count());
+            b = tail;
+            let digits = |n: &&u8| **n == b'0';
+            let an = &an[an.iter().take_while(digits).count()..];
+            let bn = &bn[bn.iter().take_while(digits).count()..];
+            let cmp = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
+            if !cmp.is_eq() {
+                return cmp;
+            }
+        } else {
+            if x != y {
+                return x.cmp(&y);
+            }
+            a = &a[1..];
+            b = &b[1..];
+        }
+    }
+    a.len().cmp(&b.len())
 }

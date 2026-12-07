@@ -296,13 +296,16 @@ fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
 
 fn dollar_quote(s: &[u8]) -> Vec<u8> {
     let mut out = b"$'".to_vec();
-    for &b in s {
+    for (i, &b) in s.iter().enumerate() {
         match b {
             b'\n' => out.extend(b"\\n"),
             b'\t' => out.extend(b"\\t"),
             b'\r' => out.extend(b"\\r"),
             b'\\' | b'\'' => out.extend([b'\\', b]),
-            0..=31 | 127 => out.extend(format!("\\{b:03o}").bytes()),
+            0..=31 | 127 if s.get(i + 1).is_some_and(|c| matches!(c, b'0'..=b'7')) => {
+                out.extend(format!("\\{b:03o}").bytes())
+            }
+            0..=31 | 127 => out.extend(format!("\\{b:o}").bytes()),
             _ => out.push(b),
         }
     }
@@ -533,7 +536,7 @@ impl Shell<'_> {
                 };
                 i += n;
                 let expr = if let Some(name) = expr.strip_prefix('^') {
-                    cross = quote.is_none() && mode == Mode::Argument;
+                    cross = mode == Mode::Argument;
                     name
                 } else {
                     expr
@@ -550,6 +553,13 @@ impl Shell<'_> {
                         .is_some_and(|(flags, tail)| flags.contains('~') || tail.starts_with('~'))
                 {
                     glob_subst = quote.is_none();
+                }
+                if expr.starts_with('(')
+                    && expr
+                        .split_once(')')
+                        .is_some_and(|(_, tail)| tail.starts_with('^'))
+                {
+                    cross = mode == Mode::Argument;
                 }
                 self.parameter(expr, quoted, fds)?.fields()
             } else {
@@ -577,7 +587,14 @@ impl Shell<'_> {
             }
             if cross {
                 let prefix = fields.pop().unwrap();
-                let tails = self.word_fields(&raw[i..], fds, mode, depth + 1)?;
+                let quoted_tail;
+                let tail = if quote == Some('"') {
+                    quoted_tail = format!("\"{}", &raw[i..]);
+                    &quoted_tail
+                } else {
+                    &raw[i..]
+                };
+                let tails = self.word_fields(tail, fds, mode, depth + 1)?;
                 if values.len().saturating_mul(tails.len()) > 100_000 {
                     return Err(Fault::error("array expansion too large"));
                 }
@@ -765,6 +782,7 @@ impl Shell<'_> {
             }
         }
         expr = expr.strip_prefix('~').unwrap_or(expr);
+        expr = expr.strip_prefix('^').unwrap_or(expr);
         if let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             expr = inner;
         }
@@ -840,6 +858,18 @@ impl Shell<'_> {
             target = &expr[..expr.len() - rest.len()];
             value = if sub == "*" || sub == "@" {
                 value
+            } else if flags.contains('k')
+                && !sub.starts_with('(')
+                && let Some(Data::Association(map)) = &value
+            {
+                let key = self.scalar(sub, fds)?;
+                map.get(&key).map(|v| {
+                    if flags.contains('v') {
+                        Data::Array(vec![key, v.clone()])
+                    } else {
+                        Data::Scalar(key)
+                    }
+                })
             } else {
                 value
                     .map(|v| self.subscript(v, sub, fds))

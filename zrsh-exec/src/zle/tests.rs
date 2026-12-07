@@ -265,6 +265,37 @@ fn compadd_filter_keeps_parallel_descriptions_aligned() {
 }
 
 #[test]
+fn completion_lists_equal_labels_and_sorts_their_insertions_numerically() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        labels=(kit kit addon)
+        _kits() { compadd -l -X '100%% ready' -omatch,num -d labels -- pkg11 pkg2 pkg10 }
+        zle -C kits list-choices _kits
+        bindkey '^I' kits
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b": \t\r\x04");
+    s.edit(&mut t).unwrap();
+    let screen = String::from_utf8(t.output).unwrap().replace('\r', "");
+    assert!(screen.contains("100% ready\nkit\naddon\nkit"), "{screen:?}");
+}
+
+#[test]
+fn moving_left_after_completion_removes_only_the_generated_space() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "_one() { compadd -- violet }; zle -C one complete-word _one; bindkey '^I' one",
+    );
+    let mut t = Scripted::default();
+    t.keys(b": vi  tail\x01\x1b[C\x1b[C\x1b[C\x1b[C\t\x02");
+    assert_eq!(play(&mut s, &mut t, false), (": violet  tail".into(), 7));
+}
+
+#[test]
 fn combined_matchers_keep_typed_case_and_complete_at_anchors() {
     let mut s = session();
     eval(
@@ -848,4 +879,51 @@ print -s r__R
 print -s $'cont\C-rol'
 for s in twin intw E5F6 twin c3d4 a1b2 a1 b2; do print -s $s; done"#,
     );
+}
+
+#[test]
+fn anchored_completion_keeps_common_suffix_and_reports_character_positions() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        _packages() {
+            compadd -M 'r:|[.-]=**' -- libé-2.pkg libé-extra-2.pkg
+            positions=$compstate[insert_positions]
+        }
+        zle -C packages complete-word _packages
+        bindkey '^I' packages
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(": libé-2\t".as_bytes());
+    assert_eq!(play(&mut s, &mut t, false), (": libé-2.pkg".into(), 6));
+    assert_eq!(s.shell.get("positions").unwrap().scalar(), b"6:12");
+    eval(
+        &mut s,
+        "_packages() { compadd -M 'r:|[.-]=**' -- notes-paper.pdf }",
+    );
+    let mut t = Scripted::default();
+    t.keys(b": ndf\x02\x02\t");
+    assert_eq!(play(&mut s, &mut t, false).0, ": notes-paper.pdf ");
+}
+
+#[test]
+fn a_second_tab_lists_the_original_case_variants_at_the_split_cursor() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        _codes() {
+            compadd -M 'm:{a-zA-Z}={A-Za-z}' -- XYZ Xyz xyz
+            print -r -- $compstate[insert_positions]
+        }
+        zle -C codes complete-word _codes
+        bindkey '^I' codes
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b": xY\t\t");
+    assert_eq!(play(&mut s, &mut t, false), (": xYZ".into(), 3));
+    assert_eq!(output(&s, 1), "3:5\n3:5\n");
 }

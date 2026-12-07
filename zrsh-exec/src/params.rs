@@ -109,6 +109,14 @@ pub(crate) fn identifier(name: &str) -> bool {
         && name.chars().all(|c| c == '_' || c.is_alphanumeric())
 }
 
+pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
+    match name {
+        "path" => Some("PATH"),
+        "fpath" => Some("FPATH"),
+        _ => None,
+    }
+}
+
 impl Shell<'_> {
     // A local declared after the reference can hide its referent. The saved
     // binding in the first intervening scope is the one visible to the alias.
@@ -177,8 +185,8 @@ impl Shell<'_> {
                 return None;
             }
         }
-        if name == "fpath" {
-            return Some(self.current("fpath").data);
+        if path_scalar(name).is_some() {
+            return Some(self.current(name).data);
         }
         if !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
@@ -284,15 +292,10 @@ impl Shell<'_> {
     }
 
     pub fn snapshot(&self, name: &str) -> Saved {
+        let storage = path_scalar(name).unwrap_or(name);
         Saved {
-            parameter: self
-                .variables
-                .get(if name == "fpath" { "FPATH" } else { name })
-                .cloned(),
-            environment: self
-                .environment
-                .get(if name == "fpath" { "FPATH" } else { name })
-                .map(OsString::from),
+            parameter: self.variables.get(storage).cloned(),
+            environment: self.environment.get(storage).map(OsString::from),
             special: match name {
                 "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
                 "RANDOM" => Some(Special::Random(self.random)),
@@ -304,8 +307,8 @@ impl Shell<'_> {
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
         for (mut name, entry) in saved {
-            if name == "fpath" {
-                name = "FPATH".into();
+            if let Some(storage) = path_scalar(&name) {
+                name = storage.into();
             }
             match entry.special {
                 Some(Special::Seconds(start, offset)) => {
@@ -342,13 +345,13 @@ impl Shell<'_> {
         {
             return result;
         }
-        if name == "fpath" {
+        if let Some(storage) = path_scalar(name) {
             let components = param.data.fields();
             let paths: Result<Vec<_>> = components.iter().map(|s| word::native(s)).collect();
             let joined = env::join_paths(paths?).map_err(|e| Fault::error(e.to_string()))?;
-            let mut upper = self.current("FPATH");
+            let mut upper = self.current(storage);
             upper.data = Data::Scalar(joined.as_encoded_bytes().into());
-            return self.store_param("FPATH", upper);
+            return self.store_param(storage, upper);
         }
         if param.unique
             && let Data::Array(vals) = &mut param.data
@@ -402,8 +405,8 @@ impl Shell<'_> {
                 };
             }
         }
-        if name == "fpath" {
-            let mut p = self.current("FPATH");
+        if let Some(storage) = path_scalar(name) {
+            let mut p = self.current(storage);
             let value = p.data.scalar();
             p.data = Data::Array(if value.is_empty() {
                 vec![]

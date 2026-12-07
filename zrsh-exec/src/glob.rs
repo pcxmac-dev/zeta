@@ -70,7 +70,7 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool) -> Option<usize> {
             b'|' => open = None,
             b')' if i + 1 == s.len() => {
                 return open.filter(|&j| {
-                    j > 0 && (bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q"))
+                    bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q")
                 });
             }
             b')' => open = None,
@@ -291,12 +291,12 @@ fn modify(mut name: Vec<u8>, mods: &[u8]) -> Vec<u8> {
 }
 
 fn magic(s: &[u8], extended: bool) -> bool {
-    let mut iter = s.iter().copied();
-    while let Some(c) = iter.next() {
+    let mut iter = s.iter().copied().enumerate();
+    while let Some((i, c)) = iter.next() {
         if c == b'\\' {
             iter.next();
         } else if b"*?[(".contains(&c)
-            || extended && (b"#^".contains(&c) || c == b'~' && iter.len() > 0)
+            || extended && (b"#^".contains(&c) || c == b'~' && i > 0 && i + 1 < s.len())
         {
             return true;
         }
@@ -321,7 +321,7 @@ fn exclusions(source: &[u8], extended: bool) -> Vec<&[u8]> {
             b'[' => class = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            b'~' if depth == 0 && i + 1 < source.len() => {
+            b'~' if depth == 0 && i > start && i + 1 < source.len() => {
                 parts.push(&source[start..i]);
                 start = i + 1;
             }

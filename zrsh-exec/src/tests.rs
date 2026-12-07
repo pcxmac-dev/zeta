@@ -808,6 +808,31 @@ fn reexpanding_an_array_keeps_its_elements_for_completion() {
 }
 
 #[test]
+fn completion_expansions_preserve_literal_tildes_keys_and_quoted_array_fields() {
+    expect(
+        r#"setopt nonomatch extendedglob nullglob
+        print -r -- ~zrsh_test_unassigned_name
+        typeset -A paths=(project 'two directories')
+        print -r -- ${(k)paths[project]} ${(kv)paths[project]}
+        names=('east wing' west)
+        print -l -- "dir/${(@)^names}/end""#,
+        0,
+        "~zrsh_test_unassigned_name\nproject project two directories\ndir/east wing/end\ndir/west/end\n",
+    );
+}
+
+#[test]
+fn eval_expansion_failure_returns_to_caller_but_exit_propagates() {
+    let (status, out, err) = eval(
+        "f() { local marker=before; eval 'items=( (( bad )) ); marker=after'; print $?:$marker }; f",
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "1:before\n");
+    assert!(!err.is_empty());
+    expect("eval 'exit 7'; print unreachable", 7, "");
+}
+
+#[test]
 fn shift_arrays_and_unset_a_function_in_the_calling_shell() {
     expect(
         "set -- one two three; a=(a b c); b=(A B C); shift a b; shift -p 1 a; shift -p; print $a $b; print $@; f(){ :; }; unset -f f; whence -w f",
@@ -823,6 +848,28 @@ fn cdpath_updates_oldpwd_and_reports_the_selected_directory() {
         0,
         "",
     );
+}
+
+#[test]
+fn local_command_path_controls_discovery_and_restores_the_outer_path() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("fixture.exe");
+    fs::write(&file, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (status, out, err) = eval_at(
+        r#"
+        export PATH=elsewhere PATHEXT=.EXE
+        zmodload zsh/parameter
+        scan() { local -a path=(.); [[ $PATH = . && -n ${commands[fixture.exe]} ]] }
+        scan && [[ $PATH = elsewhere && $path[1] = elsewhere && -z ${commands[fixture.exe]} ]]
+    "#,
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{out}{err}");
 }
 
 #[test]

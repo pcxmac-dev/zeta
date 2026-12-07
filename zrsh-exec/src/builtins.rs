@@ -201,8 +201,9 @@ impl Shell<'_> {
             if name == "argv" {
                 self.positional.clear();
             }
-            self.variables.remove(name);
-            self.environment.remove(name);
+            let storage = params::path_scalar(name).unwrap_or(name);
+            self.variables.remove(storage);
+            self.environment.remove(storage);
         }
         Ok(())
     }
@@ -831,7 +832,15 @@ impl Shell<'_> {
                 };
                 Ok(i32::from(!self.test(args)?))
             }
-            "eval" => self.evaluate(&args.join(&b' '), "(eval)", fds, None),
+            "eval" => {
+                let outer = std::mem::replace(&mut self.in_eval, true);
+                let result = self.evaluate(&args.join(&b' '), "(eval)", fds, None);
+                self.in_eval = outer;
+                if self.jump == Some(Jump::EndEval) {
+                    self.jump = None;
+                }
+                result
+            }
             "." | "source" => {
                 let Some((file, argv)) = args.split_first() else {
                     return Err(Fault::error("not enough arguments"));
@@ -1256,6 +1265,7 @@ impl Shell<'_> {
                 | "zle"
                 | "alwayslastprompt"
                 | "automenu"
+                | "bashautolist"
                 | "autolist"
                 | "listrowsfirst"
                 | "completeinword"

@@ -55,6 +55,7 @@ pub struct Status {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Jump {
     Exit,
+    EndEval,
     Return,
     Break(usize),
     Continue(usize),
@@ -187,6 +188,7 @@ struct Runtime {
     jump: Option<Jump>,
     depth: usize,
     calls: usize,
+    in_eval: bool,
 }
 
 impl std::ops::Deref for Shell<'_> {
@@ -391,6 +393,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         jump: None,
         depth: 0,
         calls: 0,
+        in_eval: false,
     }
 }
 
@@ -745,7 +748,9 @@ impl<'a> Shell<'a> {
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
                             if !e.fatal {
-                                self.jump = Some(if self.editor.is_some() {
+                                self.jump = Some(if self.in_eval {
+                                    Jump::EndEval
+                                } else if self.editor.is_some() {
                                     Jump::Unsupported
                                 } else {
                                     Jump::Exit

@@ -1,5 +1,6 @@
 // Stateful completion helpers follow Src/Zle/computil.c.
 // Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
+mod arguments;
 use crate::*;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -45,6 +46,12 @@ struct Specs {
     buckets: [Vec<Vec<u8>>; 4],
     actions: Vec<(String, String, String)>,
     has_positional: bool,
+    single: Option<&'static str>,
+    ignored: usize,
+    range: Option<std::ops::Range<usize>>,
+    line: Vec<Vec<u8>>,
+    option_values: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    option_actions: BTreeMap<Vec<u8>, (String, String, String)>,
     description: Vec<u8>,
     matcher: Vec<u8>,
     separator: Vec<u8>,
@@ -497,6 +504,9 @@ impl Shell<'_> {
             };
             let mut a = rest;
             let mut scan_words = false;
+            let mut stacking = false;
+            let mut nonarg = None;
+            let mut terminators = 0;
             if !values {
                 a = a.get(1..).ok_or_else(|| Fault::error("missing format"))?;
             }
@@ -522,8 +532,26 @@ impl Shell<'_> {
                             .ok_or_else(|| Fault::error("missing argument"))?;
                         if key == b"-M" {
                             spec.matcher = val.clone();
+                        } else {
+                            nonarg = Some(self.compile_pattern(val)?);
                         }
                         a = next;
+                    }
+                    v if !values && v.starts_with(b"-A") && v.len() > 2 => {
+                        nonarg = Some(self.compile_pattern(&v[2..])?);
+                        a = tail;
+                    }
+                    v if !values && v.starts_with(b"-M") && v.len() > 2 => {
+                        spec.matcher = v[2..].into();
+                        a = tail;
+                    }
+                    b"-s" if !values => {
+                        stacking = true;
+                        a = tail;
+                    }
+                    b"-S" if !values => {
+                        terminators += 1;
+                        a = tail;
                     }
                     b"-w" if values => {
                         scan_words = true;
@@ -544,104 +572,39 @@ impl Shell<'_> {
             }
             let words = self.get("words").unwrap_or_default().fields();
             let current = self.setting("CURRENT", "1").parse::<usize>().unwrap_or(1);
-            let mut next_position = 1;
-            let mut rest_action = None;
-            for rule in a {
-                let s = text(rule)?;
-                if s == ":" || s.is_empty() {
-                    continue;
-                }
-                let s = if s.starts_with('(') {
-                    s.split_once(')').map_or(s, |(_, s)| s)
-                } else {
-                    s
-                };
-                let repeated = s.starts_with('*');
-                let s = s.trim_start_matches('*');
-                if s.starts_with(['-', '+']) {
-                    let (opt, tail) = split_spec(s, "[:");
-                    if opt.is_empty() {
-                        continue;
-                    }
-                    let descr = tail
-                        .strip_prefix('[')
-                        .and_then(|v| v.split_once(']'))
-                        .map_or("", |(v, _)| v);
-                    let (opt, bucket) = [("=-", 3), ("-", 1), ("+", 2), ("=", 0)]
-                        .into_iter()
-                        .find_map(|(suffix, bucket)| {
-                            opt.strip_suffix(suffix)
-                                .filter(|s| !s.is_empty() && !s.ends_with('\\'))
-                                .map(|s| (s, bucket))
-                        })
-                        .unwrap_or((opt, 0));
-                    let names = if let Some(body) =
-                        opt.strip_prefix("-+").or_else(|| opt.strip_prefix("+-"))
-                    {
-                        let body = unescape_spec(body);
-                        vec![format!("-{body}"), format!("+{body}")]
-                    } else {
-                        vec![unescape_spec(opt)]
-                    };
-                    for opt in names {
-                        if !repeated
-                            && words[..words.len().min(current.saturating_sub(1))]
-                                .iter()
-                                .any(|v| v == opt.as_bytes())
-                        {
-                            continue;
-                        }
-                        let row = if descr.is_empty() {
-                            opt
-                        } else {
-                            format!("{opt}:{descr}")
-                        };
-                        spec.buckets[bucket].push(row.into_bytes());
-                    }
-                } else {
-                    let mut fields = s.splitn(3, ':');
-                    spec.has_positional = true;
-                    let pos = fields.next().unwrap_or("");
-                    if repeated && pos.is_empty() {
-                        rest_action = Some((
-                            fields.next().unwrap_or("").into(),
-                            fields.next().unwrap_or("").into(),
-                            "argument-rest".into(),
-                        ));
-                        continue;
-                    }
-                    let position = if pos.is_empty() {
-                        next_position
-                    } else if let Ok(n) = pos.parse() {
-                        n
-                    } else {
-                        continue;
-                    };
-                    next_position = usize::saturating_add(position, 1);
-                    let requested = current.saturating_sub(1);
-                    if position == requested || repeated && requested >= position {
-                        spec.actions.push((
-                            fields.next().unwrap_or("").into(),
-                            fields.next().unwrap_or("").into(),
-                            format!("argument-{}", current.saturating_sub(1)),
-                        ));
-                    }
-                }
-            }
-            if spec.actions.is_empty() {
-                spec.actions.extend(rest_action);
+            let line = arguments::CommandLine {
+                words: &words,
+                current,
+                prefix: &self.setting("PREFIX", ""),
+                stacking,
+                terminators,
+                nonarg: nonarg.as_ref(),
+            };
+            if !arguments::resolve(a, line, &mut spec)? {
+                return Ok(1);
             }
             self.utilities().arguments = Some(spec);
             return Ok(0);
         }
-        let spec = (if values {
+        let mut spec = (if values {
             &self.utilities().values
         } else {
             &self.utilities().arguments
         })
         .clone()
         .ok_or_else(|| Fault::error("no parsed state"))?;
-        match (op.as_slice(), rest) {
+        let (op, rest) = if let (b"-L", [name, outputs @ ..]) = (op.as_slice(), rest) {
+            let Some(action) = spec.option_actions.remove(name) else {
+                return Ok(1);
+            };
+            spec.actions = vec![action];
+            spec.range = None;
+            spec.ignored = 0;
+            (b"-D".as_slice(), outputs)
+        } else {
+            (op.as_slice(), rest)
+        };
+        match (op, rest) {
             (b"-O" | b"-V", names) if names.len() == if values { 3 } else { 4 } => {
                 let any = spec.buckets.iter().any(|v| !v.is_empty());
                 for (n, v) in names.iter().zip(spec.buckets) {
@@ -649,11 +612,18 @@ impl Shell<'_> {
                 }
                 Ok(i32::from(!any))
             }
+            (b"-s", [p]) if !values => {
+                let Some(single) = spec.single else {
+                    return Ok(1);
+                };
+                self.assign(text(p)?, Data::Scalar(single.as_bytes().into()), false, fds)?;
+                Ok(0)
+            }
             (b"-s" | b"-S" | b"-M" | b"-d", [p]) => {
                 if op == b"-s" && spec.separator.is_empty() {
                     return Ok(1);
                 }
-                let v = match op.as_slice() {
+                let v = match op {
                     b"-s" => spec.separator,
                     b"-S" => spec.arg_separator,
                     b"-M" => spec.matcher,
@@ -688,6 +658,36 @@ impl Shell<'_> {
                 Ok(0)
             }
             (b"-D", [d, a, c]) if !values && !spec.actions.is_empty() => {
+                if let Some(range) = spec.range {
+                    let words = self.get("words").unwrap_or_default().fields();
+                    if let Some(slice) = words.get(range.clone()) {
+                        let current = self
+                            .setting("CURRENT", "1")
+                            .parse::<usize>()
+                            .unwrap_or(1)
+                            .saturating_sub(range.start);
+                        self.assign(
+                            "CURRENT",
+                            Data::Scalar(current.to_string().into_bytes()),
+                            false,
+                            fds,
+                        )?;
+                        self.assign("words", Data::Array(slice.into()), false, fds)?;
+                    }
+                }
+                if spec.ignored > 0 {
+                    let prefix = self.setting("PREFIX", "");
+                    if let Some((ignored, remaining)) = prefix.split_at_checked(spec.ignored) {
+                        let before = self.setting("IPREFIX", "") + ignored;
+                        self.assign("IPREFIX", Data::Scalar(before.into_bytes()), false, fds)?;
+                        self.assign(
+                            "PREFIX",
+                            Data::Scalar(remaining.as_bytes().into()),
+                            false,
+                            fds,
+                        )?;
+                    }
+                }
                 for (n, vals) in [
                     (
                         d,
@@ -716,18 +716,28 @@ impl Shell<'_> {
                 Ok(0)
             }
             (b"-a", []) => Ok(i32::from(!spec.has_positional)),
-            (b"-W", [line, opts, ..]) if !values => {
-                let words = self.get("words").unwrap_or_default().fields();
-                let mut options = BTreeMap::new();
-                let mut args = vec![];
-                for w in words.into_iter().skip(1) {
-                    if w.starts_with(b"-") {
-                        options.insert(w, vec![]);
-                    } else {
-                        args.push(w);
-                    }
-                }
-                self.assign(text(line)?, Data::Array(args), false, fds)?;
+            (b"-W", [line, opts, mode @ ..]) if !values => {
+                let nul = mode.first().is_some_and(|v| v == b"1");
+                let options = spec
+                    .option_values
+                    .into_iter()
+                    .map(|(name, values)| {
+                        let mut result = vec![];
+                        for (i, value) in values.iter().enumerate() {
+                            if i > 0 {
+                                result.push(if nul { 0 } else { b':' });
+                            }
+                            for &b in value {
+                                if !nul && matches!(b, b':' | b'\\') {
+                                    result.push(b'\\');
+                                }
+                                result.push(b);
+                            }
+                        }
+                        (name, result)
+                    })
+                    .collect();
+                self.assign(text(line)?, Data::Array(spec.line), false, fds)?;
                 self.store_param(
                     text(opts)?,
                     Parameter {

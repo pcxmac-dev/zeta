@@ -66,6 +66,16 @@ impl Shell<'_> {
         } else {
             self.setting("RPS1", "")
         };
+        self.with_prompt(continuation, columns, |prompt| {
+            (prompt.expand(&left), prompt.expand(&right))
+        })
+    }
+    fn with_prompt<T>(
+        &mut self,
+        continuation: bool,
+        columns: usize,
+        run: impl FnOnce(&Prompt<'_>) -> T,
+    ) -> T {
         let home = self.setting("HOME", "");
         let login = self.setting("USERNAME", "");
         let user = self.setting("USER", &login);
@@ -89,7 +99,7 @@ impl Shell<'_> {
             continuation,
             columns,
         };
-        (prompt.expand(&left), prompt.expand(&right))
+        run(&prompt)
     }
     pub(crate) fn zle_command(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let Some((name, args)) = args.split_first() else {
@@ -602,8 +612,18 @@ fn perform(
         && at == e.line.cursor
         && at > 0
         && e.line.text.get(at - 1) == Some(&suffix)
-        && w == "self-insert"
-        && (e.keys == b" " || suffix == '/' && e.keys == b"/")
+        && (w == "self-insert" && (e.keys == b" " || suffix == '/' && e.keys == b"/")
+            || matches!(
+                w.as_str(),
+                "backward-word"
+                    | "forward-word"
+                    | "backward-char"
+                    | "forward-char"
+                    | "beginning-of-line"
+                    | "end-of-line"
+                    | "backward-kill-word"
+                    | "kill-word"
+            ))
     {
         e.line.splice(at - 1..at, &[]);
     }

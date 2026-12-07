@@ -91,6 +91,7 @@ impl Shell<'_> {
                 "SECONDS",
                 "RANDOM",
                 "LINENO",
+                "path",
                 "fpath",
                 "argv",
                 "pipestatus",
