@@ -298,3 +298,45 @@ PIPE_FAIL option
 SH_WORD_SPLIT option
 FUNCTION_ARGZERO option
 readonly with typeset -p
+BARE_GLOB_QUAL option
+CSH_NULL_GLOB option
+EXTENDED_GLOB option
+GLOB option
+GLOB_DOTS option
+GLOB_SUBST option
+NOMATCH option
+NULL_GLOB option
+
+[D02glob.ztst]
+Just directories
+Just files
+Head modifier
+Remove extension modifier
+Empty strings
+Must-match arguments in complex patterns
+Bug with intermediate paths with plain strings but tokenized characters
+redirect to a non-matching pattern is an error even with flag (N)
+Optimisation to squeeze multiple *'s used as ordinary glob wildcards.
+Stripping of quotes from patterns (1)
+Stripping of quotes from patterns (2)
+Stripping of quotes from patterns (3)
+- is a special character in ranges
+- is not a special character in ranges if quoted
+- untokenized following a bracketed subexpression
+- "]" after "[" is normal range character and - still works
+active - works in pattern in parameter
+quoted - works in pattern in parameter
+^ active in character class if not quoted
+^ not active in character class if quoted
+! active in character class if not quoted
+! not active in character class if quoted
+character set specified as quoted variable
+character set specified as active variable
+handling of - range in complicated pattern context
+non-directories not globbed as directories
+Regression test for exclusion after branches: empty first alternative
+Regression test for exclusion after branches: non-empty first alternative
+Regression test for exclusion after branches: full length first alternative
+Regression test for exclusion after branches: failure case 1
+Regression test for exclusion after branches: failure case 2
+Regression test for exclusion after branches: failure case 3

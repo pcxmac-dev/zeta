@@ -160,9 +160,31 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
         fs::write(cwd.join("out2"), b"This is out2\n")?;
     }
     let suite = case.id.split(':').next().unwrap_or_default();
+    if suite == "E01options.ztst" {
+        fs::create_dir(cwd.join("tmpcd"))?;
+        fs::create_dir(cwd.join("homedir"))?;
+        for f in ["tmpfile1", "tmpfile2"] {
+            fs::write(cwd.join(f), b"")?;
+        }
+    }
+    if suite == "D02glob.ztst" {
+        let root = cwd.join("glob.tmp");
+        for dir in ["dir1", "dir2", "dir3/subdir", "dir4"] {
+            fs::create_dir_all(root.join(dir))?;
+        }
+        for dir in ["", "dir1", "dir2"] {
+            for name in ["a", "b", "c"] {
+                fs::write(root.join(dir).join(name), b"")?;
+            }
+        }
+        if case.title.starts_with("Optimisation to squeeze") {
+            fs::create_dir(root.join("ra=1.0_et=3.5"))?;
+        }
+    }
     // ztst evaluates each test chunk. Recreate only its shell prerequisites
     // in the fresh directory, keeping line numbers relative to the test body.
     let mut setup = String::from(match suite {
+        "D02glob.ztst" => "setopt extendedglob;",
         "D05array.ztst" => "foo=(a b c d e f g); arr=(foo bar baz);",
         "D06subscript.ztst" => concat!(
             "s='Twinkle, twinkle, little *, [how] I [wonder] what?  You are!'; ",
@@ -238,7 +260,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     let helper = bins.join(format!("exec-fixture{}", env::consts::EXE_SUFFIX));
     let utilities = tempdir()?;
     let path = if cfg!(windows) {
-        for name in ["rm", "cat", "sed", "touch"] {
+        for name in ["rm", "cat", "sed", "touch", "mkdir"] {
             fixture(&helper, name, utilities.path())?;
         }
         env::join_paths(

@@ -11,6 +11,16 @@ fn main() -> io::Result<()> {
     let exe = args.next().unwrap();
     let args: Vec<_> = args.collect();
     match Path::new(&exe).file_stem().and_then(|s| s.to_str()) {
+        Some("mkdir") => {
+            for name in args {
+                fs::create_dir(name)?;
+            }
+        }
+        Some("rm") if args.first().is_some_and(|s| s == "-rf") => {
+            for name in &args[1..] {
+                fs::remove_dir_all(name)?;
+            }
+        }
         Some("touch") => {
             for file in args {
                 fs::OpenOptions::new()
