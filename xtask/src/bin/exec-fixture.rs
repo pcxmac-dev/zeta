@@ -11,6 +11,14 @@ fn main() -> io::Result<()> {
     let exe = args.next().unwrap();
     let args: Vec<_> = args.collect();
     match Path::new(&exe).file_stem().and_then(|s| s.to_str()) {
+        Some("touch") => {
+            for file in args {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(file)?;
+            }
+        }
         Some("cat") => {
             let mut out = io::stdout().lock();
             if args.is_empty() {

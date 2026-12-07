@@ -1,6 +1,5 @@
 # Complete %test chunks selected by their upstream descriptions.
-# Includes literal shell words, the special status $?, and literal here-documents.
-# Excludes general expansion, other builtins, parser-error tests and ztst flags.
+# Each title selects a complete upstream test and its stream records.
 [A01grammar.ztst]
 Basic pipeline handling
 Exit status of pipeline with builtins (true)
@@ -43,3 +42,247 @@ Redirections in both function definition and command line
 return (1)
 return (2)
 "return" in "if" or "while" conditional
+
+[B01cd.ztst]
+Implicit cd with unset HOME.
+[B03print.ztst]
+replace directory name
+output to file-descriptor
+argument sorting
+reverse argument sorting
+case-sensitive argument sorting
+case-insensitive argument sorting
+removal of non-matching arguments
+test s format specifier
+test b format specifier
+test q format specifier
+test c format specifier
+ensure width is applied to empty param
+test d format specifier
+test g format specifier
+initial quote to get numeric value of character with int
+initial quote to get numeric value of character with double
+using \x25 to print a literal % in format
+width specified in format specifier
+precision specified in format specifier
+width/precision specified in arguments
+format printed despite lack of arguments
+with no arguments empty string where string needed
+with no arguments, zero used where number needed
+multiple arguments with format reused
+left-justification of string
+negative width specified
+negative precision specified
+testing -n with echo
+Truncating first echo arg using backslash-c
+Truncating third echo arg using backslash-c
+Truncating printf literal using backslash-c
+Truncating printf format using backslash-c
+Truncating printf early %b arg using backslash-c
+Truncating printf late %b arg using backslash-c
+initial `--' ignored to satisfy POSIX
+print -f needs a format specified
+test n format specifier
+check count of width-specified %b
+%n count zeroed on format reuse
+use of invalid directive
+out of range argument specifier
+out of range argument specifier on format reuse
+out of range argument specifier on width
+specify argument to output explicitly
+specify output and precision arguments explicitly
+reuse format where arguments are explicitly specified
+reuse of specified arguments
+flags mixed with specified argument
+mixed style of argument selection
+argument specified for width only
+argument specified for precision only
+nothing after % in format specifier
+explicit null after % in format specifier
+printf handles \0... octal escapes in replacement text
+[B04read.ztst]
+basic read command
+array read
+read specified number of chars
+read yes or no, default no
+read up to delimiter
+use different, IFS separator to array
+read with echoing and assigning
+read with echoing but assigning disabled
+read with null delimiter
+empty delimiter terminates at nulls
+read with a delimiter >= 0x80
+read with trailing metafied characters
+return status on failing to set parameter
+Behaviour of -A and -E combination
+Behaviour of -A and -e combination
+read with test first
+read with timeout (no waiting should occur)
+[C01arith.ztst]
+basic integer arithmetic
+basic floating point arithmetic
+Test floating point modulo function
+base input
+conversion to float
+conversion to int
+precedence (arithmetic)
+precedence (arithmetic, with C_PRECEDENCES)
+precedence (logical)
+precedence (ternary)
+parsing ternary (1)
+parsing ternary (2)
+comma operator
+promotion to float
+use of scalars to store integers and floats
+bad lvalue
+assigning to scalar which contains non-math string
+empty math parse e.g. $(( )) acts like a zero
+empty assignment
+empty right hand of comma
+leading zero doesn't affect floating point
+octalzeroes doesn't affect bases
+bases up to 36 work
+bases beyond 36 don't work
+Double quotes are not treated specially in arithmetic
+no double increment for subscript
+double increment for repeated expression
+underscores in math constants
+underscores in front of a numeric identifier is not a math constant
+Mixed float and non-decimal integer constants
+Binary input
+Integer variable assignment converts result to integer
+Forcing floating point constant evaluation, or not.
+Variables are forced to floating point where necessary
+Integer division by zero
+Overflow to infinity
+Reinput infinity value into math context
+NaN results
+Nested math substitutions.  Yes, I know, very useful.
+Null string in arithmetic evaluation after command substitution
+## without following character
+## followed by a space
+[D04parameter.ztst]
+Basic scalar parameter substitution
+Basic array parameter substitution
+Basic shwordsplit option handling
+$+...
+$+... with arrays
+${...:-...} and ${...-...}
+${...:=...}, ${...::=...}, ${...=...}
+${...:+...}, ${...+...}
+${#...}, $#...
+${(P)...}
+${(L)...}, ${(U)...}
+${(Q)...}
+${(k)...}, ${(v)...}
+${(j)...}
+${(s...)...}
+Bash-style offsets, scalar
+Bash-style offsets, array
+Regression test for missing length after offset
+Regression test for total length < 0 in string
+Regression test for total length < 0 in array
+Regression test for identifier test
+[key]=val for hashes
+[key]=val for normal arrays
+Append to element(s) of array
+Append to element(s) of associative array
+Append to element of array on creation
+Append to element of associative array on creation
+Basic ksharray substitution
+${...:?...}, ${...?...}
+${...#...}, ${...##...}
+${...%...}, ${...%%...}
+${=...}
+${(f)$(...)}
+"${(@)...}"
+Removal of empty fields in unquoted splitting
+Hacky removal of empty fields in quoted splitting with no "@"
+Retention of empty fields in quoted splitting with "@"
+Splitting of $@ on IFS: single element
+Splitting of $@ on IFS: multiple elements
+Splitting of $@ on (s): multiple elements
+Splitting of $@ on (@s): multiple elements
+Global variables are not trashed by "foo=bar builtin" (regression test)
+Smallest match at end can match zero-length string
+Smallest match at end with a character always matches one
+$_ with anonymous function
+$_ with anonymous function without arguments
+Quoted zero-length strings are handled properly
+[key]=val for normal arrays with KSH_ARRAYS
+mixed syntax [key]=val with normal arrays
+mixed syntax [key]=val with normal arrays with KSH_ARRAYS
+Substitution in [key]=val syntax
+quoting in [key]=value syntax
+append to normal array using [key]=val
+append to normal array using [key]=val with KSH_ARRAYS
+Append to element(s) of array with KSH_ARRAYS
+Append to element of array on creation with KSH_ARRAYS
+nested parameter name references
+${(P)...} with normal subscripting
+${(P)...} with internal subscripting
+[D05array.ztst]
+The first element
+Normal multi-item indexing
+This should be empty
+Another empty slice
+An empty slice with a negative end
+Treat 0 as empty
+Treat 0,0 as empty
+Another weird way to access the first element
+An inner element
+Another inner element
+A slice with a negative end
+A slice with a negative start
+A slice with a negative start and end
+Slices should return an array, elements a scalar
+Ksh array indexing
+Ksh array indexing (ii)
+Ksh array indexing (iii)
+[D06subscript.ztst]
+Scalar pattern subscripts without wildcards
+Scalar pattern subscripts that do not match
+Negative index applied to substitution result from empty array
+(i) returns 1 for empty array, (I) returns 0.
+Element zero is empty if KSH_ZERO_SUBSCRIPT is off.
+Can't set element zero if KSH_ZERO_SUBSCRIPT is off.
+(R) returns empty if not found if KSH_ZERO_SUBSCRIPT is off.
+String subscripts with KSH_ZERO_SUBSCRIPT unset
+Can't set only element zero of string
+Can check off end of zero length string
+Assignment to chunk of string ignores element 0
+Element zero is element one if KSH_ZERO_SUBSCRIPT is on.
+Can set element zero if KSH_ZERO_SUBSCRIPT is on.
+(R) yuckily returns the first element on failure with KSH_ZERO_SUBSCRIPT
+String subscripts with KSH_ZERO_SUBSCRIPT set
+[D08cmdsubst.ztst]
+Basic `...` substitution
+Basic $(...) substitution
+Quoted `...` substitution
+Quoted $(...) substitution
+Stripping of backslasshes in quoted `...`
+Stripping of backslashes in quoted $(...)
+Nested `...`
+Nested $(...)
+Nested quoted `...`
+Nested quoted $(...)
+$(( ... ) ... ) is not arithmetic
+quoted $(( ... ) .. ) is not arithmetic
+empty command uses exit value of last substitution
+variable assignments processed after other substitutions
+Empty command substitution resets status
+Non-empty command substitution inherits status
+Parsing of command substitution with unmatched parentheses: case, basic
+Parsing of command substitution with unmatched parentheses: case with quotes
+Empty $() is a valid empty substitution.
+Empty $() is a valid assignment
+[E01options.ztst]
+ALL_EXPORT option
+BSD_ECHO option
+IGNORE_BRACES option
+OCTAL_ZEROES options
+PIPE_FAIL option
+
+SH_WORD_SPLIT option
+FUNCTION_ARGZERO option
+readonly with typeset -p

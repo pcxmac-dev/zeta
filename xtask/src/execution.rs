@@ -90,6 +90,12 @@ fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
                     Some(b'>') => &mut case.expected.stdout,
                     Some(b'?') => &mut case.expected.stderr,
                     Some(b'<') => &mut case.stdin,
+                    Some(b'#') | Some(b'F')
+                        if record.starts_with(b"#") || record.starts_with(b"F:") =>
+                    {
+                        lines.next();
+                        continue;
+                    }
                     Some(b'*') => {
                         return Err(io::Error::other(
                             "pattern expectation in literal execution corpus",
@@ -153,12 +159,53 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
         fs::write(cwd.join("out1"), b"This is out1\n")?;
         fs::write(cwd.join("out2"), b"This is out2\n")?;
     }
-    Ok(cmd
-        .current_dir(cwd)
-        .args(["-c", &case.code])
-        .stdin(input)
-        .output()?
-        .into())
+    let suite = case.id.split(':').next().unwrap_or_default();
+    // ztst evaluates each test chunk. Recreate only its shell prerequisites
+    // in the fresh directory, keeping line numbers relative to the test body.
+    let mut setup = String::from(match suite {
+        "D05array.ztst" => "foo=(a b c d e f g); arr=(foo bar baz);",
+        "D06subscript.ztst" => concat!(
+            "s='Twinkle, twinkle, little *, [how] I [wonder] what?  You are!'; ",
+            "typeset -a empty; array=(one two three four); ",
+            "string=\"Why, if it isn't Officer Dibble\";",
+        ),
+        "D04parameter.ztst" => concat!(
+            "foo='the first parameter'; bar='the second parameter'; ",
+            "set1=set1v; null1=;",
+        ),
+        "D08cmdsubst.ztst" if case.title == "Nested $(...)" => r#"fnify() { print \"$*\"; };"#,
+        "D08cmdsubst.ztst" if case.title == "Nested quoted $(...)" => {
+            r#"fructify() { print \'$*\'; };"#
+        }
+        _ => "",
+    });
+    if suite == "D06subscript.ztst" {
+        match case.title.as_str() {
+            "Can set element zero if KSH_ZERO_SUBSCRIPT is on." => {
+                setup.push_str("setopt kshzerosubscript;")
+            }
+            "(R) yuckily returns the first element on failure with KSH_ZERO_SUBSCRIPT" => {
+                setup.push_str("setopt kshzerosubscript; array[0]=fimble;")
+            }
+            _ => {}
+        }
+    }
+    if case.title == "Basic ksharray substitution" {
+        setup.push_str("array1=(the first array); array2=(the second array);");
+    }
+    let wrapped = if suite.ends_with(".ztst") && !suite.starts_with('A') {
+        setup.push_str("eval '");
+        setup.push_str(&case.code.replace('\'', "'\\''"));
+        setup.push('\'');
+        setup.as_str()
+    } else {
+        &case.code
+    };
+    cmd.current_dir(cwd).args(["-c", wrapped]);
+    if case.title == "FUNCTION_ARGZERO option" {
+        cmd.arg("(anon)");
+    }
+    Ok(cmd.stdin(input).output()?.into())
 }
 
 pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
@@ -189,7 +236,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     let helper = bins.join(format!("exec-fixture{}", env::consts::EXE_SUFFIX));
     let utilities = tempdir()?;
     let path = if cfg!(windows) {
-        for name in ["rm", "cat", "sed"] {
+        for name in ["rm", "cat", "sed", "touch"] {
             fixture(&helper, name, utilities.path())?;
         }
         env::join_paths(
@@ -201,10 +248,13 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
         env::var_os("PATH").unwrap_or_default()
     };
     let mut passed = 0;
+    let mut counts = BTreeMap::new();
     for case in &cases {
         let working = tempdir()?;
         let mut port = Command::new(&zrsh);
-        port.env("PATH", &path).env("LC_ALL", "C");
+        port.env("PATH", &path)
+            .env("LC_ALL", "C")
+            .env("ZTST_zsh", &zrsh);
         if case.title == "./prog execution" {
             fixture(&helper, "tstcmd", working.path())?;
         }
@@ -223,13 +273,18 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
                 }
             }
             let mut zsh = native();
-            zsh.arg("-f");
+            zsh.arg("-f").env("ZTST_zsh", "zsh");
             oracle = collect(zsh, case, working.path())?;
             &oracle
         } else {
             &case.expected
         };
+        let count = counts
+            .entry(case.id.split(':').next().unwrap_or_default())
+            .or_insert((0, 0));
+        count.1 += 1;
         if result == *expected {
+            count.0 += 1;
             passed += 1;
         } else {
             eprintln!(
@@ -244,6 +299,9 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
                 String::from_utf8_lossy(&result.stderr)
             );
         }
+    }
+    for (suite, (passed, total)) in counts {
+        println!("{suite} {passed}/{total}");
     }
     println!("{passed}/{} execution chunks passed", cases.len());
     Ok(passed == cases.len())
