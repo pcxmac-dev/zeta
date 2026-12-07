@@ -10,6 +10,18 @@ enum DollarContext {
 }
 
 impl Lexer<'_> {
+    /// Advance over one word character, escape, quoted string or substitution.
+    pub fn word_part_end(mut self) -> Result<usize> {
+        match self.bump() {
+            Some(c @ ('\'' | '"' | '`')) => self.quote(c, false, 0)?,
+            Some('$') => self.dollar(0, DollarContext::Word)?,
+            Some('\\') => {
+                self.bump();
+            }
+            _ => {}
+        }
+        Ok(self.pos)
+    }
     fn quote(&mut self, quote: char, ansi: bool, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
         while let Some(c) = self.bump() {

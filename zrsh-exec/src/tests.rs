@@ -259,3 +259,31 @@ fn test_shift_and_command_lookup() {
         "0\n1\nf: function\nprint: builtin\nmissing: none\n1\nprint is a shell builtin\n",
     );
 }
+
+#[test]
+fn shift_arrays_and_unset_a_function_in_the_calling_shell() {
+    expect(
+        "set -- one two three; a=(a b c); b=(A B C); shift a b; shift -p 1 a; shift -p; print $a $b; print $@; f(){ :; }; unset -f f; whence -w f",
+        1,
+        "b B C\none two\nf: none\n",
+    );
+}
+
+#[test]
+fn cdpath_updates_oldpwd_and_reports_the_selected_directory() {
+    expect(
+        "cd sub; origin=$PWD; CDPATH=..; cd sub >message; test -s message && test $PWD = $origin && test -x .; cd ..; cd - >message; test $PWD = $origin",
+        0,
+        "",
+    );
+}
+
+#[test]
+fn pattern_delimiters_and_quoted_values_survive_nested_expansions() {
+    expect(
+        r#"x='a/b*c'; print -r -- ${x/\//-} ${x/'*'/!} ${x/$(print -r -- '/')/Q}; case '*' in '*') print matched;; esac; print {a,{b,c}}"#,
+        0,
+        "a-b*c a/b!c aQb*c\nmatched\na b c\n",
+    );
+    expect(r#"x="\$'a\\tb'"; print -r -- ${(Q)x}"#, 0, "a\tb\n");
+}

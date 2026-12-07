@@ -98,7 +98,7 @@ pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     #[cfg(unix)]
-    unix::check_directory(&cwd)?;
+    unix::check_execute(&cwd)?;
     Ok(cwd)
 }
 
@@ -161,6 +161,26 @@ pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf
     dirs.into_iter()
         .flat_map(|dir| os::candidates(dir.join(path), environment))
         .collect()
+}
+
+pub fn executable(path: &Path, _environment: &Environment) -> bool {
+    #[cfg(unix)]
+    {
+        unix::check_execute(path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        path.is_dir()
+            || path.is_file()
+                && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                    _environment
+                        .get("PATHEXT")
+                        .and_then(OsStr::to_str)
+                        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+                        .split(';')
+                        .any(|item| ext.eq_ignore_ascii_case(item.trim_start_matches('.')))
+                })
+    }
 }
 
 pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {

@@ -403,6 +403,11 @@ impl Shell<'_> {
         {
             return None;
         }
+        let (name, args) = if name == "unset" && args.first().is_some_and(|a| a == b"-f") {
+            ("unfunction", &args[1..])
+        } else {
+            (name, args)
+        };
         Some((|| match name {
             "break" => {
                 self.jump = Some(Jump::Break);
@@ -410,7 +415,7 @@ impl Shell<'_> {
             }
             "unfunction" => {
                 let mut status = 0;
-                for name in args {
+                for name in args.iter().skip_while(|name| *name == b"--") {
                     if self.functions.remove(name).is_none() {
                         status = 1;
                     }
@@ -431,7 +436,7 @@ impl Shell<'_> {
             "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
             "unset" => {
                 for arg in args {
-                    if arg == b"--" {
+                    if arg == b"--" || arg == b"-v" {
                         continue;
                     }
                     let n = String::from_utf8_lossy(arg);
@@ -476,18 +481,7 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            "shift" => {
-                let n = if let Some(arg) = args.first() {
-                    self.math(&String::from_utf8_lossy(arg))?.integer()
-                } else {
-                    1
-                };
-                if n < 0 || n as usize > self.positional.len() {
-                    return Err(Fault::error("shift count must be <= $#"));
-                }
-                self.positional.drain(..n as usize);
-                Ok(0)
-            }
+            "shift" => self.shift(args, fds),
             "let" => {
                 let mut truth = false;
                 for arg in args {
@@ -591,24 +585,55 @@ impl Shell<'_> {
             _ => unreachable!(),
         })())
     }
+    fn shift(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let from_end = args.first().is_some_and(|s| s == b"-p");
+        let mut args = &args[usize::from(from_end)..];
+        if args.first().is_some_and(|s| s == b"--") {
+            args = &args[1..];
+        }
+        let mut count = 1;
+        if let Some((first, tail)) = args.split_first() {
+            let first = String::from_utf8_lossy(first);
+            if !matches!(self.get(&first), Some(Data::Array(_))) {
+                count = self.math(&first)?.integer();
+                args = tail;
+            }
+        }
+        let count = usize::try_from(count)
+            .map_err(|_| Fault::error("argument to shift must be non-negative"))?;
+        let mut status = 0;
+        let positional = [b"argv".to_vec()];
+        for arg in if args.is_empty() { &positional } else { args } {
+            let name = String::from_utf8_lossy(arg);
+            let Some(Data::Array(mut values)) = self.get(&name) else {
+                continue;
+            };
+            let Some(left) = values.len().checked_sub(count) else {
+                let size = if name == "argv" {
+                    "$#".to_owned()
+                } else {
+                    format!("${{#{name}}}")
+                };
+                writeln!(
+                    platform::file(fds, 2)?,
+                    "shift: shift count must be <= {size}"
+                )?;
+                status = 1;
+                continue;
+            };
+            if from_end {
+                values.truncate(left);
+            } else {
+                values.drain(..count);
+            }
+            self.assign(&name, Data::Array(values), false, fds)?;
+        }
+        Ok(status)
+    }
     fn find_command(&self, name: &std::ffi::OsStr) -> Option<PathBuf> {
         platform::paths(name, &self.cwd, &self.environment)
             .into_iter()
-            .find(|p| {
-                if !p.is_file() {
-                    return false;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    p.metadata()
-                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-                }
-                #[cfg(windows)]
-                {
-                    true
-                }
-            })
+            .find(|p| p.is_file() && platform::executable(p, &self.environment))
     }
     fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut args = args;
@@ -792,6 +817,7 @@ impl Shell<'_> {
                     b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
                     b"-L" | b"-h" => path.is_symlink(),
                     b"-r" => std::fs::File::open(path).is_ok(),
+                    b"-x" => platform::executable(&path, &self.environment),
                     b"-w" => path.metadata().is_ok_and(|m| !m.permissions().readonly()),
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");

@@ -66,33 +66,35 @@ fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
 
 /// Return the byte offset immediately after a command substitution's closing parenthesis.
 pub fn command_sub_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
-    substitution(Lexer {
-        source,
-        pos: 0,
-        options: Options::default(),
-        depth: 0,
-        depth_limit: 16,
-        encoding,
-        substitution,
-    })
-    .or_else(|e| {
-        if e.is_nesting_limit() {
-            deep_stack(|| {
-                substitution(Lexer {
-                    source,
-                    pos: 0,
-                    options: Options::default(),
-                    depth: 0,
-                    depth_limit: MAX_NESTING,
-                    encoding,
-                    substitution,
-                })
-            })
-            .map_err(|err| Error::new(0, err.to_string()))?
-        } else {
-            Err(e)
-        }
-    })
+    word_boundary(source, encoding, substitution)
+}
+
+/// End of one lexical part, including any quoted or nested substitutions.
+pub fn word_part_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
+    word_boundary(source, encoding, |lex| lex.word_part_end())
+}
+
+fn word_boundary(
+    source: &str,
+    encoding: SourceEncoding,
+    scan: fn(Lexer<'_>) -> Result<usize>,
+) -> Result<usize> {
+    let at_limit = |depth_limit| {
+        scan(Lexer {
+            source,
+            pos: 0,
+            options: Options::default(),
+            depth: 0,
+            depth_limit,
+            encoding,
+            substitution,
+        })
+    };
+    match at_limit(16) {
+        Err(e) if e.is_nesting_limit() => deep_stack(|| at_limit(MAX_NESTING))
+            .map_err(|err| Error::new(e.offset, err.to_string()))?,
+        result => result,
+    }
 }
 
 fn substitution(lex: Lexer<'_>) -> Result<usize> {

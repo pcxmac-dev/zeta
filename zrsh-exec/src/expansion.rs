@@ -452,45 +452,41 @@ impl Shell<'_> {
 
 impl Shell<'_> {
     pub fn pattern_argument(&mut self, raw: &str, fds: &Descriptors) -> Result<Vec<u8>> {
-        // Preserve literal metacharacters through quote removal. Escaped bytes
-        // are quoted for the parameter matcher, independently of filename globbing.
-        if !raw.contains(['\'', '"', '\\']) {
-            return self.scalar(raw, fds);
-        }
-        let mut out = vec![];
+        self.parameter_pattern(raw, fds, false)
+            .map(|(pattern, _)| pattern)
+    }
+
+    fn parameter_pattern<'s>(
+        &mut self,
+        raw: &'s str,
+        fds: &Descriptors,
+        replacement: bool,
+    ) -> Result<(Vec<u8>, &'s str)> {
+        let mut out = Vec::new();
         let mut start = 0;
-        let mut it = raw.char_indices().peekable();
-        while let Some((i, c)) = it.next() {
-            if !matches!(c, '\'' | '"' | '\\') {
-                continue;
+        let mut end = 0;
+        while end < raw.len() {
+            let tail = &raw[end..];
+            if replacement && tail.starts_with('/') {
+                break;
             }
-            out.extend(self.scalar(&raw[start..i], fds)?);
-            let end = if c == '\\' {
-                it.next().map_or(i + 1, |(j, v)| j + v.len_utf8())
-            } else {
-                let mut end = raw.len();
-                while let Some((j, v)) = it.next() {
-                    if c == '"' && v == '\\' {
-                        it.next();
-                        continue;
+            let quoted = tail.starts_with(['\'', '"', '\\']) || tail.starts_with("$'");
+            let length = zrsh_parse::word_part_end(tail, self.encoding)
+                .map_err(|e| Fault::error(e.message))?;
+            if quoted {
+                out.extend(self.scalar(&raw[start..end], fds)?);
+                for byte in self.scalar(&tail[..length], fds)? {
+                    if b"*?[\\".contains(&byte) {
+                        out.push(b'\\');
                     }
-                    if v == c {
-                        end = j + 1;
-                        break;
-                    }
+                    out.push(byte);
                 }
-                end
-            };
-            for b in self.scalar(&raw[i..end], fds)? {
-                if b"*?[\\".contains(&b) {
-                    out.push(b'\\');
-                }
-                out.push(b);
+                start = end + length;
             }
-            start = end;
+            end += length;
         }
-        out.extend(self.scalar(&raw[start..], fds)?);
-        Ok(out)
+        out.extend(self.scalar(&raw[start..end], fds)?);
+        Ok((out, raw[end..].strip_prefix('/').unwrap_or("")))
     }
     fn parameter(&mut self, mut expr: &str, quoted: bool, fds: &Descriptors) -> Result<Data> {
         if self.expand_depth >= 64 {
@@ -696,12 +692,7 @@ impl Shell<'_> {
             let op = rest.as_bytes()[0];
             let longest = rest.as_bytes().get(1) == Some(&op);
             let pat = &rest[1 + usize::from(longest)..];
-            let (pat, repl) = if op == b'/' {
-                pat.split_once('/').unwrap_or((pat, ""))
-            } else {
-                (pat, "")
-            };
-            let pat = self.pattern_argument(pat, fds)?;
+            let (pat, repl) = self.parameter_pattern(pat, fds, op == b'/')?;
             let repl = self.scalar(repl, fds)?;
             let scalar = matches!(&data, Data::Scalar(_));
             let mut values = data.fields();
@@ -880,14 +871,36 @@ impl Shell<'_> {
 fn unquote(s: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     let mut quote = None;
-    let mut it = s.iter().copied();
-    while let Some(c) = it.next() {
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        i += 1;
         if quote == Some(c) {
             quote = None;
+        } else if quote.is_none() && c == b'$' && s.get(i) == Some(&b'\'') {
+            i += 1;
+            let start = i;
+            while i < s.len() && s[i] != b'\'' {
+                if s[i] == b'\\' && i + 1 < s.len() {
+                    i += 1;
+                }
+                i += 1;
+            }
+            let source = zrsh_lex::decode_source(&s[start..i]);
+            out.extend(zrsh_lex::heredoc::dollar_quoted_bytes(
+                &source,
+                source.encoding(),
+            ));
+            i += usize::from(i < s.len());
         } else if quote.is_none() && matches!(c, b'\'' | b'"') {
             quote = Some(c);
-        } else if c == b'\\' && quote != Some(b'\'') {
-            out.extend(it.next());
+        } else if c == b'\\'
+            && let Some(&next) = s.get(i)
+            && (quote.is_none() || quote == Some(b'"') && b"$`\"\\\n".contains(&next))
+        {
+            if next != b'\n' {
+                out.push(next);
+            }
+            i += 1;
         } else {
             out.push(c);
         }
