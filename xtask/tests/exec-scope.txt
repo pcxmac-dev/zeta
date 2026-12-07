@@ -1,0 +1,45 @@
+# Complete %test chunks selected by their upstream descriptions.
+# Includes literal shell words, the special status $?, and literal here-documents.
+# Excludes general expansion, other builtins, parser-error tests and ztst flags.
+[A01grammar.ztst]
+Basic pipeline handling
+Exit status of pipeline with builtins (true)
+Exit status of pipeline with builtins (false)
+Basic sublist (i)
+Basic sublist (ii)
+`if ...' (i)
+`if ...' (ii)
+`if ...' (iii)
+Alternate `if' with braces
+Short form of `if'
+`case' with braces
+Handling of &&'s and ||'s with a for loop in between
+case retains exit status for execution of cases
+case sets exit status to zero if no patterns are matched
+case keeps exit status of last command executed in compound-list
+case with no opening parentheses and empty string
+semicolon is equivalent to newline
+! inverts the status of implicit return
+! does not affect return status of explicit return
+[A04redirect.ztst]
+'>' and '<' redirection
+'<>' redirection
+'>|' redirection
+'>!' redirection
+'>>' redirection
+'>>|' and '>>!' redirection
+Here-documents don't perform shell expansion on the initial word
+Here-documents do perform $'...' expansion on the initial word
+'>&-' redirection
+'Combining > with >& (1)'
+'Combining > with >& (2)'
+setup file+pipe multio
+setup multio for input
+read multio input with pipe
+READNULLCMD
+Redirections in both function definition and command line
+[A05execution.ztst]
+./prog execution
+return (1)
+return (2)
+"return" in "if" or "while" conditional

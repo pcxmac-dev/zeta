@@ -1,5 +1,6 @@
 [package]
 name = "xtask"
+default-run = "xtask"
 edition.workspace = true
 version.workspace = true
 license-file.workspace = true
@@ -8,4 +9,5 @@ license-file.workspace = true
 workspace = true
 
 [dependencies]
+tempfile = { version = "3", default-features = false }
 zrsh-parse = { path = "../zrsh-parse" }

@@ -1,3 +1,4 @@
+mod execution;
 use std::{
     env,
     ffi::OsString,
@@ -42,17 +43,26 @@ fn check(mut command: Command, code: &[u8]) -> io::Result<Output> {
 enum Oracle {
     Upstream,
     Cases(PathBuf),
+    Exec(Option<PathBuf>),
+    ExecCorpus,
 }
 
 impl Oracle {
     fn from_args(args: &[OsString]) -> io::Result<Self> {
         match args {
+            [cmd] if cmd == "exec-corpus" => Ok(Self::ExecCorpus),
+            [cmd, flag] if cmd == "oracle" && flag == "--exec" => Ok(Self::Exec(None)),
+            [cmd, flag, cases, path]
+                if cmd == "oracle" && flag == "--exec" && cases == "--cases" =>
+            {
+                Ok(Self::Exec(Some(path.into())))
+            }
             [cmd] if cmd == "oracle" => Ok(Self::Upstream),
             [cmd, flag, path] if cmd == "oracle" && flag == "--cases" => {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- oracle [--cases FILE]",
+                "usage: cargo run -p xtask -- {exec-corpus | oracle [--exec] [--cases FILE]}",
             )),
         }
     }
@@ -62,8 +72,26 @@ impl Oracle {
     }
 }
 
+fn build_bins(fixtures: bool) -> io::Result<PathBuf> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let target = root.join("target");
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.current_dir(root).args(["build", "-p", "zrsh"]);
+    if fixtures {
+        cargo.args(["-p", "xtask", "--bin", "exec-fixture", "--bin", "zrsh"]);
+    }
+    let build = cargo.arg("--target-dir").arg(&target).status()?;
+    if !build.success() {
+        return Err(io::Error::other("could not build the candidate binaries"));
+    }
+    Ok(target.join("debug"))
+}
 fn oracle(mode: Oracle) -> io::Result<bool> {
     let chunks = match &mode {
+        Oracle::Exec(custom) => return execution::run(true, custom.clone()),
+        Oracle::ExecCorpus => return execution::run(false, None),
         Oracle::Upstream => corpus()?,
         Oracle::Cases(path) => case_chunks(&path.to_string_lossy(), &fs::read(path)?),
     };
@@ -76,21 +104,7 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
             "native zsh probe failed; check access to zsh (WSL Ubuntu on Windows)",
         ));
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap();
-    let target = root.join("target");
-    let build = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args(["build", "-p", "zrsh", "--target-dir"])
-        .arg(&target)
-        .status()?;
-    if !build.success() {
-        return Err(io::Error::other("could not build the candidate parser"));
-    }
-    let zrsh = target
-        .join("debug")
-        .join(format!("zrsh{}", env::consts::EXE_SUFFIX));
+    let zrsh = build_bins(false)?.join(format!("zrsh{}", env::consts::EXE_SUFFIX));
     let mut differences = 0;
     for chunk in &chunks {
         let mut zsh = native();
@@ -140,6 +154,20 @@ mod tests {
 
     #[test]
     fn cases_compare_only_exit_status() {
+        assert_eq!(
+            Oracle::from_args(&["oracle".into(), "--exec".into()]).unwrap(),
+            Oracle::Exec(None)
+        );
+        assert_eq!(
+            Oracle::from_args(&[
+                "oracle".into(),
+                "--exec".into(),
+                "--cases".into(),
+                "extra".into()
+            ])
+            .unwrap(),
+            Oracle::Exec(Some("extra".into()))
+        );
         let mode = Oracle::from_args(&["oracle".into(), "--cases".into(), "some cases.txt".into()])
             .unwrap();
         assert_eq!(mode, Oracle::Cases("some cases.txt".into()));

@@ -1,0 +1,285 @@
+// Follows zsh Test/ztst.zsh's %test status and stream records. See LICENSE.md.
+use super::{build_bins, native};
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+use xtask::{case_chunks, test_dir};
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Streams {
+    status: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+impl From<Output> for Streams {
+    fn from(out: Output) -> Self {
+        Self {
+            status: out.status.code().unwrap_or(-1),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+}
+struct Case {
+    id: String,
+    title: String,
+    code: String,
+    expected: Streams,
+    stdin: Vec<u8>,
+}
+
+fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
+    let mut cases = vec![];
+    let mut lines = data
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .enumerate()
+        .peekable();
+    let mut active = false;
+    let mut code = Vec::new();
+    let mut start = 0;
+    while let Some((index, line)) = lines.next() {
+        if line.starts_with(b"#") {
+            continue;
+        }
+        if line.starts_with(b"%") {
+            active = line == b"%test";
+        }
+        if !active {
+            continue;
+        }
+        if matches!(line.first(), Some(b' ' | b'\t')) && !line.trim_ascii().is_empty() {
+            if code.is_empty() {
+                start = index + 1;
+            }
+            code.push(line);
+            continue;
+        }
+        if let Some((status, title)) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|s| s.split_once(':'))
+            && titles.contains(&title.trim())
+        {
+            let mut case = Case {
+                id: format!("{name}:{start}"),
+                title: title.trim().into(),
+                code: String::from_utf8(code.join(&b'\n')).map_err(io::Error::other)?,
+                expected: Streams {
+                    status: status.parse().map_err(|_| {
+                        io::Error::other(format!("unsupported status record: {status}:{title}"))
+                    })?,
+                    ..Streams::default()
+                },
+                stdin: vec![],
+            };
+            while let Some((_, record)) = lines.peek().copied() {
+                let target = match record.first() {
+                    Some(b'>') => &mut case.expected.stdout,
+                    Some(b'?') => &mut case.expected.stderr,
+                    Some(b'<') => &mut case.stdin,
+                    Some(b'*') => {
+                        return Err(io::Error::other(
+                            "pattern expectation in literal execution corpus",
+                        ));
+                    }
+                    _ => break,
+                };
+                target.extend_from_slice(&record[1..]);
+                target.push(b'\n');
+                lines.next();
+            }
+            if code.is_empty() {
+                return Err(io::Error::other(format!("missing source for {title}")));
+            }
+            cases.push(case);
+        }
+        code.clear();
+    }
+    for title in titles {
+        if cases.iter().filter(|c| c.title == *title).count() != 1 {
+            return Err(io::Error::other(format!(
+                "{name}: missing or ambiguous execution case {title}"
+            )));
+        }
+    }
+    Ok(cases)
+}
+
+fn corpus() -> io::Result<Vec<Case>> {
+    let mut selected = BTreeMap::<&str, Vec<&str>>::new();
+    let mut name = "";
+    for line in include_str!("../tests/exec-scope.txt").lines() {
+        if let Some(suite) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            name = suite;
+        } else if !line.starts_with('#') && !line.is_empty() {
+            selected.entry(name).or_default().push(line);
+        }
+    }
+    let mut cases = vec![];
+    for (name, titles) in selected {
+        cases.extend(suite(name, &fs::read(test_dir().join(name))?, &titles)?);
+    }
+    Ok(cases)
+}
+
+fn fixture(bin: &Path, name: &str, dir: &Path) -> io::Result<()> {
+    let dest = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+    // build and temp directories can be on different filesystems.
+    fs::copy(bin, dest)?;
+    Ok(())
+}
+
+fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
+    use std::io::{Seek, Write};
+    let mut input = tempfile::tempfile()?;
+    input.write_all(&case.stdin)?;
+    input.rewind()?;
+    // Each shell sees an independent fresh work directory. This A04 case
+    // explicitly consumes the two files from "setup multio for input".
+    if case.title == "read multio input with pipe" {
+        fs::write(cwd.join("out1"), b"This is out1\n")?;
+        fs::write(cwd.join("out2"), b"This is out2\n")?;
+    }
+    Ok(cmd
+        .current_dir(cwd)
+        .args(["-c", &case.code])
+        .stdin(input)
+        .output()?
+        .into())
+}
+
+pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
+    let cases = if let Some(path) = custom {
+        case_chunks(&path.to_string_lossy(), &fs::read(&path)?)
+            .into_iter()
+            .map(|chunk| {
+                Ok(Case {
+                    id: chunk.id,
+                    title: String::new(),
+                    code: String::from_utf8(chunk.code).map_err(io::Error::other)?,
+                    expected: Streams::default(),
+                    stdin: vec![],
+                })
+            })
+            .collect::<io::Result<_>>()?
+    } else {
+        corpus()?
+    };
+    if cases.is_empty() {
+        return Err(io::Error::other("no execution cases found"));
+    }
+    if compare && !native().args(["-f", "-c", ":"]).status()?.success() {
+        return Err(io::Error::other("native zsh probe failed"));
+    }
+    let bins = build_bins(true)?;
+    let zrsh = bins.join(format!("zrsh{}", env::consts::EXE_SUFFIX));
+    let helper = bins.join(format!("exec-fixture{}", env::consts::EXE_SUFFIX));
+    let utilities = tempdir()?;
+    let path = if cfg!(windows) {
+        for name in ["rm", "cat", "sed"] {
+            fixture(&helper, name, utilities.path())?;
+        }
+        env::join_paths(
+            std::iter::once(utilities.path().to_owned())
+                .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+        )
+        .map_err(io::Error::other)?
+    } else {
+        env::var_os("PATH").unwrap_or_default()
+    };
+    let mut passed = 0;
+    for case in &cases {
+        let working = tempdir()?;
+        let mut port = Command::new(&zrsh);
+        port.env("PATH", &path).env("LC_ALL", "C");
+        if case.title == "./prog execution" {
+            fixture(&helper, "tstcmd", working.path())?;
+        }
+        let result = collect(port, case, working.path())?;
+        let oracle;
+        let expected = if compare {
+            let working = tempdir()?;
+            if case.title == "./prog execution" {
+                // Native zsh uses the shebang fixture from the upstream %prep.
+                let path = working.path().join("tstcmd");
+                fs::write(&path, b"#!/bin/sh\necho This is top\n")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            let mut zsh = native();
+            zsh.arg("-f");
+            oracle = collect(zsh, case, working.path())?;
+            &oracle
+        } else {
+            &case.expected
+        };
+        if result == *expected {
+            passed += 1;
+        } else {
+            eprintln!(
+                "{} {}: expected status {}, stdout {:?}, stderr {:?}; got status {}, stdout {:?}, stderr {:?}",
+                case.id,
+                case.title,
+                expected.status,
+                String::from_utf8_lossy(&expected.stdout),
+                String::from_utf8_lossy(&expected.stderr),
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+    println!("{passed}/{} execution chunks passed", cases.len());
+    Ok(passed == cases.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extracts_only_selected_complete_tests_and_their_exact_streams() {
+        let input = b"%prep\n  ignored\n%test\n  first\n  second\n#comment\n7: selected \n<in\n>out\n>\n?err\n\n  skipped\xff\n0:other\n%clean\n  clean\n";
+        let cases = suite("file", input, &["selected"]).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(
+            (&*cases[0].id, &*cases[0].code),
+            ("file:4", "  first\n  second")
+        );
+        assert_eq!(cases[0].stdin, b"in\n");
+        assert_eq!(
+            cases[0].expected,
+            Streams {
+                status: 7,
+                stdout: b"out\n\n".to_vec(),
+                stderr: b"err\n".to_vec()
+            }
+        );
+        assert!(suite("file", input, &["missing"]).is_err());
+    }
+    #[test]
+    fn oracle_checks_every_stream_and_status_independently() {
+        for actual in [
+            Streams {
+                status: 1,
+                ..Default::default()
+            },
+            Streams {
+                stdout: vec![0],
+                ..Default::default()
+            },
+            Streams {
+                stderr: vec![0],
+                ..Default::default()
+            },
+        ] {
+            assert_ne!(Streams::default(), actual);
+        }
+    }
+}
