@@ -32,11 +32,16 @@ enum Jump {
     Return,
     Unsupported,
 }
+enum Stage {
+    Finished(i32),
+    Running(platform::Child),
+}
 #[derive(Debug)]
 struct Fault {
     code: i32,
     message: String,
     fatal: bool,
+    builtin: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, Fault>;
 impl Fault {
@@ -45,6 +50,7 @@ impl Fault {
             code: 1,
             message: message.into(),
             fatal: false,
+            builtin: None,
         }
     }
     fn unsupported(what: impl fmt::Display) -> Self {
@@ -57,6 +63,7 @@ impl Fault {
         let msg = match e.kind() {
             io::ErrorKind::NotFound => "no such file or directory".into(),
             io::ErrorKind::PermissionDenied => "permission denied".into(),
+            io::ErrorKind::NotADirectory => "not a directory".into(),
             _ => e.to_string(),
         };
         Self::error(format!("{msg}: {path}"))
@@ -64,7 +71,15 @@ impl Fault {
 }
 impl From<io::Error> for Fault {
     fn from(e: io::Error) -> Self {
-        Self::error(e.to_string())
+        let code = if e.kind() == io::ErrorKind::BrokenPipe {
+            141
+        } else {
+            1
+        };
+        Self {
+            code,
+            ..Self::error(e.to_string())
+        }
     }
 }
 
@@ -134,6 +149,10 @@ impl<'a> Shell<'a> {
         word::literal(raw, self.last, self.encoding)
     }
     fn report(&mut self, e: Fault, fds: &Descriptors, token: Option<&str>) -> i32 {
+        if e.code == 141 {
+            self.jump = Some(Jump::Exit);
+            return e.code;
+        }
         if let Ok(mut err) = platform::file(fds, 2) {
             let line = token
                 .and_then(|word| {
@@ -143,7 +162,11 @@ impl<'a> Shell<'a> {
                 .map_or(1, |prefix| {
                     1 + prefix.bytes().filter(|c| *c == b'\n').count()
                 });
-            let _ = writeln!(err, "{}:{line}: {}", self.name, e.message);
+            let _ = write!(err, "{}:", self.name);
+            if let Some(builtin) = e.builtin {
+                let _ = write!(err, "{builtin}:");
+            }
+            let _ = writeln!(err, "{line}: {}", e.message);
         }
         if e.fatal {
             self.jump = Some(Jump::Unsupported);
@@ -240,7 +263,7 @@ impl<'a> Shell<'a> {
                     let mut child = self.clone();
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let code = child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
-                        (code, child.jump)
+                        (i32::from(code as u8), child.jump)
                     })?);
                 } else {
                     last = self.command(cmd, fds, connected, false);
@@ -266,17 +289,26 @@ impl<'a> Shell<'a> {
         connected: Connected,
         pipe_err: bool,
     ) -> i32 {
+        // Resolve arguments before opening files. An unsupported expansion
+        // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let result = (|| {
+            let words = match &cmd.form {
+                Form::Simple(parts) => Some(self.words(parts)?),
+                _ => None,
+            };
             if !defining {
                 io.apply(self, &cmd.redirections)?;
             }
             if pipe_err {
-                io.fds.insert(2, io.fds.get(&1).cloned().flatten());
+                io.pipe_stderr()?;
             }
-            self.form(cmd, &io.fds)
+            match words {
+                Some(words) => self.simple(&words, &io.fds),
+                None => self.form(cmd, &io.fds).map(Stage::Finished),
+            }
         })();
         let token = match &cmd.form {
             Form::Simple(parts) => parts.iter().find_map(|part| {
@@ -288,16 +320,19 @@ impl<'a> Shell<'a> {
             }),
             _ => None,
         };
-        let status = result.unwrap_or_else(|e| self.report(e, &io.fds, token));
-        match io.finish() {
-            Ok(()) => status,
-            Err(_) => 1,
-        }
+        let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
+        // Once the child owns the descriptors, the launcher must release its
+        // copies. A neighbour may be waiting for EOF while the child is alive.
+        let finish = io.finish();
+        let status = match stage {
+            Stage::Running(child) => child.wait().unwrap_or(1),
+            Stage::Finished(code) => code,
+        };
+        if finish.is_ok() { status } else { 1 }
     }
 
     fn form(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> Result<i32> {
         match &cmd.form {
-            Form::Simple(parts) => self.simple(parts, fds),
             Form::Group(body) => Ok(self.list(body, fds)),
             Form::Subshell(body) => {
                 let mut child = self.clone();
@@ -305,7 +340,7 @@ impl<'a> Shell<'a> {
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;
                 }
-                Ok(code)
+                Ok(i32::from(code as u8))
             }
             Form::If {
                 branches,
@@ -439,19 +474,22 @@ impl<'a> Shell<'a> {
         Ok(status)
     }
 
-    fn simple(&mut self, parts: &[Part<'_>], fds: &Descriptors) -> Result<i32> {
-        let words = parts
+    fn words(&self, parts: &[Part<'_>]) -> Result<Vec<Vec<u8>>> {
+        parts
             .iter()
             .map(|part| match part {
                 Part::Word(raw) => self.literal(raw),
                 Part::Assignment { .. } => Err(Fault::unsupported("assignment")),
                 Part::Precommand(p) => Err(Fault::unsupported(format!("precommand {p}"))),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
+
+    fn simple(&mut self, words: &[Vec<u8>], fds: &Descriptors) -> Result<Stage> {
         let Some((name, args)) = words.split_first() else {
             // The default non-interactive NULLCMD copies the redirected stream.
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
-            return Ok(0);
+            return Ok(Stage::Finished(0));
         };
         if let Some(&def) = self.functions.get(name) {
             let Form::Function { body, .. } = &def.form else {
@@ -463,20 +501,15 @@ impl<'a> Shell<'a> {
                 .and_then(|()| self.call(body, &io.fds))
                 .unwrap_or_else(|e| self.report(e, &io.fds, None));
             io.finish()?;
-            return Ok(result);
+            return Ok(Stage::Finished(result));
         }
-        match name.as_slice() {
+        let status = match name.as_slice() {
             b":" | b"true" => Ok(0),
             b"false" => Ok(1),
             b"echo" | b"print" => {
                 let bytes = output::output(name == b"echo", args)?;
-                if let Ok(mut out) = platform::file(fds, 1)
-                    && let Err(e) = out.write_all(&bytes)
-                {
-                    if e.kind() == io::ErrorKind::BrokenPipe {
-                        return Ok(141);
-                    }
-                    return Err(e.into());
+                if let Ok(mut out) = platform::file(fds, 1) {
+                    out.write_all(&bytes)?;
                 }
                 Ok(0)
             }
@@ -489,7 +522,7 @@ impl<'a> Shell<'a> {
                             "{name} arithmetic argument {}",
                             String::from_utf8_lossy(n)
                         ))
-                    })? as u8 as i32,
+                    })? as i32,
                     _ => return Err(Fault::error(format!("{name}: too many arguments"))),
                 };
                 self.jump = Some(if name == "exit" {
@@ -499,58 +532,76 @@ impl<'a> Shell<'a> {
                 });
                 Ok(code)
             }
-            b"cd" => {
-                let path = match args {
-                    [] => self
-                        .environment
-                        .get("HOME")
-                        .or_else(|| self.environment.get("USERPROFILE"))
-                        .map(PathBuf::from)
-                        .ok_or_else(|| Fault::error("cd: HOME not set"))?,
-                    [s] if s == b"-" => self
-                        .old_cwd
-                        .clone()
-                        .ok_or_else(|| Fault::error("cd: OLDPWD not set"))?,
-                    [s] => self.cwd.join(word::native(s)?),
-                    _ => return Err(Fault::error("cd: too many arguments")),
-                };
-                let path = path
-                    .canonicalize()
-                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
-                if !path.is_dir() {
-                    return Err(Fault::error(format!("not a directory: {}", path.display())));
-                }
-                self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
-                self.environment
-                    .set("OLDPWD", self.old_cwd.as_ref().unwrap().as_os_str());
-                self.environment.set("PWD", self.cwd.as_os_str());
-                if args.first().is_some_and(|s| s == b"-") {
-                    writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
-                }
-                Ok(0)
-            }
+            b"cd" => self.cd(args, fds).map_err(|e| Fault {
+                builtin: Some("cd"),
+                ..e
+            }),
             b"jobs" | b"fg" | b"bg" => Err(Fault::unsupported(String::from_utf8_lossy(name))),
-            _ => {
-                let native = word::native(name)?;
-                let argv = args
-                    .iter()
-                    .map(|arg| word::native(arg))
-                    .collect::<Result<Vec<_>>>()?;
-                let child = platform::spawn(native, &argv, &self.cwd, fds, &self.environment)
-                    .map_err(|e| {
-                        let name = native.to_string_lossy();
-                        let (code, message) = if e.kind() == io::ErrorKind::NotFound {
-                            (127, format!("command not found: {name}"))
-                        } else {
-                            (126, Fault::path(&name, e).message)
-                        };
-                        Fault {
-                            code,
-                            ..Fault::error(message)
-                        }
-                    })?;
-                Ok(child.wait()?)
-            }
+            _ => return self.external(name, args, fds).map(Stage::Running),
+        }?;
+        Ok(Stage::Finished(status))
+    }
+
+    fn cd(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let args = if args.first().is_some_and(|s| s == b"--") {
+            &args[1..]
+        } else {
+            args
+        };
+        let dest = match args {
+            [] => self
+                .environment
+                .get("HOME")
+                .or_else(|| self.environment.get("USERPROFILE"))
+                .map(PathBuf::from)
+                .ok_or_else(|| Fault::error("HOME not set"))?,
+            [s] if s == b"-" => self
+                .old_cwd
+                .clone()
+                .ok_or_else(|| Fault::error("OLDPWD not set"))?,
+            [s] => PathBuf::from(word::native(s)?),
+            _ => return Err(Fault::error("too many arguments")),
+        };
+        let path = platform::directory(&self.cwd.join(&dest))
+            .map_err(|e| Fault::path(&dest.to_string_lossy(), e))?;
+        self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
+        self.environment
+            .set("OLDPWD", self.old_cwd.as_ref().unwrap().as_os_str());
+        self.environment.set("PWD", self.cwd.as_os_str());
+        if args.first().is_some_and(|s| s == b"-") {
+            writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
         }
+        Ok(0)
+    }
+    fn external(
+        &self,
+        name: &[u8],
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<platform::Child> {
+        let native = word::native(name)?;
+        let argv = args
+            .iter()
+            .map(|arg| word::native(arg))
+            .collect::<Result<Vec<_>>>()?;
+        let child =
+            platform::spawn(native, &argv, &self.cwd, fds, &self.environment).map_err(|e| {
+                let name = native.to_string_lossy();
+                let (code, message) = if e.kind() == io::ErrorKind::NotFound {
+                    let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {
+                        Fault::path(&name, e).message
+                    } else {
+                        format!("command not found: {name}")
+                    };
+                    (127, message)
+                } else {
+                    (126, Fault::path(&name, e).message)
+                };
+                Fault {
+                    code,
+                    ..Fault::error(message)
+                }
+            })?;
+        Ok(child)
     }
 }

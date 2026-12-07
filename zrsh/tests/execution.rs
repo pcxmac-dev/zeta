@@ -74,6 +74,21 @@ fn script_literals_and_heredocs_preserve_source_bytes() {
 }
 
 #[test]
+fn unsupported_arguments_fail_before_truncating_output() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("keep"), b"original").unwrap();
+    let out = Command::new(SHELL)
+        .current_dir(dir.path())
+        .args(["-c", "echo $x >keep; echo lost"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not yet supported"));
+    assert_eq!(fs::read(dir.path().join("keep")).unwrap(), b"original");
+}
+
+#[test]
 fn external_stages_stream_to_eof_without_retaining_neighbour_handles() {
     let exe = quote(SHELL);
     let tmp = tempdir().unwrap();
@@ -143,15 +158,17 @@ fn signal_death_is_reported_in_shell_status() {
 #[test]
 fn batch_lookup_inherits_numbered_descriptors_and_shell_environment() {
     let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
     fs::write(
-        dir.path().join("helper.cmd"),
+        bin.join("helper.cmd"),
         b"@echo off\r\necho %T61VALUE% [%~1]>&5\r\nexit /b 33\r\n",
     )
     .unwrap();
     let out = Command::new(SHELL)
         .args([
             "-c",
-            "for T61VALUE in first second; do helper 'two words' 5>>f; done; print $?; <f",
+            "cd bin; for T61VALUE in first second; do helper 'two words' 5>>f; done; print $?; <f",
         ])
         .env("PATH", ".")
         .env("PATHEXT", ".CMD")

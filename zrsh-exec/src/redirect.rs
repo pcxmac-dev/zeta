@@ -96,6 +96,15 @@ impl Redirections {
         Ok(())
     }
 
+    pub fn pipe_stderr(&mut self) -> Result<()> {
+        let stdout = self
+            .fds
+            .get(&1)
+            .and_then(Clone::clone)
+            .ok_or_else(|| Fault::error("bad file descriptor: 1"))?;
+        self.connect(2, stdout, Direction::Output)
+    }
+
     fn connect(&mut self, fd: i32, file: Arc<File>, dir: Direction) -> Result<()> {
         if let Some(old_dir) = self.connected.insert(fd, dir) {
             if old_dir != dir {

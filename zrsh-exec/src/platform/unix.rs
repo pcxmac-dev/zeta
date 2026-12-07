@@ -55,6 +55,15 @@ pub(super) fn candidates(path: PathBuf, _: &Environment) -> Vec<PathBuf> {
 fn cstr(s: &OsStr) -> io::Result<CString> {
     Ok(CString::new(s.as_bytes())?)
 }
+pub(super) fn check_directory(path: &Path) -> io::Result<()> {
+    let path = cstr(path.as_os_str())?;
+    // SAFETY: path is NUL-terminated. Check the child's ability to enter this
+    // directory without changing the process-wide cwd of the interpreter.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 fn check(rc: i32) -> io::Result<()> {
     if rc == 0 {
         Ok(())

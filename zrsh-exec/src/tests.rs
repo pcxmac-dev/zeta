@@ -128,6 +128,11 @@ fn echo_and_print_modes() {
 #[test]
 fn descriptors_are_ordered_scoped_and_shared() {
     expect(
+        "{ echo one; echo two >&2; } 2>err |& { <&0; }; <err",
+        0,
+        "one\ntwo\ntwo\n",
+    );
+    expect(
         "f() { print first; print second >&2; } >&3; f 3>f 2>&1; print third >>f; <f; print again >|f; <f",
         0,
         "second\nfirst\nthird\nagain\n",
@@ -160,6 +165,6 @@ fn large_pipeline_finishes_on_eof_or_early_close() {
     // The explicit dup also participates in zsh input multios; both copies
     // reference the same pipe and the second sees EOF.
     assert_eq!((s.last, out.len(), err.len()), (0, line.len() + 1, 0));
-    let (s, _, _) = eval(&format!("echo '{line}' | true"));
+    let (s, _, _) = eval(&format!("{{ echo '{line}'; exit 19; }} | true"));
     assert_eq!(s.pipeline, vec![141, 0]);
 }

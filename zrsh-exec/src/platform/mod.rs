@@ -6,7 +6,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -62,6 +62,31 @@ impl Environment {
 
 pub(crate) fn inherited() -> io::Result<Descriptors> {
     os::inherited()
+}
+
+pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
+    // zsh cd is logical by default. Preserve the spelling of symlinks and
+    // remove dot components before passing the absolute cwd to a child.
+    // canonicalize() would expose verbatim Windows paths to cmd.exe.
+    let mut cwd = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cwd.metadata()?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                cwd.pop();
+            }
+            _ => cwd.push(part),
+        }
+    }
+    if !cwd.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    #[cfg(unix)]
+    unix::check_directory(&cwd)?;
+    Ok(cwd)
 }
 
 pub(crate) fn file(fds: &Descriptors, fd: i32) -> io::Result<&File> {
