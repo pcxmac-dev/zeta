@@ -54,7 +54,7 @@ zsh files under the GPL (some shell functions; their headers say so) are never f
 
 ### Individual source notice
 
-The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c and Src/builtin.c.
+The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c and Src/math.c.
 
 ~~~
 Copyright (c) 1992-1997 Paul Falstad

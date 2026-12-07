@@ -249,7 +249,7 @@ impl<'a> Parser<'a, '_, '_> {
             if !name.contains('[') && self.shell.get(name).is_none() {
                 let mut p = self.shell.current(name);
                 p.number = match n {
-                    Int(_) => params::Numeric::Integer,
+                    Int(_) => params::Numeric::Integer(10),
                     Float(_) => params::Numeric::Scientific(10),
                 };
                 self.shell.store_param(name, p)?;
@@ -260,7 +260,7 @@ impl<'a> Parser<'a, '_, '_> {
                 false,
                 &Descriptors::new(),
             )?;
-            if matches!(self.shell.current(name).number, params::Numeric::Integer) {
+            if matches!(self.shell.current(name).number, params::Numeric::Integer(_)) {
                 return Ok(Int(n.integer()));
             }
         }

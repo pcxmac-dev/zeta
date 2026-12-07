@@ -292,7 +292,15 @@ impl Shell<'_> {
                 }
                 Operand::Word(v) => {
                     let s = String::from_utf8_lossy(&v);
-                    if keys.is_empty() && flags.ends_with('i') && v.iter().all(u8::is_ascii_digit) {
+                    if keys.is_empty()
+                        && flags.ends_with(['i', 'F', 'E'])
+                        && !v.is_empty()
+                        && v.iter().all(u8::is_ascii_digit)
+                    {
+                        precision = s
+                            .parse::<usize>()
+                            .map_err(|_| Fault::error("invalid numeric argument"))?
+                            .min(1000);
                         continue;
                     }
                     if let Some((n, v)) = s.split_once('=') {
@@ -352,12 +360,15 @@ impl Shell<'_> {
                 p.data = Data::Array(vec![]);
             }
             if flags.contains('i') || kind == "integer" {
-                p.number = Numeric::Integer;
+                if !(2..=36).contains(&precision) {
+                    return Err(Fault::error("integer base must be between 2 and 36"));
+                }
+                p.number = Numeric::Integer(precision as u32);
             }
             if flags.contains('F') {
                 p.number = Numeric::Fixed(precision);
             }
-            if flags.contains('E') || kind == "float" {
+            if flags.contains('E') || kind == "float" && !flags.contains('F') {
                 p.number = Numeric::Scientific(precision);
             }
             if flags.contains('u') {

@@ -90,6 +90,13 @@ pub fn matches(pattern: &[u8], input: &[u8]) -> bool {
     row[input.len()]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatternUse {
+    Word,
+    Subscript,
+    Replacement,
+}
+
 #[derive(Clone, Default)]
 struct Field {
     bytes: Vec<u8>,
@@ -452,31 +459,40 @@ impl Shell<'_> {
 
 impl Shell<'_> {
     pub fn pattern_argument(&mut self, raw: &str, fds: &Descriptors) -> Result<Vec<u8>> {
-        self.parameter_pattern(raw, fds, false)
+        self.parameter_pattern(raw, fds, PatternUse::Word)
             .map(|(pattern, _)| pattern)
     }
 
-    fn parameter_pattern<'s>(
+    pub(super) fn parameter_pattern<'s>(
         &mut self,
         raw: &'s str,
         fds: &Descriptors,
-        replacement: bool,
+        mode: PatternUse,
     ) -> Result<(Vec<u8>, &'s str)> {
         let mut out = Vec::new();
         let mut start = 0;
         let mut end = 0;
         while end < raw.len() {
             let tail = &raw[end..];
-            if replacement && tail.starts_with('/') {
+            if mode == PatternUse::Replacement && tail.starts_with('/') {
                 break;
             }
             let quoted = tail.starts_with(['\'', '"', '\\']) || tail.starts_with("$'");
+            if let Some(after) = tail.strip_prefix('$') {
+                let name = name_len(after);
+                if name > 0 && after[name..].starts_with('[') {
+                    end += 1 + name + balanced(&after[name..], '[', ']')?;
+                    continue;
+                }
+            }
             let length = zrsh_parse::word_part_end(tail, self.encoding)
                 .map_err(|e| Fault::error(e.message))?;
             if quoted {
                 out.extend(self.scalar(&raw[start..end], fds)?);
                 for byte in self.scalar(&tail[..length], fds)? {
-                    if b"*?[\\".contains(&byte) {
+                    if b"*?[\\".contains(&byte)
+                        && !(mode == PatternUse::Subscript && tail.starts_with(r"\\"))
+                    {
                         out.push(b'\\');
                     }
                     out.push(byte);
@@ -692,7 +708,15 @@ impl Shell<'_> {
             let op = rest.as_bytes()[0];
             let longest = rest.as_bytes().get(1) == Some(&op);
             let pat = &rest[1 + usize::from(longest)..];
-            let (pat, repl) = self.parameter_pattern(pat, fds, op == b'/')?;
+            let (pat, repl) = self.parameter_pattern(
+                pat,
+                fds,
+                if op == b'/' {
+                    PatternUse::Replacement
+                } else {
+                    PatternUse::Word
+                },
+            )?;
             let repl = self.scalar(repl, fds)?;
             let scalar = matches!(&data, Data::Scalar(_));
             let mut values = data.fields();
@@ -762,7 +786,7 @@ impl Shell<'_> {
                 Data::Array(_) => "array",
                 _ => match self.current(name).number {
                     params::Numeric::None => "scalar",
-                    params::Numeric::Integer => "integer",
+                    params::Numeric::Integer(_) => "integer",
                     _ => "float",
                 },
             };

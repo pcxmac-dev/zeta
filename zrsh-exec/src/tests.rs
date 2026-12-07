@@ -287,3 +287,12 @@ fn pattern_delimiters_and_quoted_values_survive_nested_expansions() {
     );
     expect(r#"x="\$'a\\tb'"; print -r -- ${(Q)x}"#, 0, "a\tb\n");
 }
+
+#[test]
+fn numeric_declarations_preserve_base_precision_and_scoped_special_state() {
+    expect(
+        "typeset -i 16 hex=42; typeset -F 2 fixed=2.5; print $hex $fixed; (( hex = -hex )); print $hex $((hex+2)); SECONDS=9000; RANDOM=5; first=$RANDOM; RANDOM=5; f(){ local SECONDS=0 RANDOM=31; : $RANDOM; }; f; test $SECONDS -ge 9000 && test $RANDOM -eq $first",
+        0,
+        "16#2A 2.50\n-16#2A -40\n",
+    );
+}

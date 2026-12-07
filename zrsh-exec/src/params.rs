@@ -45,7 +45,7 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
 pub(crate) enum Numeric {
     #[default]
     None,
-    Integer,
+    Integer(u32),
     Fixed(usize),
     Scientific(usize),
 }
@@ -60,7 +60,44 @@ pub(crate) struct Parameter {
     pub case: Option<bool>,
 }
 
-pub(crate) type Saved = (Option<Parameter>, Option<OsString>);
+fn integer_text(value: i64, base: u32) -> String {
+    if base == 10 {
+        return value.to_string();
+    }
+    let mut n = value.unsigned_abs();
+    let mut digits = Vec::new();
+    loop {
+        digits.push(
+            char::from_digit((n % u64::from(base)) as u32, base)
+                .unwrap()
+                .to_ascii_uppercase(),
+        );
+        n /= u64::from(base);
+        if n == 0 {
+            break;
+        }
+    }
+    let sign = if value < 0 { "-" } else { "" };
+    format!(
+        "{sign}{base}#{}",
+        digits.into_iter().rev().collect::<String>()
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct Saved {
+    parameter: Option<Parameter>,
+    environment: Option<OsString>,
+    special: Option<Special>,
+}
+
+#[derive(Clone)]
+enum Special {
+    Seconds(std::time::Instant, i64),
+    Random(u32),
+    OldPwd(Option<PathBuf>),
+    Argv(Vec<Vec<u8>>),
+}
 
 pub(crate) fn identifier(name: &str) -> bool {
     !name.is_empty()
@@ -142,19 +179,36 @@ impl Shell<'_> {
     }
 
     pub fn snapshot(&self, name: &str) -> Saved {
-        (
-            self.variables.get(name).cloned(),
-            self.environment.get(name).map(OsString::from),
-        )
+        Saved {
+            parameter: self.variables.get(name).cloned(),
+            environment: self.environment.get(name).map(OsString::from),
+            special: match name {
+                "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
+                "RANDOM" => Some(Special::Random(self.random)),
+                "OLDPWD" => Some(Special::OldPwd(self.old_cwd.clone())),
+                "argv" => Some(Special::Argv(self.positional.clone())),
+                _ => None,
+            },
+        }
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
-        for (name, (parameter, env)) in saved {
-            if let Some(v) = env {
+        for (name, entry) in saved {
+            match entry.special {
+                Some(Special::Seconds(start, offset)) => {
+                    self.seconds = start;
+                    self.seconds_offset = offset;
+                }
+                Some(Special::Random(seed)) => self.random = seed,
+                Some(Special::OldPwd(path)) => self.old_cwd = path,
+                Some(Special::Argv(args)) => self.positional = args,
+                None => {}
+            }
+            if let Some(v) = entry.environment {
                 self.environment.set(&name, &v);
             } else {
                 self.environment.remove(&name);
             }
-            if let Some(v) = parameter {
+            if let Some(v) = entry.parameter {
                 self.variables.insert(name, v);
             } else {
                 self.variables.remove(&name);
@@ -318,11 +372,11 @@ impl Shell<'_> {
                     )?;
                 }
                 param.numeric_value = Some(match param.number {
-                    Numeric::Integer => arithmetic::Number::Int(n.integer()),
+                    Numeric::Integer(_) => arithmetic::Number::Int(n.integer()),
                     _ => arithmetic::Number::Float(n.float()),
                 });
                 let value = match param.number {
-                    Numeric::Integer => n.integer().to_string(),
+                    Numeric::Integer(base) => integer_text(n.integer(), base),
                     Numeric::Fixed(_) | Numeric::Scientific(_) if !n.float().is_finite() => {
                         n.text()
                     }
@@ -447,7 +501,12 @@ impl Shell<'_> {
                 fds,
             );
         }
-        let key = self.scalar(sub, fds)?;
+        let key = if flag.is_empty() {
+            self.scalar(sub, fds)?
+        } else {
+            self.parameter_pattern(sub, fds, expansion::PatternUse::Subscript)?
+                .0
+        };
         if let Data::Association(map) = data {
             if flag.is_empty() {
                 return Ok(map.get(&key).cloned().map(Data::Scalar));
@@ -572,7 +631,7 @@ impl Parameter {
             flags.push(if case { 'u' } else { 'l' });
         }
         match self.number {
-            Numeric::Integer => flags.push('i'),
+            Numeric::Integer(_) => flags.push('i'),
             Numeric::Fixed(_) => flags.push('F'),
             Numeric::Scientific(_) => flags.push('E'),
             _ => {}
