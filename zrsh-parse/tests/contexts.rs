@@ -9,7 +9,17 @@ fn lexical_options_change_grammar_positions() {
     };
     assert!(parse("echo a(foo|bar)").is_ok());
     assert!(parse_with("echo a(foo|bar)", sh).is_err());
-    assert!(parse_with("f(  ) { :; }", sh).is_ok());
+    for bad in [
+        "f ( ) { :; }",
+        "f(  ) { :; }",
+        "f\t(\t) { :; }",
+        "f ( )\n{ :; }",
+    ] {
+        assert!(parse_with(bad, sh).is_err(), "{bad}");
+    }
+    for ok in ["f () { :; }", "f() { :; }"] {
+        assert!(parse_with(ok, sh).is_ok(), "{ok}");
+    }
     let ignore_close = Options {
         ignore_close_braces: true,
         ..defaults
@@ -178,4 +188,55 @@ fn indexed_loop_variables_and_shell_options() {
     };
     assert!(parse_with("echo 'a\\\nb'", csh).is_ok());
     assert!(parse_with("echo \"a\nb\"", csh).is_err());
+}
+
+#[test]
+fn csh_while_and_until_stop_at_end() {
+    let opts = Options {
+        csh_junkie_loops: true,
+        ..Options::default()
+    };
+    for keyword in ["while", "until"] {
+        for sep in [";", "\n"] {
+            let source = format!("{keyword} x{sep} y{sep} end");
+            assert!(parse(&source).is_err());
+            assert_eq!(
+                parse_with(&source, opts).unwrap().dump(),
+                format!(
+                    r#"(script (list (sync (pipeline ({keyword} (list (sync (pipeline (simple "x"))) (sync (pipeline (simple "y")))) (list))))))"#
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn newlines_in_double_quoted_parameters_obey_csh_junkie_quotes() {
+    let opts = Options {
+        csh_junkie_quotes: true,
+        ..Options::default()
+    };
+    for source in [
+        "echo \"${a:-\n}\"",
+        "echo \"${a:-'\n'}\"",
+        "echo \"${a:-${b:-\n}}\"",
+    ] {
+        assert!(parse(source).is_ok());
+        assert!(parse_with(source, opts).is_err());
+    }
+    parse_with("cat <<E\n${a:-\n}\nE", opts).unwrap();
+}
+
+#[test]
+fn ignore_braces_does_not_nest_a_literal_parameter_brace() {
+    let opts = Options {
+        ignore_braces: true,
+        ..Options::default()
+    };
+    assert!(parse("echo ${a:-{}").is_err());
+    assert_eq!(
+        parse_with("echo ${a:-{}", opts).unwrap().dump(),
+        r#"(script (list (sync (pipeline (simple "echo" "${a:-{}")))))"#
+    );
+    parse_with("echo ${a:-${b:-{}}", opts).unwrap();
 }

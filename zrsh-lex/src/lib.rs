@@ -313,12 +313,6 @@ impl<'a> Lexer<'a> {
                 return Ok(self.take(start, op.len(), Kind::Operator));
             }
         }
-        if self.options.sh_glob && s.starts_with('(') {
-            let after = s[1..].trim_start_matches([' ', '\t']);
-            if after.starts_with(')') {
-                return Ok(self.take(start, s.len() - after.len() + 1, Kind::Operator));
-            }
-        }
         if s.starts_with('(')
             && (matches!(context, Context::Command | Context::Condition) || self.options.sh_glob)
         {

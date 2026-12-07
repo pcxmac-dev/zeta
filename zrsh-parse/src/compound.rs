@@ -62,7 +62,12 @@ impl<'a> Parser<'a> {
     }
     pub(super) fn while_loop(&mut self) -> Result<Form<'a>> {
         let until = self.pop(Command)?.syntax() == "until";
-        let condition = self.list(&["do"])?;
+        let stops: &[&str] = if self.lex.options.csh_junkie_loops {
+            &["do", "end"]
+        } else {
+            &["do"]
+        };
+        let condition = self.list(stops)?;
         Ok(Form::While {
             until,
             condition,

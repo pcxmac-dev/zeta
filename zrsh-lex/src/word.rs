@@ -1,6 +1,14 @@
 // Follows zsh Src/lex.c; zsh's licence applies, see LICENSE.md.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DollarContext {
+    Word,
+    DoubleQuote,
+    Arithmetic,
+    HereDoc,
+}
+
 impl Lexer<'_> {
     fn check_depth(&self, depth: usize) -> Result<()> {
         if depth + self.depth > 96 {
@@ -28,7 +36,7 @@ impl Lexer<'_> {
                 }
                 break;
             } else if quote == '"' && c == '$' {
-                self.dollar(depth + 1, true)?;
+                self.dollar(depth + 1, DollarContext::DoubleQuote)?;
             } else if quote == '"' && c == '`' {
                 self.quote('`', false, depth + 1)?;
             }
@@ -40,7 +48,7 @@ impl Lexer<'_> {
     pub fn here_expansions(&mut self) -> Result<()> {
         while let Some(c) = self.bump() {
             match c {
-                '$' => self.dollar(0, true)?,
+                '$' => self.dollar(0, DollarContext::HereDoc)?,
                 '`' => self.quote('`', false, 0)?,
                 '\\' => {
                     self.bump();
@@ -56,7 +64,7 @@ impl Lexer<'_> {
             (self.substitution)(self.source, self.pos, self.options, self.depth + depth + 1)?;
         Ok(())
     }
-    fn dollar(&mut self, depth: usize, quoted: bool) -> Result<()> {
+    fn dollar(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
         if self.rest().starts_with("((") {
             let mut math = *self;
@@ -73,17 +81,19 @@ impl Lexer<'_> {
             }
             Some('{') => {
                 self.pos += 1;
-                if quoted {
-                    self.quoted_parameter(depth + 1)?;
+                if context != DollarContext::Word {
+                    self.quoted_parameter(depth + 1, context)?;
                 } else {
-                    self.balanced('}', depth + 1)?;
+                    let nest_braces =
+                        !self.options.ignore_braces || self.rest().starts_with([' ', '\t', '|']);
+                    self.balanced('}', depth + 1, nest_braces)?;
                 }
             }
             Some('[') => {
                 self.pos += 1;
                 self.math(']', depth + 1, None)?;
             }
-            Some('\'') if !quoted => {
+            Some('\'') if context == DollarContext::Word => {
                 self.pos += 1;
                 self.quote('\'', true, depth + 1)?;
             }
@@ -110,7 +120,7 @@ impl Lexer<'_> {
                 '\\' => {
                     self.bump();
                 }
-                '$' => self.dollar(depth + 1, true)?,
+                '$' => self.dollar(depth + 1, DollarContext::Arithmetic)?,
                 '`' => self.quote(c, false, depth + 1)?,
                 '(' => parens += 1,
                 '[' => brackets += 1,
@@ -127,7 +137,7 @@ impl Lexer<'_> {
         }
         Err(Error::new(self.pos, "parse error in arithmetic expression"))
     }
-    fn quoted_parameter(&mut self, depth: usize) -> Result<()> {
+    fn quoted_parameter(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
         let nofork = self.rest().starts_with([' ', '\t', '|']);
         let mut braces = 0usize;
@@ -136,17 +146,24 @@ impl Lexer<'_> {
                 '}' if braces == 0 => return Ok(()),
                 '}' => braces -= 1,
                 '{' if nofork => braces += 1,
+                '\n' if context == DollarContext::DoubleQuote && self.options.csh_junkie_quotes => {
+                    return Err(Error::new(self.pos, "unmatched \""));
+                }
                 '\\' => {
                     self.bump();
                 }
                 '"' | '`' => self.quote(c, false, depth + 1)?,
-                '$' => self.dollar(depth + 1, true)?,
+                '$' => self.dollar(depth + 1, context)?,
                 _ => {}
             }
         }
-        Err(Error::new(self.pos, "unmatched \""))
+        if context == DollarContext::HereDoc {
+            Ok(())
+        } else {
+            Err(Error::new(self.pos, "unmatched \""))
+        }
     }
-    pub(super) fn balanced(&mut self, close: char, depth: usize) -> Result<()> {
+    pub(super) fn balanced(&mut self, close: char, depth: usize, nest_braces: bool) -> Result<()> {
         self.check_depth(depth)?;
         while let Some(c) = self.bump() {
             if c == close {
@@ -157,10 +174,10 @@ impl Lexer<'_> {
                     self.bump();
                 }
                 '\'' | '"' | '`' => self.quote(c, false, depth + 1)?,
-                '$' => self.dollar(depth + 1, false)?,
-                '(' if close == ')' => self.balanced(')', depth + 1)?,
-                '{' if close == '}' => self.balanced('}', depth + 1)?,
-                '[' if close == ']' => self.balanced(']', depth + 1)?,
+                '$' => self.dollar(depth + 1, DollarContext::Word)?,
+                '(' if close == ')' => self.balanced(')', depth + 1, nest_braces)?,
+                '{' if close == '}' && nest_braces => self.balanced('}', depth + 1, nest_braces)?,
+                '[' if close == ']' => self.balanced(']', depth + 1, nest_braces)?,
                 _ => {}
             }
         }
@@ -236,7 +253,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 '\'' | '"' | '`' => self.quote(c, false, 0)?,
-                '$' => self.dollar(0, false)?,
+                '$' => self.dollar(0, DollarContext::Word)?,
                 '(' => parens += 1,
                 ')' => parens -= 1,
                 '{' => braces += 1,

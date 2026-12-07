@@ -91,3 +91,21 @@ fn variable_descriptor_belongs_to_the_next_redirect_after_the_command_word() {
         assert!(s.contains(&format!(r#"(simple "echo" "{word}") (redirect "2" > "f")"#)));
     }
 }
+
+#[test]
+fn open_parameter_at_end_of_here_document() {
+    let s = parse("cat <<E\n${\nE\n").unwrap();
+    assert_eq!(
+        s.dump(),
+        r#"(script (list (sync (pipeline (redirected (simple "cat") (redirect default << "E" 0))))) (heredoc << unquoted "E" "${\n"))"#
+    );
+    for bad in [
+        "${x:-$(x",
+        "${x:-$[x",
+        "${x:-$((1",
+        "${x:-\u{60}x",
+        "${x:-\"open",
+    ] {
+        assert!(parse(&format!("cat <<E\n{bad}\nE\n")).is_err(), "{bad}");
+    }
+}
