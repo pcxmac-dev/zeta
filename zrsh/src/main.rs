@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     process::ExitCode,
 };
-use zrsh_parse::{Options, decode_source, parse_decoded};
+use zrsh_parse::{decode_source, parse};
 
 fn run(
     mut args: &[OsString],
@@ -49,7 +49,7 @@ fn run(
         _ => return Err(usage()),
     };
     let source = decode_source(&bytes);
-    let ast = parse_decoded(&source, Options::default()).map_err(|err| {
+    let ast = parse(&source).map_err(|err| {
         let prefix = if args.is_empty() {
             name.into_owned()
         } else {

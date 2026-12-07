@@ -372,3 +372,20 @@ pub fn decode_source(bytes: &[u8]) -> DecodedSource<'_> {
             .into(),
     })
 }
+
+/// Text and its byte representation for here-document delimiter comparison.
+pub trait ParseSource {
+    fn source(&self) -> (&str, SourceEncoding);
+}
+
+impl<T: AsRef<str> + ?Sized> ParseSource for T {
+    fn source(&self) -> (&str, SourceEncoding) {
+        (self.as_ref(), SourceEncoding::Utf8)
+    }
+}
+
+impl ParseSource for DecodedSource<'_> {
+    fn source(&self) -> (&str, SourceEncoding) {
+        (self, self.encoding())
+    }
+}

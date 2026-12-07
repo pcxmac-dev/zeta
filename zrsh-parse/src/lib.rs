@@ -10,20 +10,16 @@ use zrsh_lex::{
     Kind, Lexer, Token, assignment,
     heredoc::HereDoc,
 };
-pub use zrsh_lex::{DecodedSource, Error, Options, Result, SourceEncoding, decode_source};
+pub use zrsh_lex::{
+    DecodedSource, Error, Options, ParseSource, Result, SourceEncoding, decode_source,
+};
 
-pub fn parse(source: &str) -> Result<Script<'_>> {
+pub fn parse(source: &(impl ParseSource + ?Sized)) -> Result<Script<'_>> {
     parse_with(source, Options::default())
 }
-pub fn parse_with(source: &str, options: Options) -> Result<Script<'_>> {
-    parse_source(source, options, SourceEncoding::Utf8)
-}
 
-pub fn parse_decoded<'a>(source: &'a DecodedSource<'_>, options: Options) -> Result<Script<'a>> {
-    parse_source(source, options, source.encoding())
-}
-
-fn parse_source(source: &str, options: Options, encoding: SourceEncoding) -> Result<Script<'_>> {
+pub fn parse_with(source: &(impl ParseSource + ?Sized), options: Options) -> Result<Script<'_>> {
+    let (source, encoding) = source.source();
     // Ordinary scripts use the caller's stack. Retry deep input on a stack
     // sized for the full recursive grammar, including unoptimized builds.
     let parse_at_limit = |depth_limit| {
