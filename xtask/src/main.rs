@@ -14,11 +14,13 @@ fn native() -> Command {
     let zsh = env::var("ZRSH_ORACLE_ZSH").unwrap_or_else(|_| "zsh".to_owned());
     if cfg!(windows) {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", "Ubuntu", "--exec", "env", "LC_ALL=C", &zsh]);
+        cmd.args(["-d", "Ubuntu", "--exec", "env", "LC_ALL=C"])
+            .arg(format!("ZTST_zsh={zsh}"))
+            .arg(&zsh);
         cmd
     } else {
         let mut cmd = Command::new(&zsh);
-        cmd.env("LC_ALL", "C");
+        cmd.env("LC_ALL", "C").env("ZTST_zsh", &zsh);
         cmd
     }
 }

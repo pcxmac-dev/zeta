@@ -275,7 +275,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
                 }
             }
             let mut zsh = native();
-            zsh.arg("-f").env("ZTST_zsh", "zsh");
+            zsh.arg("-f");
             oracle = collect(zsh, case, working.path())?;
             &oracle
         } else {

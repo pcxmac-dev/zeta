@@ -54,6 +54,17 @@ impl Environment {
         let key = self.key(name);
         Arc::make_mut(&mut self.0).remove(&key);
     }
+    // ARGV0 changes the child's first argument without changing lookup.
+    // zsh consumes it before the child sees the exported environment.
+    fn child_command<'a>(&'a self, name: &'a OsStr) -> (&'a OsStr, Self) {
+        let mut child = self.clone();
+        if let Some(argzero) = self.get("ARGV0") {
+            child.remove("ARGV0");
+            (argzero, child)
+        } else {
+            (name, child)
+        }
+    }
     fn entries(&self) -> impl Iterator<Item = OsString> + '_ {
         self.0.iter().map(|(k, v)| {
             let mut entry = k.clone();
@@ -62,6 +73,19 @@ impl Environment {
             entry
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn argv0_is_consumed_only_in_the_child() {
+    let mut env = Environment(Arc::new(BTreeMap::new()));
+    let exe = OsStr::new("zrsh");
+    assert_eq!(env.child_command(exe).0, exe);
+    env.set("ARGV0", OsStr::new("sh"));
+    let (argzero, child) = env.child_command(exe);
+    assert_eq!(argzero, "sh");
+    assert_eq!(child.get("ARGV0"), None);
+    assert_eq!(env.get("ARGV0"), Some(OsStr::new("sh")));
 }
 
 // Unix wait status exposes eight exit bits. A Windows process returns a DWORD.
@@ -118,6 +142,7 @@ pub(crate) fn spawn(
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
+    let (argzero, child_environment) = environment.child_command(name);
     let mut denied = None;
     for candidate in paths(name, cwd, environment) {
         match candidate.metadata() {
@@ -137,7 +162,7 @@ pub(crate) fn spawn(
             }
             Ok(_) => {}
         }
-        match os::spawn(&candidate, name, args, cwd, fds, environment) {
+        match os::spawn(&candidate, argzero, args, cwd, fds, &child_environment) {
             Ok(child) => return Ok(child),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
             Err(e) => return Err(e),

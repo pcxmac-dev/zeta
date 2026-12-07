@@ -178,7 +178,11 @@ fn run(
     let mut environment = platform::Environment::inherited();
     #[cfg(windows)]
     if environment.get("HOME").is_none()
-        && environment.get("ARGV0") != Some(std::ffi::OsStr::new("sh"))
+        && !env::args_os().next().is_some_and(|arg| {
+            std::path::Path::new(&arg)
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("sh"))
+        })
         && let Some(home) = environment
             .get("USERPROFILE")
             .map(std::ffi::OsStr::to_owned)
