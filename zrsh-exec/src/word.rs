@@ -1,5 +1,7 @@
 //! Convert source and argument bytes at the native process boundary.
-use crate::{Fault, Result};
+#[cfg(windows)]
+use crate::Fault;
+use crate::Result;
 use std::ffi::OsStr;
 use zrsh_lex::SourceEncoding;
 
