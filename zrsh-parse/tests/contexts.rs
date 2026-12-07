@@ -132,3 +132,25 @@ fn nested_word_boundaries() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn assignment_and_case_boundaries() {
+    for ok in [
+        "a=(one; two; three)",
+        "for i (a;b) print $i",
+        "a=1 cmd &",
+        "case x in |) :;; esac",
+    ] {
+        parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+    }
+    for bad in [
+        "a=1 &",
+        "2>out &!",
+        "a=(one } two)",
+        "! coproc x",
+        "a=1 if x",
+        "case x in ) :;; esac",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}

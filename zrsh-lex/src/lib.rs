@@ -104,6 +104,10 @@ const KEYWORDS: &[&str] = &[
     "always",
 ];
 
+pub fn reserved_word(s: &str) -> bool {
+    KEYWORDS.contains(&s) && !matches!(s, "in" | "always" | "]]")
+}
+
 impl<'a> Token<'a> {
     /// Grammar spelling after line-continuation removal. The AST keeps raw
     /// source spelling for words in ordinary argument positions.

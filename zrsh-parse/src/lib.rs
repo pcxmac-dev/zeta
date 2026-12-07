@@ -368,9 +368,9 @@ impl<'a> Parser<'a> {
         let mut words = vec![];
         loop {
             let t = self.peek(Argument)?;
-            if newlines && t.kind == Kind::Newline {
+            if newlines && matches!(t.raw, ";" | "\n") {
                 self.pop(Argument)?;
-            } else if t.kind == Kind::Word {
+            } else if t.kind == Kind::Word && !self.closing_brace(t.raw) {
                 words.push(self.pop(Argument)?.raw);
             } else {
                 break;
@@ -471,7 +471,20 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if t.kind != Kind::Word
-                || (head && reserved_end(t.syntax()))
+                || (head
+                    && zrsh_lex::reserved_word(t.syntax())
+                    && !matches!(
+                        t.syntax(),
+                        "nocorrect"
+                            | "typeset"
+                            | "local"
+                            | "integer"
+                            | "float"
+                            | "export"
+                            | "readonly"
+                            | "declare"
+                    )
+                    && !(self.in_time && t.syntax() == "time"))
                 || self.closing_brace(t.raw)
             {
                 break;
@@ -510,6 +523,9 @@ impl<'a> Parser<'a> {
                 parts.push(Part::Word(t.raw))
             }
             self.pop(c)?;
+        }
+        if head && matches!(self.peek(Command)?.raw, "&" | "&!" | "&|") {
+            return Err(unexpected(self.peek(Command)?));
         }
         if parts.is_empty() && redirections.is_empty() {
             return Err(unexpected(self.peek(Command)?));

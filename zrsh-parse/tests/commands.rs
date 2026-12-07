@@ -28,7 +28,7 @@ fn simple_and_compound() {
         parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
     }
     for bad in [
-        "a=(one;two)",
+        "a=(one && two)",
         "a=1 f () { : }",
         "(a",
         "{ a",

@@ -95,11 +95,7 @@ impl<'a> Parser<'a> {
         if keyword != "select" {
             loop {
                 let t = self.peek(Command)?;
-                if t.kind != Kind::Word
-                    || t.raw == "in"
-                    || reserved_end(t.raw)
-                    || matches!(t.raw, "{" | "do")
-                {
+                if t.kind != Kind::Word || t.raw == "in" || zrsh_lex::reserved_word(t.syntax()) {
                     break;
                 }
                 if !zrsh_lex::identifier(t.raw) {
@@ -162,7 +158,7 @@ impl<'a> Parser<'a> {
                 let t = self.peek(Case)?;
                 let pattern = if t.kind == Kind::Word {
                     self.pop(Case)?.raw
-                } else if matches!(t.raw, "|" | ")") {
+                } else if t.raw == "|" || (t.raw == ")" && !patterns.is_empty()) {
                     ""
                 } else {
                     return Err(unexpected(t));
