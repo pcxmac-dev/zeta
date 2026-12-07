@@ -1,22 +1,45 @@
-//! Run the upstream interactive tests with their own ztst driver, including
+//! Run the upstream tests with their own ztst driver, including
 //! %prep, ordered stateful chunks, pattern records, expected failures and %clean.
 use super::build_bins;
-use std::{env, ffi::OsStr, fs, io, path::Path, process::Command};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    io::{self, BufRead, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 pub(super) fn names(arg: &OsStr) -> io::Result<Vec<String>> {
+    if arg == "all" {
+        return discover(&xtask::test_dir());
+    }
     let mut suites = Vec::new();
     for name in arg.to_str().unwrap_or("").split(',') {
-        if !(matches!(name, "W02jobs" | "W03jobparameters")
-            || name.starts_with('Y')
-                && name.len() > 3
-                && name.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
-                && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()))
+        if !(name.len() > 3
+            && name.as_bytes()[0].is_ascii_uppercase()
+            && name.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+            && name
+                .bytes()
+                .all(|b| matches!(b, b'_' | b'-') || b.is_ascii_alphanumeric()))
         {
-            return Err(io::Error::other(format!("unknown terminal suite {name:?}")));
+            return Err(io::Error::other(format!("invalid suite name {name:?}")));
         }
         suites.push(name.to_string());
     }
     Ok(suites)
+}
+
+fn discover(dir: &Path) -> io::Result<Vec<String>> {
+    xtask::suite_files(dir)?
+        .into_iter()
+        .map(|path| {
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("non-UTF-8 suite name"))
+        })
+        .collect()
 }
 
 fn shell_path(path: &Path) -> String {
@@ -34,7 +57,7 @@ fn driver(source: &str) -> io::Result<String> {
         ("ZTST_srcroot=$0:a:h:h", "ZTST_srcroot=$ZRSH_TEST_ROOT"),
         (
             "ZTST_objroot=$ZSH_EXEPATH:a:h:h",
-            "ZTST_objroot=$ZRSH_TEST_WORK",
+            "ZTST_objroot=$ZRSH_TEST_OBJROOT",
         ),
         (
             "ZTST_zsh=$ZTST_objroot/Src/zsh",
@@ -152,11 +175,19 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     } else {
         &native
     };
+    let objroot = Path::new(&native)
+        .parent()
+        .filter(|p| p.ends_with("Src"))
+        .and_then(Path::parent)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| dir.parent().unwrap());
     let mut passed = 0;
+    let mut skipped = 0;
     for suite in suites {
         let test = dir.join(format!("{suite}.ztst"));
         fs::metadata(&test)?;
         let mut ok = true;
+        let mut candidate_skipped = false;
         let targets = if compare {
             vec![("native", native.as_os_str()), ("zrsh", port.as_os_str())]
         } else {
@@ -166,7 +197,8 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             let work = tempfile::tempdir()?;
             fs::create_dir(work.path().join("run"))?;
             let script = work.path().join("ztst.zsh");
-            if cfg!(windows) && suite.starts_with('W') {
+            let jobs = matches!(suite.as_str(), "W02jobs" | "W03jobparameters");
+            if cfg!(windows) && jobs {
                 let comparison = "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout; then";
                 if !source.contains(comparison) {
                     return Err(io::Error::other("missing ztst stdout comparison"));
@@ -192,26 +224,75 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 fs::write(&script, &source)?;
             }
             println!("{suite} ({label})");
-            let status = Command::new(host)
+            // In the job and completion suites the subject is the child in
+            // the PTY. Other suites evaluate the test bodies in ztst itself.
+            let interpreter = if jobs || suite.starts_with('Y') {
+                host
+            } else {
+                target
+            };
+            let mut child = Command::new(interpreter)
                 .arg("-f")
                 .arg(&script)
                 .arg(shell_path(&test))
                 .current_dir(work.path())
                 .env("ZRSH_TEST_XTASK", shell_path(&env::current_exe()?))
                 .env("ZRSH_TEST_ROOT", shell_path(dir.parent().unwrap()))
+                .env("ZRSH_TEST_OBJROOT", shell_path(objroot))
                 .env("ZRSH_TEST_WORK", shell_path(work.path()))
                 .env("ZRSH_TEST_SHELL", shell_path(Path::new(target)))
                 .env("ZTST_verbose", "1")
-                .status()?;
-            if !status.success() {
-                println!("{suite} ({label}) exited with {status}");
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut reader = io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = Vec::new();
+            let mut last = Vec::new();
+            let stdout = io::stdout();
+            while reader.read_until(b'\n', &mut line)? != 0 {
+                stdout.lock().write_all(&line)?;
+                std::mem::swap(&mut last, &mut line);
+                line.clear();
             }
-            ok &= status.success();
+            let status = child.wait()?;
+            let result = outcome(status.code(), &last, &shell_path(&test));
+            if result == Outcome::Failed {
+                println!("{suite} ({label}) failed ({status}).");
+            }
+            ok &= result != Outcome::Failed;
+            candidate_skipped |= label == "zrsh" && result == Outcome::Skipped;
         }
-        passed += usize::from(ok);
+        passed += usize::from(ok && !candidate_skipped);
+        skipped += usize::from(ok && candidate_skipped);
     }
-    println!("{passed}/{} terminal suites passed", suites.len());
-    Ok(passed == suites.len())
+    println!(
+        "{passed}/{} suites passed, {skipped} skipped, {} failed",
+        suites.len(),
+        suites.len() - passed - skipped
+    );
+    Ok(passed + skipped == suites.len())
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Outcome {
+    Passed,
+    Skipped,
+    Failed,
+}
+
+fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {
+    let output = String::from_utf8_lossy(stdout);
+    let last = output
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix(test));
+    match (status, last) {
+        (Some(0), Some(": all tests successful.")) => Outcome::Passed,
+        (Some(2), Some(msg)) if msg.starts_with(": skipped (") && msg.ends_with(')') => {
+            Outcome::Skipped
+        }
+        _ => Outcome::Failed,
+    }
 }
 
 #[cfg(test)]
@@ -246,4 +327,39 @@ fn suite_selection_rejects_paths_and_empty_lists() {
     for bad in ["", "Y01/../foo", "W02jobs,", "../W03jobparameters"] {
         assert!(names(OsStr::new(bad)).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn all_suites_are_discovered_in_filename_order() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(discover(dir.path()).is_err());
+    for entry in ["Z01test.ztst", "ztst.zsh", "A01test.ztst"] {
+        fs::write(dir.path().join(entry), "").unwrap();
+    }
+    fs::create_dir(dir.path().join("B01empty.ztst")).unwrap();
+    assert_eq!(discover(dir.path()).unwrap(), ["A01test", "Z01test"]);
+    assert_eq!(
+        names(OsStr::new("A01test,Z01is-at-least")).unwrap(),
+        ["A01test", "Z01is-at-least"]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn driver_must_finish_to_claim_a_pass_or_skip() {
+    let ok = b"s.ztst: all tests successful.\r\n";
+    let skip = b"s.ztst: skipped (missing module)\n";
+    assert_eq!(outcome(Some(0), ok, "s.ztst"), Outcome::Passed);
+    assert_eq!(outcome(Some(2), skip, "s.ztst"), Outcome::Skipped);
+    assert_eq!(
+        outcome(Some(2), b"syntax error\n", "s.ztst"),
+        Outcome::Failed
+    );
+    assert_eq!(
+        outcome(Some(0), b"Test successful.\n", "s.ztst"),
+        Outcome::Failed
+    );
+    assert_eq!(outcome(Some(0), ok, "other.ztst"), Outcome::Failed);
+    assert_eq!(outcome(None, ok, "s.ztst"), Outcome::Failed);
 }

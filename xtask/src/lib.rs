@@ -88,22 +88,29 @@ pub fn test_dir() -> PathBuf {
     // The dispatch worktree sits one level below the Liminal source root.
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../zsh-forks/zsh/Test")
 }
-pub fn corpus() -> io::Result<Vec<Chunk>> {
+pub fn suite_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = vec![];
-    for entry in fs::read_dir(test_dir()).map_err(|e| {
+    for entry in fs::read_dir(dir).map_err(|e| {
         io::Error::new(
             e.kind(),
             "set ZRSH_ZSH_TEST_DIR to the fork's Test directory",
         )
     })? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "ztst") {
+        if path.extension().is_some_and(|e| e == "ztst") && path.is_file() {
             files.push(path)
         }
     }
     files.sort();
+    if files.is_empty() {
+        return Err(io::Error::other("no .ztst suites found"));
+    }
+    Ok(files)
+}
+
+pub fn corpus() -> io::Result<Vec<Chunk>> {
     let mut all = vec![];
-    for file in files {
+    for file in suite_files(&test_dir())? {
         let name = file.file_name().unwrap().to_string_lossy();
         all.extend(chunks(&name, &fs::read(&file)?))
     }

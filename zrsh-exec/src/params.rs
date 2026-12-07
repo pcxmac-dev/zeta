@@ -278,15 +278,7 @@ impl Shell<'_> {
                 } else {
                     self.old_cwd.as_ref()?
                 };
-                let mut path = dir.as_os_str().as_encoded_bytes().to_vec();
-                if cfg!(windows) {
-                    for b in &mut path {
-                        if *b == b'\\' {
-                            *b = b'/';
-                        }
-                    }
-                }
-                return Some(Data::Scalar(path));
+                return Some(Data::Scalar(word::directory_bytes(dir)));
             }
             _ if name.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty() => {
                 return self
@@ -518,16 +510,20 @@ impl Shell<'_> {
         if index.is_none()
             && let Ok(i) = name.parse::<usize>()
         {
-            let v = data.scalar();
-            if i == 0 {
-                self.argzero = v;
+            let slot = if i == 0 {
+                &mut self.argzero
             } else if i <= 1_000_000 {
                 if self.positional.len() < i {
                     self.positional.resize(i, vec![]);
                 }
-                self.positional[i - 1] = v;
+                &mut self.positional[i - 1]
             } else {
                 return Err(Fault::error("invalid positional parameter"));
+            };
+            if append {
+                slot.extend(data.scalar());
+            } else {
+                *slot = data.scalar();
             }
             return Ok(());
         }
@@ -585,16 +581,19 @@ impl Shell<'_> {
                     if index.contains(',') && end >= 0 {
                         start = start.max(0);
                     }
-                    if !(0..=1_000_000).contains(&start) || end < start {
+                    if !(0..=1_000_000).contains(&start) {
                         return Err(Fault::error(format!(
                             "{name}: assignment to invalid subscript range"
                         )));
                     }
                     let start = start as usize;
-                    if start >= values.len() {
-                        values.resize(start + 1, vec![]);
+                    if start > values.len() {
+                        values.resize(start, vec![]);
                     }
-                    let stop = (end as usize).saturating_add(1).min(values.len());
+                    let stop = end
+                        .saturating_add(1)
+                        .clamp(start as i64, values.len() as i64)
+                        as usize;
                     let mut replacement = data.fields();
                     if append && let Some(first) = replacement.first_mut() {
                         first.splice(0..0, values[start..stop].concat());

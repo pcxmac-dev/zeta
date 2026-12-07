@@ -78,7 +78,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites W02jobs,...}",
+                "usage: cargo run -p xtask -- {exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
             )),
         }
     }

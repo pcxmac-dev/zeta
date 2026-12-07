@@ -781,7 +781,9 @@ impl Shell<'_> {
                 } else {
                     self.cwd.clone()
                 };
-                writeln!(platform::file(fds, 1)?, "{}", path.display())?;
+                let mut out = platform::file(fds, 1)?;
+                out.write_all(&word::directory_bytes(&path))?;
+                writeln!(out)?;
                 Ok(0)
             }
             "print" | "printf" => self.print_formatted(name, args, fds),
@@ -865,8 +867,8 @@ impl Shell<'_> {
                     return Err(Fault::error("not enough arguments"));
                 };
                 let native = word::native(file)?;
-                let direct = self.cwd.join(native);
-                let path = if direct.is_file() {
+                let direct = word::file_path(&self.cwd, native);
+                let path = if std::path::Path::new(native).has_root() || direct.is_file() {
                     direct
                 } else {
                     let path = self.environment.get("PATH").unwrap_or_default();
@@ -1574,18 +1576,19 @@ impl Shell<'_> {
             platform::file(fds, 2)?.write_all(prompt)?;
         }
         let coprocess;
-        let mut input = if fd == -1 {
+        let input = if fd == -1 {
             coprocess = self.coprocess_fd(false)?;
-            coprocess.as_ref()
+            Some(coprocess.as_ref())
         } else {
-            platform::file(fds, fd)?
+            fds.get(&fd).and_then(Option::as_deref)
         };
         let started = std::time::Instant::now();
         let mut protected = vec![];
         let mut bytes = vec![];
-        let mut ended = false;
+        let mut ended = input.is_none();
         let mut escaped = false;
         while count.is_none_or(|n| bytes.len() < n) {
+            let Some(mut input) = input else { break };
             let mut b = [0];
             if self.host.is_some() || timeout.is_some() {
                 if signals::pending() {

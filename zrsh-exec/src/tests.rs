@@ -32,6 +32,41 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn sourcing_null_resets_status_like_an_empty_script() {
+    expect("false; . /dev/null", 0, "");
+}
+
+#[test]
+fn pwd_and_logical_directory_use_the_same_path_spelling() {
+    expect("cd sub; [[ $(pwd) = $PWD ]]", 0, "");
+}
+
+#[test]
+fn closed_input_is_eof_and_reclosing_a_named_descriptor_fails() {
+    expect("value=old; read value <&-; print \"$?:$value\"", 0, "1:\n");
+    let (status, _, err) = eval("exec {hold}<&0; exec {hold}<&-; read {hold}<&-");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("failed to close file descriptor 10"), "{err}");
+}
+
+#[test]
+fn reversed_slice_assignment_inserts_and_preserves_the_tail() {
+    expect(
+        "a=(a b c); a[3,1]=(x y); print -r -- \"$a\"; a[7,3]=z; print -l -- \"${a[@]}\"",
+        0,
+        "a b x y c\na\nb\nx\ny\nc\n\nz\n",
+    );
+}
+
+#[test]
+fn positional_append_keeps_existing_values_and_extends_argv() {
+    expect(
+        "0=base; 0+=0; set -- one two; 2+=suffix; 4+=end; print -r -- \"$0/$#/$1/$2/$3/$4\"",
+        0,
+        "base0/4/one/twosuffix//end\n",
+    );
+}
+#[test]
 fn unset_patterns_remove_matching_parameters_and_exports() {
     expect(
         r#"export TEST_LC_A=1; TEST_LC_B=2; TEST_LANG=keep; unset -m 'TEST_LC_*'; print ":${TEST_LC_A}:${TEST_LC_B}:$TEST_LANG"; unset -m 'TEST_LC_*'"#,

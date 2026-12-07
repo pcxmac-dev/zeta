@@ -59,11 +59,17 @@ impl Redirections {
                 Some(s) if s.starts_with('{') && s.ends_with('}') => {
                     let key = &s[1..s.len() - 1];
                     if matches!(redir.operator, "<&" | ">&") && redir.target == "-" {
-                        shell
+                        let fd = shell
                             .get(key)
                             .and_then(|v| String::from_utf8(v.scalar()).ok()?.parse::<i32>().ok())
                             .filter(|n| *n >= 0)
-                            .ok_or_else(|| Fault::error("invalid descriptor parameter"))?
+                            .ok_or_else(|| Fault::error("invalid descriptor parameter"))?;
+                        if self.fds.get(&fd).is_none_or(Option::is_none) {
+                            return Err(Fault::error(format!(
+                                "failed to close file descriptor {fd}"
+                            )));
+                        }
+                        fd
                     } else {
                         if !shell.options.contains("clobber")
                             && let Some(n) = shell.get(key).and_then(|v| {
@@ -194,14 +200,7 @@ impl Redirections {
                             ">>|" | ">>!" => opts.append(true).create(true),
                             _ => opts.write(true).truncate(true).create(true),
                         };
-                        #[cfg(windows)]
-                        let path = if bytes == b"/dev/null" {
-                            std::path::PathBuf::from("NUL")
-                        } else {
-                            shell.cwd.join(word::native(&bytes)?)
-                        };
-                        #[cfg(unix)]
-                        let path = shell.cwd.join(word::native(&bytes)?);
+                        let path = word::file_path(&shell.cwd, word::native(&bytes)?);
                         let file = if matches!(redir.operator, ">" | ">&" | "&>")
                             && !shell.options.contains("clobber")
                         {

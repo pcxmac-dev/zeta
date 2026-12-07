@@ -20,6 +20,8 @@ Run `cargo run -p xtask -- exec-corpus` to check the selected complete upstream 
 
 Run `cargo run -p xtask -- oracle --exec` in Linux or WSL to compare the same cases with `zsh -f -c`. Add `--cases FILE` to compare your own scripts separated by a line of five equals signs. Execution mode compares stdout, stderr and exit status for every case. Both harnesses accept `ZRSH_ZSH_TEST_DIR` for the fork's Test directory, and the oracle accepts `ZRSH_ORACLE_ZSH` for its executable.
 
+Run `cargo run -p xtask -- oracle --exec --suites all` on Linux to run every upstream suite under its own driver with both native zsh and zrsh. On Windows use `cargo run -p xtask -- exec-corpus --suites all` for the zrsh run. Replace `all` with comma-separated file stems such as `A01grammar,A06assign` to rerun specific suites. See the [Windows suite results](docs/T72.md).
+
 ## Parse-only front end
 
 Run `zrsh -n FILE` or `zrsh -n -c STRING` to check syntax. Pass `--dump-ast` with either input to print the tree. With no input argument, both modes read standard input.
