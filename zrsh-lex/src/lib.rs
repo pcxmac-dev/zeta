@@ -151,7 +151,7 @@ pub struct Lexer<'a> {
     pub substitution: Substitution,
 }
 
-fn base_identifier(s: &str) -> bool {
+pub fn base_identifier(s: &str) -> bool {
     if s.starts_with(|c: char| c.is_ascii_digit()) {
         return s.bytes().all(|b| b.is_ascii_digit());
     }

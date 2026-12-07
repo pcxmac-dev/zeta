@@ -68,6 +68,19 @@ impl<'a> Parser<'a> {
         self.pop(Cond)?;
         while self.eat(Pattern, "\n")? {}
         let right = self.peek(Pattern)?;
+        let unary = op.raw.starts_with('-') && op.raw.len() == 2;
+        if unary {
+            if first.raw.starts_with('-') && first.raw.len() > 1 {
+                return Ok(Condition::Prefix {
+                    operator: first.raw,
+                    arguments: vec![op.raw],
+                });
+            }
+            return Err(Error::new(
+                first.start,
+                format!("parse error: condition expected: {}", first.raw),
+            ));
+        }
         if right.kind == Kind::Word && right.raw != "]]" {
             self.pop(Pattern)?;
             if matches!(op.raw, "=" | "==" | "!=" | "=~" | "<" | ">") || op.raw.starts_with('-') {

@@ -46,3 +46,47 @@ fn documents_wait_for_command_newline() {
     assert_eq!(s.documents[0].text, "'open\n");
     assert_eq!(s.documents[1].text, ")\n");
 }
+
+#[test]
+fn always_consumes_separators_before_cleanup() {
+    let expected = r#"(script (list (sync (pipeline (always (list (sync (pipeline (simple "a")))) (list (sync (pipeline (simple "b")))))))))"#;
+    for gap in [";", ";\n", "\n\n\n"] {
+        assert_eq!(
+            parse(&format!("{{ a }} always{gap}{{ b }}"))
+                .unwrap()
+                .dump(),
+            expected
+        );
+    }
+    assert_eq!(parse("{ a }; always; { b }").unwrap().list.len(), 3);
+    assert!(parse("{ a } always && { b }").is_err());
+}
+
+#[test]
+fn nocorrect_alone_has_no_command() {
+    for bad in [
+        "nocorrect",
+        "nocorrect;",
+        "nocorrect nocorrect",
+        "a | nocorrect",
+        "nocorrect | cat",
+        "nocorrect && true",
+        "nocorrect || false",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    for ok in ["nocorrect x=1", "nocorrect >f", "if nocorrect; then :; fi"] {
+        parse(ok).unwrap();
+    }
+    for (source, form) in [
+        ("time nocorrect", "(time)"),
+        ("coproc nocorrect", "coproc"),
+        ("repeat 3 nocorrect", "(repeat \"3\" (list))"),
+        ("{ nocorrect }", "(group (list))"),
+    ] {
+        assert_eq!(
+            parse(source).unwrap().dump(),
+            format!("(script (list (sync (pipeline {form}))))")
+        );
+    }
+}

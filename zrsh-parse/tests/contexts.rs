@@ -157,7 +157,14 @@ fn assignment_and_case_boundaries() {
 
 #[test]
 fn indexed_loop_variables_and_shell_options() {
-    parse("for a[1] (one two) print ok").unwrap();
+    for input in [
+        "for a[1] (one two) print ok",
+        "for x a[1] in x; do :; done",
+        "select a[1] in x; do :; done",
+        "foreach a[1] (x); :; end",
+    ] {
+        assert!(parse(input).is_err(), "{input}");
+    }
     assert!(parse("for a[1]tail in x; do :; done").is_err());
     let opts = Options {
         multi_func_def: false,

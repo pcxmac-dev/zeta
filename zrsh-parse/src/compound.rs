@@ -14,7 +14,7 @@ impl<'a> Parser<'a> {
             } else if braced {
                 self.braces()?
             } else if self.lex.options.short_loops {
-                branches.push((condition, vec![self.sublist()?]));
+                branches.push((condition, self.short_body()?));
                 break;
             } else {
                 return Err(unexpected(self.peek(Command)?));
@@ -88,7 +88,7 @@ impl<'a> Parser<'a> {
             });
         }
         let first = self.pop(Argument)?;
-        if first.kind != Kind::Word || !zrsh_lex::identifier(first.raw) {
+        if first.kind != Kind::Word || !zrsh_lex::base_identifier(first.raw) {
             return Err(unexpected(first));
         }
         let mut names = vec![first.raw];
@@ -98,7 +98,7 @@ impl<'a> Parser<'a> {
                 if t.kind != Kind::Word || t.raw == "in" || zrsh_lex::reserved_word(t.syntax()) {
                     break;
                 }
-                if !zrsh_lex::identifier(t.raw) {
+                if !zrsh_lex::base_identifier(t.raw) {
                     return Err(unexpected(t));
                 }
                 names.push(self.pop(Command)?.raw);

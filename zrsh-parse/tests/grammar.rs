@@ -86,3 +86,15 @@ fn conditional_precedence() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn two_byte_dash_word_selects_a_unary_condition() {
+    for op in ["-o", "-a", "-z", "-e", "-X", "-x", "--"] {
+        assert!(parse(&format!("[[ a {op} b ]]")).is_err());
+    }
+    assert!(parse("[[ -x -o -y ]]").is_err());
+    assert_eq!(
+        parse("[[ -x -o && a -nt b ]]").unwrap().dump(),
+        r#"(script (list (sync (pipeline (test (and (prefix "-x" "-o") (binary "a" "-nt" "b")))))))"#
+    );
+}

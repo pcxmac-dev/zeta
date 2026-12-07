@@ -146,7 +146,13 @@ impl<'a> Parser<'a> {
             if t.kind == Kind::End || stops.contains(&t.syntax()) {
                 break;
             }
-            let mut item = self.sublist()?;
+            let Some(mut item) = self.sublist()? else {
+                if stops.is_empty() {
+                    return Err(unexpected(t));
+                }
+                self.separators()?;
+                break;
+            };
             let end = self.peek(Command)?.raw;
             item.end = match end {
                 "&" => Terminator::Async,
@@ -162,8 +168,10 @@ impl<'a> Parser<'a> {
         self.lex.depth -= 1;
         Ok(list)
     }
-    fn sublist(&mut self) -> Result<ListItem<'a>> {
-        let first = self.pipeline()?;
+    fn sublist(&mut self) -> Result<Option<ListItem<'a>>> {
+        let Some(first) = self.pipeline()? else {
+            return Ok(None);
+        };
         let mut rest = vec![];
         while matches!(self.peek(Command)?.raw, "&&" | "||") {
             let op = self.pop(Command)?;
@@ -171,20 +179,21 @@ impl<'a> Parser<'a> {
             if !self.can_start()? {
                 break;
             }
+            let Some(next) = self.pipeline()? else { break };
             rest.push((
                 if op.raw == "&&" {
                     Logic::And
                 } else {
                     Logic::Or
                 },
-                self.pipeline()?,
+                next,
             ));
         }
-        Ok(ListItem {
+        Ok(Some(ListItem {
             first,
             rest,
             end: Terminator::Sync,
-        })
+        }))
     }
     fn can_start(&mut self) -> Result<bool> {
         let t = self.peek(Command)?;
@@ -197,12 +206,12 @@ impl<'a> Parser<'a> {
     }
     fn short_body(&mut self) -> Result<List<'a>> {
         if self.can_start()? {
-            Ok(vec![self.sublist()?])
+            Ok(self.sublist()?.into_iter().collect())
         } else {
             Ok(vec![])
         }
     }
-    fn pipeline(&mut self) -> Result<Pipeline<'a>> {
+    fn pipeline(&mut self) -> Result<Option<Pipeline<'a>>> {
         let prefix = match self.peek(Command)?.syntax() {
             "!" => Some(Prefix::Not),
             "coproc" => Some(Prefix::Coproc),
@@ -214,24 +223,32 @@ impl<'a> Parser<'a> {
         let mut commands = vec![];
         let mut pipes = vec![];
         if prefix.is_none() || self.can_start()? {
-            commands.push(self.command()?);
-            while matches!(self.peek(Command)?.raw, "|" | "|&") {
+            if let Some(command) = self.command()? {
+                commands.push(command);
+            }
+            while !commands.is_empty() && matches!(self.peek(Command)?.raw, "|" | "|&") {
                 pipes.push(if self.pop(Command)?.raw == "|" {
                     Pipe::Stdout
                 } else {
                     Pipe::StdoutStderr
                 });
                 self.separators()?;
-                commands.push(self.command()?);
+                let Some(next) = self.command()? else {
+                    return Err(unexpected(self.peek(Command)?));
+                };
+                commands.push(next);
             }
         }
-        Ok(Pipeline {
+        if commands.is_empty() && prefix.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Pipeline {
             prefix,
             commands,
             pipes,
-        })
+        }))
     }
-    fn command(&mut self) -> Result<ast::Command<'a>> {
+    fn command(&mut self) -> Result<Option<ast::Command<'a>>> {
         self.lex.depth += 1;
         if self.lex.depth > 64 {
             return Err(Error::new(self.lex.pos, "nesting too deep"));
@@ -257,6 +274,7 @@ impl<'a> Parser<'a> {
             "{" => {
                 let body = self.braces()?;
                 if self.eat(Command, "always")? {
+                    self.separators()?;
                     Form::Always {
                         body,
                         cleanup: self.braces()?,
@@ -269,7 +287,7 @@ impl<'a> Parser<'a> {
                 self.pop(Command)?;
                 self.in_time = true;
                 let timed = if self.can_start()? {
-                    Some(Box::new(self.pipeline()?))
+                    self.pipeline()?.map(Box::new)
                 } else {
                     None
                 };
@@ -307,7 +325,14 @@ impl<'a> Parser<'a> {
             }
         }
         self.lex.depth -= 1;
-        Ok(ast::Command { form, redirections })
+        // par_simple leaves isnull set when it consumed only NOCORRECT.
+        if redirections.is_empty()
+            && matches!(&form, Form::Simple(parts)
+            if parts.iter().all(|p| matches!(p, Part::Precommand("nocorrect"))))
+        {
+            return Ok(None);
+        }
+        Ok(Some(ast::Command { form, redirections }))
     }
     fn braces(&mut self) -> Result<List<'a>> {
         self.expect(Command, "{")?;
@@ -385,10 +410,13 @@ impl<'a> Parser<'a> {
         let body = if self.peek(Command)?.raw == "{" {
             self.braces()?
         } else if parens_form {
+            let Some(command) = self.command()? else {
+                return Err(unexpected(self.peek(Command)?));
+            };
             vec![ListItem {
                 first: Pipeline {
                     prefix: None,
-                    commands: vec![self.command()?],
+                    commands: vec![command],
                     pipes: vec![],
                 },
                 rest: vec![],
