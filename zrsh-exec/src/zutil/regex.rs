@@ -171,6 +171,16 @@ impl Shell<'_> {
         let mut previous = None;
         loop {
             let frontier = grammar.frontier(state);
+            // Completion actions belong to every alternative since the last
+            // cut, including alternatives after the first successful match.
+            failures.extend(
+                frontier
+                    .iter()
+                    .filter_map(|(i, _)| match &grammar.nodes[*i] {
+                        Node::Match { fail, .. } => *fail,
+                        _ => None,
+                    }),
+            );
             let mut transition = None;
             let mut terminal = false;
             let mut accept = None;
@@ -179,18 +189,15 @@ impl Shell<'_> {
                     pattern,
                     look,
                     guard,
-                    fail,
                     cut,
                     next,
+                    ..
                 } = &grammar.nodes[i]
                 else {
                     accept = Some(actions);
                     continue;
                 };
                 terminal = true;
-                if let Some(action) = fail {
-                    failures.push(*action);
-                }
                 let Some(pat) = pattern else {
                     continue;
                 };

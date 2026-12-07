@@ -5,6 +5,7 @@ use platform::{Foreground, JobBackend, JobState};
 use std::{
     ffi::OsStr,
     io::{Read, Seek},
+    path::Path,
     sync::Mutex,
     time::Duration,
 };
@@ -21,7 +22,7 @@ impl Process {
             && let Some(event) = child.event(block)?
         {
             self.state = event;
-            if matches!(event, JobState::Done(_)) {
+            if event.exit_status().is_some() {
                 self.finished_stages = child.stages();
                 self.child = None;
             }
@@ -50,6 +51,7 @@ impl Drop for Process {
 }
 #[derive(Clone)]
 struct Job {
+    cwd: PathBuf,
     pid: u32,
     last_pid: u32,
     text: String,
@@ -96,8 +98,15 @@ impl Job {
 pub(super) struct Table {
     entries: BTreeMap<usize, Job>,
     order: Vec<usize>,
+    subshell: bool,
 }
 impl Table {
+    #[cfg(unix)]
+    pub(super) fn awaiting_notifications(&self) -> bool {
+        self.entries
+            .values()
+            .any(|j| j.reported.exit_status().is_none())
+    }
     // Windows process handles become signalled on exit. Report that transition
     // once, even if a preceding jobs or editor notification already polled it.
     #[cfg(windows)]
@@ -137,11 +146,20 @@ impl Table {
         }
         Data::Association(entries)
     }
-    fn insert(&mut self, text: String, child: Box<dyn JobBackend>, state: JobState) -> usize {
-        let id = (1..).find(|i| !self.entries.contains_key(i)).unwrap();
+    fn insert(
+        &mut self,
+        cwd: &Path,
+        text: String,
+        child: Box<dyn JobBackend>,
+        state: JobState,
+    ) -> usize {
+        // The subshell itself occupies the first slot of its local job table.
+        let first = if self.subshell { 2 } else { 1 };
+        let id = (first..).find(|i| !self.entries.contains_key(i)).unwrap();
         self.entries.insert(
             id,
             Job {
+                cwd: cwd.to_owned(),
                 pid: child.pid(),
                 last_pid: child.last_pid(),
                 text,
@@ -233,6 +251,17 @@ fn state_name(state: JobState) -> String {
         JobState::Stopped(_) => "suspended".into(),
         JobState::Done(0) => "done".into(),
         JobState::Done(code) => format!("exit {code}"),
+        JobState::Signaled(sig) => match sig {
+            1 => "hangup".into(),
+            2 => "interrupt".into(),
+            9 => "killed".into(),
+            15 => "terminated".into(),
+            _ => signals::NAMES
+                .get(sig as usize)
+                .copied()
+                .unwrap_or("signal")
+                .to_lowercase(),
+        },
     }
 }
 
@@ -323,6 +352,15 @@ fn literal(buf: &mut Vec<u8>, value: &[u8]) {
 }
 
 impl Shell<'_> {
+    fn local_job_table(&mut self) {
+        if self.inherited_jobs {
+            self.jobs = Table {
+                subshell: true,
+                ..Table::default()
+            };
+            self.inherited_jobs = false;
+        }
+    }
     pub(super) fn substitution_child(&mut self, child: platform::Child) {
         let finished: Vec<_> = self
             .substitutions
@@ -336,8 +374,12 @@ impl Shell<'_> {
         for i in finished {
             self.substitutions.remove(i);
         }
-        self.substitutions
-            .insert(String::new(), Box::new(child), JobState::Running);
+        self.state.substitutions.insert(
+            &self.state.cwd,
+            String::new(),
+            Box::new(child),
+            JobState::Running,
+        );
     }
     pub(super) fn warn_jobs(&mut self, fds: &Descriptors) -> Result<bool> {
         if self.job_warning_delay > 0
@@ -566,14 +608,14 @@ impl Shell<'_> {
             Box::new(self.spawn_worker(&source, child_fds, platform::Launch::Group)?)
         };
         self.last_pid = child.last_pid();
-        if self.inherited_jobs {
-            self.jobs = Table::default();
-            self.inherited_jobs = false;
-        }
+        self.local_job_table();
         self.job_warning_delay = 0;
-        let id = self
-            .jobs
-            .insert(item.source.into(), child, JobState::Running);
+        let id = self.state.jobs.insert(
+            &self.state.cwd,
+            item.source.into(),
+            child,
+            JobState::Running,
+        );
         if item.end == Terminator::Disown {
             self.jobs.remove(id);
         } else if self.options.contains("monitor") {
@@ -592,7 +634,7 @@ impl Shell<'_> {
                 return child.wait();
             };
             loop {
-                if let Some(JobState::Done(code)) = child.event(false)? {
+                if let Some(code) = child.event(false)?.and_then(JobState::exit_status) {
                     return Ok(code);
                 }
                 if signals::pending() {
@@ -603,7 +645,7 @@ impl Shell<'_> {
         }
         self.foreground(child, text, trap_fds, |_, state| match state {
             JobState::Done(code) => code,
-            JobState::Stopped(sig) => 128 + sig,
+            JobState::Stopped(sig) | JobState::Signaled(sig) => 128 + sig,
             JobState::Running => unreachable!(),
         })
     }
@@ -620,8 +662,9 @@ impl Shell<'_> {
             // A child may already have stopped on a tty read before the handoff.
             child.signal(18)?;
             loop {
-                if let Some(state @ (JobState::Done(_) | JobState::Stopped(_))) =
-                    child.event(trap_fds.is_none())?
+                if let Some(
+                    state @ (JobState::Done(_) | JobState::Signaled(_) | JobState::Stopped(_)),
+                ) = child.event(trap_fds.is_none())?
                 {
                     return Ok(state);
                 }
@@ -636,16 +679,27 @@ impl Shell<'_> {
         let state = match wait {
             Ok(state) => state,
             Err(e) => {
-                self.jobs
-                    .insert(text.into(), Box::new(child), JobState::Running);
+                self.state.jobs.insert(
+                    &self.state.cwd,
+                    text.into(),
+                    Box::new(child),
+                    JobState::Running,
+                );
                 return Err(e);
             }
         };
         let value = result(&child, state);
         if matches!(state, JobState::Stopped(_)) {
-            let id = self.jobs.insert(text.into(), Box::new(child), state);
+            let id = self
+                .state
+                .jobs
+                .insert(&self.state.cwd, text.into(), Box::new(child), state);
             if let Some(t) = tty {
                 self.jobs.entries.get_mut(&id).unwrap().modes = Some(t.modes()?);
+            }
+            if let Some(fds) = trap_fds {
+                writeln!(platform::file(fds, 2)?, "zsh: suspended  {text}")?;
+                self.jobs.entries.get_mut(&id).unwrap().reported = state;
             }
         }
         Ok(value)
@@ -667,8 +721,17 @@ impl Shell<'_> {
             .map(|s| String::from_utf8_lossy(s))
             .collect::<Vec<_>>();
         let args = args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>();
-        if self.inherited_jobs && matches!(name, "fg" | "bg" | "disown") {
-            return Err(Fault::error("can't manipulate jobs in subshell"));
+        if matches!(name, "fg" | "bg") && !self.options.contains("monitor") {
+            return Err(Fault {
+                builtin: Some(if name == "fg" { "fg" } else { "bg" }),
+                ..Fault::error("no job control in this shell")
+            });
+        }
+        if self.inherited_jobs && name == "disown" {
+            return Err(Fault {
+                builtin: Some("disown"),
+                ..Fault::error("can't manipulate jobs in subshell")
+            });
         }
         if name == "kill" {
             return self.kill_builtin(&args, fds);
@@ -688,7 +751,7 @@ impl Shell<'_> {
                 break;
             }
             let allowed = match name {
-                "jobs" => "lprsZ",
+                "jobs" => "dlprsZ",
                 "disown" => "ahr",
                 "wait" => "n",
                 _ => "",
@@ -738,11 +801,15 @@ impl Shell<'_> {
         } else if matches!(name, "jobs" | "wait") || flags.contains(['a', 'r']) {
             self.jobs.entries.keys().copied().collect()
         } else {
-            vec![
-                self.jobs
-                    .resolve("%+")
-                    .map_err(|_| Fault::error("no current job"))?,
-            ]
+            vec![self.jobs.resolve("%+").map_err(|_| Fault {
+                builtin: match name {
+                    "disown" => Some("disown"),
+                    "fg" => Some("fg"),
+                    "bg" => Some("bg"),
+                    _ => None,
+                },
+                ..Fault::error("no current job")
+            })?]
         };
         if name == "wait" && flags.contains('n') {
             if ids.is_empty() {
@@ -761,7 +828,7 @@ impl Shell<'_> {
                         continue;
                     };
                     remaining = true;
-                    if let JobState::Done(code) = job.state(false)? {
+                    if let Some(code) = job.state(false)?.exit_status() {
                         self.notify_jobs(fds);
                         #[cfg(windows)]
                         self.child_trap(fds);
@@ -796,7 +863,20 @@ impl Shell<'_> {
                                 flags.contains('p')
                             )
                         )?;
-                        if matches!(state, JobState::Done(_)) {
+                        if flags.contains('d') {
+                            let home = self.current("HOME").data.scalar();
+                            let home = PathBuf::from(word::native(&home)?);
+                            let pwd = job.cwd.to_string_lossy();
+                            let display = match job.cwd.strip_prefix(&home) {
+                                Ok(tail) if tail.as_os_str().is_empty() => "~".into(),
+                                Ok(tail) if !home.as_os_str().is_empty() => {
+                                    format!("~/{}", tail.to_string_lossy().replace('\\', "/"))
+                                }
+                                _ => pwd.into_owned(),
+                            };
+                            writeln!(platform::file(fds, 1)?, "(pwd : {display})")?;
+                        }
+                        if state.exit_status().is_some() {
                             self.jobs.remove(id);
                         }
                     }
@@ -825,7 +905,7 @@ impl Shell<'_> {
                 "wait" | "fg" => {
                     let tty = if name == "fg"
                         && self.options.contains("monitor")
-                        && !matches!(state, JobState::Done(_))
+                        && state.exit_status().is_none()
                     {
                         Foreground::take(job.pid)?
                     } else {
@@ -836,6 +916,11 @@ impl Shell<'_> {
                             t.restore(m)?;
                         }
                         job.signal(18)?;
+                        writeln!(
+                            platform::file(fds, 2)?,
+                            "[{id}]    continued       {}",
+                            job.text
+                        )?;
                     }
                     loop {
                         match job.state(false)? {
@@ -848,13 +933,13 @@ impl Shell<'_> {
                                 }
                                 thread::sleep(Duration::from_millis(5));
                             }
-                            JobState::Done(code) => {
+                            finished @ (JobState::Done(_) | JobState::Signaled(_)) => {
                                 if name == "wait" {
                                     self.notify_jobs(fds);
                                 }
                                 #[cfg(windows)]
                                 self.child_trap(fds);
-                                result = code;
+                                result = finished.exit_status().unwrap();
                                 self.jobs.remove(id);
                                 break;
                             }
@@ -994,6 +1079,7 @@ mod tests {
             .collect();
         let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
         let shell = &mut session.shell;
+        shell.options.insert("monitor".into());
         let fds = &session.fds;
         let signals = Arc::new(Mutex::new(Vec::new()));
         for (pid, state, name) in [
@@ -1001,6 +1087,7 @@ mod tests {
             (31, JobState::Running, "second"),
         ] {
             shell.jobs.insert(
+                Path::new("launch"),
                 name.into(),
                 Box::new(Controlled {
                     pid,
@@ -1014,7 +1101,7 @@ mod tests {
         assert!(!shell.warn_jobs(fds).unwrap());
         shell.job_warning_delay = 0;
         assert_eq!(
-            shell.job_builtin("jobs", &[b"-s".to_vec()], fds).unwrap(),
+            shell.job_builtin("jobs", &[b"-sd".to_vec()], fds).unwrap(),
             0
         );
         assert!(!shell.warn_jobs(fds).unwrap());
@@ -1022,6 +1109,7 @@ mod tests {
         let mut file = platform::file(fds, 1).unwrap();
         file.rewind().unwrap();
         file.read_to_string(&mut output).unwrap();
+        assert!(output.ends_with("(pwd : launch)\n"), "{output}");
         assert!(
             output.contains("suspended") && output.contains("first") && !output.contains("second")
         );
@@ -1056,10 +1144,18 @@ mod tests {
         }
     }
     #[test]
+    fn signal_notifications_distinguish_signals_from_exit_codes() {
+        assert_eq!(JobState::Signaled(15).exit_status(), Some(143));
+        assert_eq!(state_name(JobState::Signaled(15)), "terminated");
+        assert_eq!(state_name(JobState::Done(143)), "exit 143");
+    }
+
+    #[test]
     fn jobspecs_track_recency_when_numbers_are_reused() {
         let mut table = Table::default();
         for (id, name) in ["sleep 2", "sleep 1", "cat"].into_iter().enumerate() {
             table.insert(
+                Path::new("."),
                 name.into(),
                 Box::new(Finished(id as u32 + 80, 7)),
                 JobState::Running,
@@ -1079,7 +1175,12 @@ mod tests {
             assert_eq!(table.resolve(spec).unwrap(), id);
         }
         table.remove(2);
-        table.insert("new".into(), Box::new(Finished(99, 19)), JobState::Running);
+        table.insert(
+            Path::new("."),
+            "new".into(),
+            Box::new(Finished(99, 19)),
+            JobState::Running,
+        );
         assert_eq!(table.resolve("%%").unwrap(), 2);
         assert_eq!(table.resolve("%-").unwrap(), 3);
         let job = &table.entries[&2];

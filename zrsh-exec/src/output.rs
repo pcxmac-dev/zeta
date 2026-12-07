@@ -263,7 +263,13 @@ impl Shell<'_> {
                             fd = std::str::from_utf8(digits)
                                 .ok()
                                 .and_then(|v| v.parse().ok())
-                                .ok_or_else(|| Fault::error("invalid descriptor"))?;
+                                .ok_or_else(|| Fault {
+                                    builtin: Some("print"),
+                                    ..Fault::error(format!(
+                                        "number expected after -u: {}",
+                                        String::from_utf8_lossy(digits)
+                                    ))
+                                })?;
                             break;
                         }
                         b'f' | b'm' | b'v' => {

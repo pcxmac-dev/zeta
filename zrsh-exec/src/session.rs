@@ -205,6 +205,29 @@ impl Interactive {
         err.write_all(prompt.as_bytes())?;
         err.flush()
     }
+    #[cfg(unix)]
+    pub fn wait_for_cooked_input(&mut self) -> io::Result<()> {
+        while self.shell.options.contains("monitor")
+            && self.shell.options.contains("notify")
+            && self.shell.jobs.awaiting_notifications()
+        {
+            match platform::read_event(
+                platform::file(&self.fds, 0)?,
+                std::time::Duration::from_millis(50),
+            ) {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+            self.shell.notify_jobs(&self.fds);
+            self.shell.pending_signals(&self.fds);
+            if self.exited() {
+                break;
+            }
+        }
+        Ok(())
+    }
     pub fn confirm_eof(&mut self) -> io::Result<bool> {
         self.shell
             .warn_jobs(&self.fds)

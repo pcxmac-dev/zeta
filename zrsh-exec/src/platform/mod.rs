@@ -54,7 +54,19 @@ pub(crate) enum JobState {
     Running,
     #[cfg_attr(windows, allow(dead_code))] // Windows cannot report Unix stops.
     Stopped(i32),
+    #[cfg_attr(windows, allow(dead_code))]
+    Signaled(i32),
     Done(i32),
+}
+
+impl JobState {
+    pub fn exit_status(self) -> Option<i32> {
+        match self {
+            Self::Done(code) => Some(code),
+            Self::Signaled(signal) => Some(128 + signal),
+            _ => None,
+        }
+    }
 }
 
 /// Native process ownership and events; a future Liminal Net job can implement

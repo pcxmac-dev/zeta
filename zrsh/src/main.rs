@@ -78,6 +78,13 @@ fn run(
                 session
                     .cooked_prompt(!buffer.is_empty())
                     .map_err(io_error)?;
+                #[cfg(unix)]
+                {
+                    session.wait_for_cooked_input().map_err(io_error)?;
+                    if session.exited() {
+                        break;
+                    }
+                }
             }
             let count = reader.read_until(b'\n', &mut buffer).map_err(io_error)?;
             if count == 0 && buffer.is_empty() {

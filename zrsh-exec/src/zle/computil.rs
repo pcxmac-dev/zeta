@@ -1,7 +1,7 @@
 // Stateful completion helpers follow Src/Zle/computil.c.
 // Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
 use crate::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Default)]
 pub(super) struct State {
@@ -27,14 +27,193 @@ struct Description {
     values: Vec<Vec<u8>>,
     display: Vec<Vec<u8>>,
 }
+
+fn described_word(row: &[u8]) -> (Vec<u8>, &[u8]) {
+    let mut key = vec![];
+    let mut bytes = row.iter();
+    while let Some(&c) = bytes.next() {
+        match c {
+            b':' => return (key, bytes.as_slice()),
+            b'\\' => key.push(bytes.next().copied().unwrap_or(c)),
+            _ => key.push(c),
+        }
+    }
+    (key, &[])
+}
 #[derive(Default, Clone)]
 struct Specs {
     buckets: [Vec<Vec<u8>>; 4],
     actions: Vec<(String, String, String)>,
+    has_positional: bool,
     description: Vec<u8>,
     matcher: Vec<u8>,
     separator: Vec<u8>,
     arg_separator: Vec<u8>,
+    value_args: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+fn split_spec<'a>(s: &'a str, delimiters: &str) -> (&'a str, &'a str) {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if delimiters.contains(c) {
+            return s.split_at(i);
+        }
+    }
+    (s, "")
+}
+
+fn unescape_spec(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    out
+}
+
+impl Shell<'_> {
+    fn value_rules(
+        &mut self,
+        spec: &mut Specs,
+        rules: &[Vec<u8>],
+        scan_words: bool,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let sep = text(&spec.separator)?;
+        let argsep = text(&spec.arg_separator)?;
+        let prefix = self.setting("PREFIX", "");
+        let (previous, current) = if sep.is_empty() {
+            ("", prefix.as_str())
+        } else {
+            prefix
+                .rfind(sep)
+                .map_or(("", prefix.as_str()), |n| prefix.split_at(n + sep.len()))
+        };
+        let mut used = BTreeSet::new();
+        let mut record = |word: &str| {
+            let mut add = |s: &str| {
+                if s.is_empty() {
+                    return;
+                }
+                let (name, arg) = if argsep.is_empty() {
+                    (s, "")
+                } else {
+                    s.split_once(argsep).unwrap_or((s, ""))
+                };
+                used.insert(name.to_owned());
+                spec.value_args
+                    .insert(name.as_bytes().into(), arg.as_bytes().into());
+            };
+            if sep.is_empty() {
+                add(word);
+            } else {
+                word.split(sep).for_each(add);
+            }
+        };
+        record(previous);
+        if scan_words {
+            let current = self.setting("CURRENT", "1").parse::<usize>().unwrap_or(1);
+            for (i, word) in self
+                .get("words")
+                .unwrap_or_default()
+                .fields()
+                .iter()
+                .enumerate()
+                .skip(1)
+            {
+                if i + 1 != current {
+                    record(text(word)?);
+                }
+            }
+        }
+        let mut choices = vec![];
+        let mut excluded = BTreeSet::new();
+        let (arg_name, arg_prefix) = if argsep.is_empty() {
+            (current, None)
+        } else {
+            current
+                .split_once(argsep)
+                .map_or((current, None), |(n, v)| (n, Some(v)))
+        };
+        for rule in rules {
+            let mut rule = text(rule)?;
+            let mut conflicts = "";
+            if let Some(rest) = rule.strip_prefix('(') {
+                let (list, after) = split_spec(rest, ")");
+                conflicts = list;
+                rule = after.strip_prefix(')').unwrap_or("");
+            }
+            let repeat = rule.starts_with('*');
+            rule = rule.trim_start_matches('*');
+            let hidden = rule.starts_with('!');
+            let (key, tail) = split_spec(rule.trim_start_matches('!'), "[:");
+            let key = unescape_spec(key);
+            if key.is_empty() {
+                continue;
+            }
+            if used.contains(&key) {
+                excluded.extend(conflicts.split_whitespace().map(unescape_spec));
+                if !repeat {
+                    excluded.insert(key.clone());
+                }
+            }
+            let (desc, tail) = if let Some(body) = tail.strip_prefix('[') {
+                let (d, next) = split_spec(body, "]");
+                (unescape_spec(d), next.strip_prefix(']').unwrap_or(""))
+            } else {
+                (String::new(), tail)
+            };
+            let bucket = if tail.starts_with("::") {
+                2
+            } else {
+                usize::from(tail.starts_with(':'))
+            };
+            if arg_prefix.is_some() && key == arg_name && bucket != 0 {
+                let (descr, action) = split_spec(&tail[bucket..], ":");
+                spec.actions.push((
+                    unescape_spec(descr),
+                    action.strip_prefix(':').unwrap_or("").replace("\\:", ":"),
+                    key.clone(),
+                ));
+            }
+            if !hidden {
+                let mut row = key.replace('\\', "\\\\").replace(':', "\\:");
+                if !desc.is_empty() {
+                    row.push(':');
+                    row.push_str(&desc);
+                }
+                choices.push((key, bucket, row));
+            }
+        }
+        let remaining = if spec.actions.is_empty() {
+            current
+        } else {
+            arg_prefix.unwrap_or(current)
+        };
+        let consumed = prefix.len() - remaining.len();
+        if consumed != 0 {
+            let ignored = format!("{}{}", self.setting("IPREFIX", ""), &prefix[..consumed]);
+            self.assign("IPREFIX", Data::Scalar(ignored.into_bytes()), false, fds)?;
+            self.assign(
+                "PREFIX",
+                Data::Scalar(remaining.as_bytes().into()),
+                false,
+                fds,
+            )?;
+        }
+        for (key, bucket, row) in choices {
+            if !excluded.contains(&key) {
+                spec.buckets[bucket].push(row.into_bytes());
+            }
+        }
+        Ok(())
+    }
 }
 fn text(s: &[u8]) -> Result<&str> {
     std::str::from_utf8(s).map_err(|_| Fault::error("invalid parameter name"))
@@ -94,6 +273,12 @@ impl Shell<'_> {
             let mut set = vec![];
             let matching = args.first().is_some_and(|s| s == b"-m");
             for tag in &args[usize::from(matching)..] {
+                if !matching {
+                    if all.contains(tag) && !set.contains(tag) {
+                        set.push(tag.clone());
+                    }
+                    continue;
+                }
                 for spec in tag.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty()) {
                     let (pat, label) = spec
                         .iter()
@@ -101,12 +286,7 @@ impl Shell<'_> {
                         .map_or((spec, &[][..]), |i| (&spec[..i], &spec[i..]));
                     let pattern = self.compile_pattern(pat)?;
                     for t in &all {
-                        if (if matching {
-                            pattern.matches(t)
-                        } else {
-                            t == pat
-                        }) && !set.contains(t)
-                        {
+                        if pattern.matches(t) && !set.contains(t) {
                             set.push([t.as_slice(), label].concat());
                         }
                     }
@@ -226,7 +406,7 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            [op, _hide, _width, rest @ ..] if op == b"-i" || op == b"-I" => {
+            [op, hide, width, rest @ ..] if op == b"-i" || op == b"-I" => {
                 let (sep, base, rest) = if op == b"-I" {
                     let [sep, opt, rest @ ..] = rest else {
                         return Err(Fault::error("description options required"));
@@ -246,31 +426,58 @@ impl Shell<'_> {
                 };
                 let mut groups = VecDeque::new();
                 for group in rest.split(|v| v == b"--").filter(|v| !v.is_empty()) {
-                    let mut d = Description::default();
                     let rows = self
                         .get(text(&group[0])?)
                         .ok_or_else(|| Fault::error("unknown description array"))?
                         .fields();
-                    for row in rows {
-                        let mut split = row.splitn(2, |&b| b == b':');
-                        let key = split.next().unwrap();
-                        d.values.push(key.into());
-                        d.display.push(if let Some(desc) = split.next() {
-                            [key, sep, desc].concat()
-                        } else {
-                            key.into()
-                        });
-                    }
                     let mut opts = &group[1..];
-                    if let Some((a, tail)) = opts.split_first()
+                    let replacements = if let Some((a, tail)) = opts.split_first()
                         && !a.starts_with(b"-")
                     {
-                        d.values = self.get(text(a)?).unwrap_or_default().fields();
                         opts = tail;
+                        self.get(text(a)?).unwrap_or_default().fields()
+                    } else {
+                        vec![]
+                    };
+                    let mut plain = Description {
+                        options: [base.as_slice(), opts].concat(),
+                        ..Default::default()
+                    };
+                    let mut described = plain.clone();
+                    described.options.push(b"-l".into());
+                    let rows: Vec<_> = rows.iter().map(|s| described_word(s)).collect();
+                    let display_key =
+                        |key: &[u8]| key.strip_prefix(hide.as_slice()).unwrap_or(key).to_vec();
+                    let columns = |key: &[u8]| {
+                        unicode_width::UnicodeWidthStr::width(String::from_utf8_lossy(key).as_ref())
+                    };
+                    let max = rows
+                        .iter()
+                        .filter(|(_, desc)| !desc.is_empty())
+                        .map(|(k, _)| columns(&display_key(k)))
+                        .max()
+                        .unwrap_or(0);
+                    let width = text(width)?.parse().ok().filter(|&n| n > 0).unwrap_or(max);
+                    for (i, (key, desc)) in rows.into_iter().enumerate() {
+                        let mut display = display_key(&key);
+                        let value = replacements.get(i).cloned().unwrap_or(key);
+                        if desc.is_empty() || sep.is_empty() {
+                            plain.display.push(display);
+                            plain.values.push(value);
+                        } else {
+                            let padding = max.min(width).saturating_sub(columns(&display)) + 2;
+                            display.extend(std::iter::repeat_n(b' ', padding));
+                            display.extend_from_slice(sep);
+                            display.extend_from_slice(unescape_spec(text(desc)?).as_bytes());
+                            described.display.push(display);
+                            described.values.push(value);
+                        }
                     }
-                    d.options = base.clone();
-                    d.options.extend_from_slice(opts);
-                    groups.push_back(d);
+                    groups.extend(
+                        [described, plain]
+                            .into_iter()
+                            .filter(|g| !g.values.is_empty()),
+                    );
                 }
                 self.utilities().descriptions = groups;
                 Ok(0)
@@ -289,6 +496,7 @@ impl Shell<'_> {
                 ..Default::default()
             };
             let mut a = rest;
+            let mut scan_words = false;
             if !values {
                 a = a.get(1..).ok_or_else(|| Fault::error("missing format"))?;
             }
@@ -317,6 +525,10 @@ impl Shell<'_> {
                         }
                         a = next;
                     }
+                    b"-w" if values => {
+                        scan_words = true;
+                        a = tail;
+                    }
                     b"-s" | b"-S" | b"-w" | b"-W" | b"-C" | b"-R" | b"-n" => a = tail,
                     _ => break,
                 }
@@ -325,12 +537,15 @@ impl Shell<'_> {
                 let (descr, tail) = a
                     .split_first()
                     .ok_or_else(|| Fault::error("missing description"))?;
-                a = tail;
                 spec.description = descr.clone();
+                self.value_rules(&mut spec, tail, scan_words, fds)?;
+                self.utilities().values = Some(spec);
+                return Ok(0);
             }
             let words = self.get("words").unwrap_or_default().fields();
             let current = self.setting("CURRENT", "1").parse::<usize>().unwrap_or(1);
             let mut next_position = 1;
+            let mut rest_action = None;
             for rule in a {
                 let s = text(rule)?;
                 if s == ":" || s.is_empty() {
@@ -343,53 +558,58 @@ impl Shell<'_> {
                 };
                 let repeated = s.starts_with('*');
                 let s = s.trim_start_matches('*');
-                if values || s.starts_with(['-', '+']) {
-                    let end = s.find(['[', ':']).unwrap_or(s.len());
-                    let opt = &s[..end];
+                if s.starts_with(['-', '+']) {
+                    let (opt, tail) = split_spec(s, "[:");
                     if opt.is_empty() {
                         continue;
                     }
-                    let tail = &s[end..];
                     let descr = tail
                         .strip_prefix('[')
                         .and_then(|v| v.split_once(']'))
                         .map_or("", |(v, _)| v);
-                    let bucket = if values {
-                        if tail.contains("::") {
-                            2
-                        } else {
-                            usize::from(tail.contains(':'))
-                        }
-                    } else if opt.ends_with("=-") {
-                        3
-                    } else if opt.ends_with('-') && opt.len() > 1 {
-                        1
-                    } else if opt.ends_with('+') {
-                        2
-                    } else {
-                        0
-                    };
-                    let opt = opt
-                        .trim_end_matches("=-")
-                        .trim_end_matches(['+', '='])
-                        .trim_end_matches('-');
-                    if !values
-                        && words[..words.len().min(current.saturating_sub(1))]
-                            .iter()
-                            .any(|v| v == opt.as_bytes())
-                        && !rule.contains(&b'*')
+                    let (opt, bucket) = [("=-", 3), ("-", 1), ("+", 2), ("=", 0)]
+                        .into_iter()
+                        .find_map(|(suffix, bucket)| {
+                            opt.strip_suffix(suffix)
+                                .filter(|s| !s.is_empty() && !s.ends_with('\\'))
+                                .map(|s| (s, bucket))
+                        })
+                        .unwrap_or((opt, 0));
+                    let names = if let Some(body) =
+                        opt.strip_prefix("-+").or_else(|| opt.strip_prefix("+-"))
                     {
-                        continue;
-                    }
-                    let desc = if descr.is_empty() {
-                        opt.into()
+                        let body = unescape_spec(body);
+                        vec![format!("-{body}"), format!("+{body}")]
                     } else {
-                        format!("{opt}:{descr}")
+                        vec![unescape_spec(opt)]
                     };
-                    spec.buckets[bucket].push(desc.into_bytes());
+                    for opt in names {
+                        if !repeated
+                            && words[..words.len().min(current.saturating_sub(1))]
+                                .iter()
+                                .any(|v| v == opt.as_bytes())
+                        {
+                            continue;
+                        }
+                        let row = if descr.is_empty() {
+                            opt
+                        } else {
+                            format!("{opt}:{descr}")
+                        };
+                        spec.buckets[bucket].push(row.into_bytes());
+                    }
                 } else {
                     let mut fields = s.splitn(3, ':');
+                    spec.has_positional = true;
                     let pos = fields.next().unwrap_or("");
+                    if repeated && pos.is_empty() {
+                        rest_action = Some((
+                            fields.next().unwrap_or("").into(),
+                            fields.next().unwrap_or("").into(),
+                            "argument-rest".into(),
+                        ));
+                        continue;
+                    }
                     let position = if pos.is_empty() {
                         next_position
                     } else if let Ok(n) = pos.parse() {
@@ -408,11 +628,10 @@ impl Shell<'_> {
                     }
                 }
             }
-            if values {
-                self.utilities().values = Some(spec);
-            } else {
-                self.utilities().arguments = Some(spec);
+            if spec.actions.is_empty() {
+                spec.actions.extend(rest_action);
             }
+            self.utilities().arguments = Some(spec);
             return Ok(0);
         }
         let spec = (if values {
@@ -431,7 +650,7 @@ impl Shell<'_> {
                 Ok(i32::from(!any))
             }
             (b"-s" | b"-S" | b"-M" | b"-d", [p]) => {
-                if op == b"-s" && !values {
+                if op == b"-s" && spec.separator.is_empty() {
                     return Ok(1);
                 }
                 let v = match op.as_slice() {
@@ -441,6 +660,31 @@ impl Shell<'_> {
                     _ => spec.description,
                 };
                 self.assign(text(p)?, Data::Scalar(v), false, fds)?;
+                Ok(0)
+            }
+            (b"-D", [d, a]) if values && !spec.actions.is_empty() => {
+                let (descr, action, _) = &spec.actions[0];
+                self.assign(text(d)?, Data::Scalar(descr.as_bytes().into()), false, fds)?;
+                self.assign(text(a)?, Data::Scalar(action.as_bytes().into()), false, fds)?;
+                Ok(0)
+            }
+            (b"-C", [p]) if values && !spec.actions.is_empty() => {
+                self.assign(
+                    text(p)?,
+                    Data::Scalar(spec.actions[0].2.as_bytes().into()),
+                    false,
+                    fds,
+                )?;
+                Ok(0)
+            }
+            (b"-v", [p]) if values => {
+                self.store_param(
+                    text(p)?,
+                    Parameter {
+                        data: Data::Association(spec.value_args),
+                        ..self.current(text(p)?)
+                    },
+                )?;
                 Ok(0)
             }
             (b"-D", [d, a, c]) if !values && !spec.actions.is_empty() => {
@@ -471,7 +715,7 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            (b"-a", []) => Ok(i32::from(!spec.actions.is_empty())),
+            (b"-a", []) => Ok(i32::from(!spec.has_positional)),
             (b"-W", [line, opts, ..]) if !values => {
                 let words = self.get("words").unwrap_or_default().fields();
                 let mut options = BTreeMap::new();

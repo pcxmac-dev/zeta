@@ -478,7 +478,7 @@ impl JobBackend for Child {
         } else if libc::WIFCONTINUED(status) {
             JobState::Running
         } else if libc::WIFSIGNALED(status) {
-            JobState::Done(128 + libc::WTERMSIG(status))
+            JobState::Signaled(libc::WTERMSIG(status))
         } else {
             JobState::Done(libc::WEXITSTATUS(status))
         }))

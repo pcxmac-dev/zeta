@@ -355,6 +355,9 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         previous_arg: vec![],
         line: 1,
         options: [
+            "alwayslastprompt",
+            "automenu",
+            "autolist",
             "aliases",
             "functionargzero",
             "banghist",

@@ -769,10 +769,12 @@ impl Shell<'_> {
             "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
             "unset" => {
                 let mut indirect = true;
+                let mut patterns = false;
                 let mut args = args;
                 while let Some((flag, rest)) = args.split_first() {
                     match flag.as_slice() {
                         b"-n" => indirect = false,
+                        b"-m" => patterns = true,
                         b"-v" => {}
                         b"--" => {
                             args = rest;
@@ -781,6 +783,23 @@ impl Shell<'_> {
                         _ => break,
                     }
                     args = rest;
+                }
+                let targets;
+                if patterns {
+                    let patterns = args
+                        .iter()
+                        .map(|s| self.compile_pattern(s))
+                        .collect::<Result<Vec<_>>>()?;
+                    targets = self
+                        .parameter_names()
+                        .into_iter()
+                        .filter(|name| patterns.iter().any(|p| p.matches(name.as_bytes())))
+                        .map(|name| name.as_bytes().to_vec())
+                        .collect::<Vec<_>>();
+                    if targets.is_empty() {
+                        return Ok(1);
+                    }
+                    args = &targets;
                 }
                 for arg in args {
                     let n = String::from_utf8_lossy(arg);
@@ -961,6 +980,9 @@ impl Shell<'_> {
                 "getopts: option string and parameter required",
             ));
         };
+        if self.current("OPTIND").data.scalar().is_empty() {
+            self.assign("OPTIND", Data::Scalar(b"1".into()), false, fds)?;
+        }
         let argv = if explicit.is_empty() {
             self.positional.as_slice()
         } else {
@@ -1232,6 +1254,11 @@ impl Shell<'_> {
                 | "warncreateglobal"
                 | "bashrematch"
                 | "zle"
+                | "alwayslastprompt"
+                | "automenu"
+                | "autolist"
+                | "listrowsfirst"
+                | "completeinword"
                 | "overstrike"
                 | "notify"
                 | "monitor"

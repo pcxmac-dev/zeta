@@ -22,23 +22,33 @@ impl Console {
             self.output = Some(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
         }
         self.size = self.dimensions()?;
-        let mut modes = MaybeUninit::uninit();
-        // tcgetattr initializes the entire termios on success.
-        let original = unsafe {
-            check(libc::tcgetattr(0, modes.as_mut_ptr()))?;
-            modes.assume_init()
-        };
-        let mut raw = original;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            check(libc::tcsetattr(0, libc::TCSANOW, &raw))?;
-        }
-        self.saved = Some(original);
+        self.saved = Some(editor_modes(0)?);
         Ok(())
     }
-    pub(super) fn tty_write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn write_screen(&mut self, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        self.output.as_mut().unwrap().write_all(bytes)
+        let mut stderr = io::stderr().lock();
+        let output: &mut dyn Write = match &mut self.output {
+            Some(tty) => tty,
+            None => &mut stderr,
+        };
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|t| t.c_oflag & libc::OPOST != 0)
+        {
+            // The display uses explicit CRLF. The tty supplies its own CR for
+            // LF in editor mode, including when a shell widget prints to it.
+            let mut rest = bytes;
+            while let Some(i) = rest.windows(2).position(|s| s == b"\r\n") {
+                output.write_all(&rest[..i])?;
+                rest = &rest[i + 1..];
+            }
+            output.write_all(rest)?;
+        } else {
+            output.write_all(bytes)?;
+        }
+        output.flush()
     }
     pub(super) fn cooked(&mut self) -> io::Result<()> {
         if let Some(saved) = &self.saved {
@@ -104,4 +114,58 @@ impl Console {
             }
         }
     }
+}
+
+fn editor_modes(fd: libc::c_int) -> io::Result<libc::termios> {
+    let mut modes = MaybeUninit::uninit();
+    // tcgetattr initializes the termios on success. Widgets still print
+    // through ordinary shell descriptors while the editor owns the tty.
+    unsafe {
+        check(libc::tcgetattr(fd, modes.as_mut_ptr()))?;
+        let original = modes.assume_init();
+        let mut raw = original;
+        libc::cfmakeraw(&mut raw);
+        raw.c_oflag = original.c_oflag | libc::ONLCR;
+        check(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
+        Ok(original)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        ptr,
+    };
+    let (mut master, mut slave) = (-1, -1);
+    // openpty returns two owned descriptors; this fixture needs no child process.
+    let (mut master, mut slave) = unsafe {
+        check(libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+        ))
+        .unwrap();
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let original = editor_modes(slave.as_raw_fd()).unwrap();
+    assert_ne!(original.c_oflag & libc::OPOST, 0);
+    slave.write_all(b"left\nright\n").unwrap();
+    let mut console = Console {
+        output: Some(slave),
+        saved: Some(original),
+        ..Default::default()
+    };
+    let result = console.write_screen(b"x\r\ny\r\n");
+    console.saved = None;
+    result.unwrap();
+    drop(console);
+    let mut bytes = [0; b"left\r\nright\r\nx\r\ny\r\n".len()];
+    master.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"left\r\nright\r\nx\r\ny\r\n");
 }

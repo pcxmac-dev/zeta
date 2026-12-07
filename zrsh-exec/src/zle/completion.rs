@@ -2,6 +2,7 @@
 // compcore.c and compresult.c. Copyright (c) 1999 Sven Wischnowsky.
 // See LICENSE.md.
 use super::editor::Line;
+use super::listing::{Candidate, Group, Matches, file_kind};
 use crate::*;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -23,7 +24,8 @@ pub(super) fn widget(w: &str) -> bool {
 #[derive(Clone)]
 pub(super) struct Menu {
     original: Option<Line>,
-    values: Vec<String>,
+    pending: bool,
+    values: Vec<Candidate>,
     index: usize,
     range: Range<usize>,
     line: Vec<char>,
@@ -31,10 +33,13 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+    pub(super) fn selecting(&self) -> bool {
+        self.original.is_some()
+    }
     fn advance(&mut self, line: &mut Line, forward: bool) {
         let count = self.values.len();
         self.index = (self.index + if forward { 1 } else { count - 1 }) % count;
-        let replacement = self.values[self.index].chars().collect::<Vec<_>>();
+        let replacement = self.values[self.index].word.chars().collect::<Vec<_>>();
         line.splice(self.range.clone(), &replacement);
         self.range.end = self.range.start + replacement.len();
         self.line = line.text.clone();
@@ -46,9 +51,9 @@ impl Menu {
             .enumerate()
             .map(|(i, v)| {
                 if self.index == i {
-                    format!("[{v}]")
+                    format!("[{}]", v.display)
                 } else {
-                    v.clone()
+                    v.display.clone()
                 }
             })
             .collect::<Vec<_>>()
@@ -82,6 +87,9 @@ impl super::Editor {
                     "backward-char" | "up-line-or-history" | "up-line" | "reverse-menu-complete"
                 );
                 menu.advance(&mut self.line, forward);
+                self.auto_suffix = menu.values[menu.index]
+                    .auto_slash
+                    .then_some((self.line.cursor, '/'));
                 self.message = menu.listing();
                 self.menu = Some(menu);
                 true
@@ -98,6 +106,7 @@ struct Matchers {
     skip_left: bool,
     empty_matches: Vec<(char, bool)>,
     leading: Vec<(pattern::Pattern, bool)>,
+    initial_runs: Vec<(pattern::Pattern, bool)>,
 }
 
 fn letters(raw: &str) -> Option<Vec<char>> {
@@ -175,6 +184,11 @@ impl Matchers {
                     .zip(b)
                     .map(|(l, r)| (l, r, spec.starts_with('M'))),
             );
+        } else if matches!(kind, "b" | "B") && patterns.ends_with('=') && patterns.len() > 1 {
+            self.initial_runs.push((
+                shell.compile_pattern(&patterns.as_bytes()[..patterns.len() - 1])?,
+                kind == "B",
+            ));
         } else if matches!(kind, "l" | "L") && patterns.starts_with('|') && patterns.ends_with('=')
         {
             self.leading.push((
@@ -211,6 +225,35 @@ impl Matchers {
     fn complete(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
         if let Some(result) = self.complete_body(prefix, suffix, word) {
             return Some(result);
+        }
+        if !self.initial_runs.is_empty() {
+            let mut rest = prefix;
+            let mut kept = String::new();
+            while let Some(c) = rest.chars().next() {
+                if let Some((_, keep)) = self.empty_matches.iter().find(|(ch, _)| *ch == c) {
+                    if *keep {
+                        kept.push(c);
+                    }
+                    rest = &rest[c.len_utf8()..];
+                } else if let Some((end, keep)) =
+                    self.initial_runs.iter().find_map(|(pattern, keep)| {
+                        rest.char_indices()
+                            .map(|(n, c)| n + c.len_utf8())
+                            .find(|&end| pattern.matches(&rest.as_bytes()[..end]))
+                            .map(|end| (end, *keep))
+                    })
+                {
+                    if keep {
+                        kept.push_str(&rest[..end]);
+                    }
+                    rest = &rest[end..];
+                } else {
+                    break;
+                }
+                if let Some(value) = self.complete_body(rest, suffix, word) {
+                    return Some(kept + &value);
+                }
+            }
         }
         for (pattern, keep) in &self.leading {
             for (i, c) in prefix.char_indices().rev() {
@@ -276,12 +319,11 @@ impl Matchers {
     }
 }
 
-fn common_prefix(words: &[String]) -> &str {
-    let Some((first, rest)) = words.split_first() else {
+fn common_prefix<'a>(mut words: impl Iterator<Item = &'a str>) -> &'a str {
+    let Some(mut common) = words.next() else {
         return "";
     };
-    let mut common = first.as_str();
-    for word in rest {
+    for word in words {
         let len = common
             .chars()
             .zip(word.chars())
@@ -313,9 +355,9 @@ fn unquote(chars: &[char]) -> String {
             quote = Some(c);
         } else if c == '\\'
             && quote != Some('\'')
-            && chars
-                .peek()
-                .is_some_and(|c| !cfg!(windows) || c.is_whitespace() || "'\"\\$".contains(*c))
+            && chars.peek().is_some_and(|c| {
+                !cfg!(windows) || c.is_whitespace() || "'\"\\$*?[]()|;&<>!#".contains(*c)
+            })
         {
             result.push(chars.next().unwrap());
         } else {
@@ -561,26 +603,38 @@ impl Shell<'_> {
         function: Option<&[u8]>,
         fds: &Descriptors,
     ) -> Result<i32> {
+        let automenu = self.options.contains("automenu");
+        let autolist = self.options.contains("autolist");
         let editor = self.editor.as_mut().unwrap();
         if base == "delete-char-or-list" && editor.line.cursor < editor.line.text.len() {
             let i = editor.line.cursor;
             editor.line.splice(i..i + 1, &[]);
             return Ok(0);
         }
-        let cycling = base.contains("menu");
+        let mut cycling = base.contains("menu");
+        let mut automenu_started = false;
         if let Some(mut menu) = editor.menu.take()
-            && cycling
+            && (cycling || automenu && matches!(base, "complete-word" | "expand-or-complete"))
             && menu.line == editor.line.text
             && menu.cursor == editor.line.cursor
-            && editor.last == editor.widget
         {
-            menu.advance(&mut editor.line, base != "reverse-menu-complete");
-            editor.menu = Some(menu);
-            return Ok(0);
+            if menu.pending && function.is_some() {
+                // zsh calls the completion function again when entering automenu.
+                cycling = true;
+                automenu_started = true;
+            } else {
+                menu.advance(&mut editor.line, base != "reverse-menu-complete");
+                editor.auto_suffix = menu.values[menu.index]
+                    .auto_slash
+                    .then_some((editor.line.cursor, '/'));
+                editor.menu = Some(menu);
+                return Ok(0);
+            }
         }
-        let ctx = Context::new(&editor.line);
-        let mut insert = true;
-        let mut matches = if let Some(f) = function {
+        let mut ctx = Context::new(&editor.line);
+        let mut insert = String::from("unambiguous");
+        let mut list = autolist;
+        let (mut matches, listing) = if let Some(f) = function {
             let mut saved = HashMap::new();
             let var = if ctx.quote != Some('\'') {
                 ctx.prefix
@@ -603,13 +657,22 @@ impl Shell<'_> {
                 ),
                 (
                     b"insert".to_vec(),
-                    if cycling {
+                    if matches!(base, "list-choices" | "delete-char-or-list") {
+                        vec![]
+                    } else if cycling {
                         b"menu".to_vec()
                     } else {
                         b"unambiguous".to_vec()
                     },
                 ),
-                (b"list".to_vec(), b"list".to_vec()),
+                (
+                    b"list".to_vec(),
+                    if autolist || base == "list-choices" {
+                        b"list".to_vec()
+                    } else {
+                        vec![]
+                    },
+                ),
                 (b"nmatches".to_vec(), b"0".to_vec()),
             ]);
             for (n, data) in [
@@ -639,62 +702,134 @@ impl Shell<'_> {
                     },
                 )?;
             }
-            let outer = self.editor.as_mut().unwrap().matches.replace(vec![]);
+            let outer = self
+                .editor
+                .as_mut()
+                .unwrap()
+                .matches
+                .replace(Matches::default());
             let utils = std::mem::take(&mut self.editor.as_mut().unwrap().computil);
             let persistent = self.permanent_fds.clone();
             let revision = self.fd_revision;
             let result = self.call_function(f, &[], fds);
             if let Some(Data::Association(state)) = self.get("compstate") {
-                insert = state
-                    .get(b"insert".as_slice())
-                    .is_none_or(|v| !v.is_empty());
+                if let Some(mode) = state.get(b"insert".as_slice()) {
+                    insert = String::from_utf8_lossy(mode).into_owned();
+                }
+                if let Some(mode) = state.get(b"list".as_slice()) {
+                    list = !mode.is_empty();
+                }
             }
-            let matches = std::mem::replace(&mut self.editor.as_mut().unwrap().matches, outer)
+            let mut matches = std::mem::replace(&mut self.editor.as_mut().unwrap().matches, outer)
                 .unwrap_or_default();
             self.editor.as_mut().unwrap().computil = utils;
             self.permanent_fds = persistent;
             self.fd_revision = revision;
             self.restore(saved);
             result?;
-            matches
+            matches.finish(&self.setting("ZLS_COLORS", ""))
         } else {
-            self.default_matches(&ctx)
+            let mut matches = self.default_matches(&ctx);
+            matches.sort();
+            matches.dedup();
+            let listing = matches.join("  ");
+            (
+                matches
+                    .into_iter()
+                    .map(|word| Candidate {
+                        ignored_suffix: String::new(),
+                        quoted: false,
+                        auto_slash: word.ends_with('/'),
+                        add_space: !word.ends_with(['/', '\\']),
+                        display: word.clone(),
+                        kind: "no",
+                        word,
+                    })
+                    .collect(),
+                listing,
+            )
         };
+        let editor = self.editor.as_mut().unwrap();
+        // _prefix moves the right buffer to ISUFFIX. Keep those original
+        // characters in the editor, including during common-prefix insertion.
+        if !ctx.suffix.is_empty() && matches.iter().all(|m| m.ignored_suffix == ctx.suffix) {
+            ctx.range.end = editor.line.cursor;
+            for m in &mut matches {
+                m.word.truncate(m.word.len() - m.ignored_suffix.len());
+            }
+        }
         if matches.is_empty() {
+            if list {
+                editor.listing = listing;
+            }
             return Ok(1);
         }
-        matches.sort();
-        matches.dedup();
-        let editor = self.editor.as_mut().unwrap();
-        if matches!(base, "list-choices" | "delete-char-or-list") || !insert {
-            editor.message = matches.join("  ");
+        if matches!(base, "list-choices" | "delete-char-or-list") || insert.is_empty() {
+            if list || base == "list-choices" {
+                editor.listing = listing;
+            }
             return Ok(0);
         }
+        cycling |= insert == "menu";
         let unique = matches.len() == 1;
+        let selected = insert
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < matches.len());
         let index = if base == "reverse-menu-complete" {
             matches.len() - 1
         } else {
-            0
+            selected.unwrap_or(0)
         };
-        let word = if unique || cycling {
-            matches[index].clone()
+        let menu_values = || {
+            matches
+                .iter()
+                .cloned()
+                .map(|mut m| {
+                    if !m.quoted {
+                        m.word = ctx.render(&m.word);
+                    }
+                    m
+                })
+                .collect()
+        };
+        let word = if unique || cycling || selected.is_some() {
+            matches[index].word.clone()
         } else {
-            let common = common_prefix(&matches).to_owned();
+            let common = common_prefix(matches.iter().map(|m| m.word.as_str())).to_owned();
             if common.len() <= ctx.prefix.len() {
-                editor.message = matches.join("  ");
+                if list {
+                    editor.listing = listing;
+                }
+                if automenu {
+                    editor.menu = Some(Menu {
+                        original: None,
+                        pending: true,
+                        index: matches.len() - 1,
+                        range: ctx.range.clone(),
+                        values: menu_values(),
+                        line: editor.line.text.clone(),
+                        cursor: editor.line.cursor,
+                    });
+                }
                 return Ok(0);
             }
             common
         };
-        let mut value = ctx.render(&word);
-        if unique
-            && !word.ends_with(['/', '\\'])
+        let mut value = if matches[index].quoted {
+            word
+        } else {
+            ctx.render(&word)
+        };
+        let add_space = unique
+            && matches[index].add_space
             && editor
                 .line
                 .text
                 .get(ctx.range.end)
-                .is_none_or(|c| !c.is_whitespace())
-        {
+                .is_none_or(|c| !c.is_whitespace());
+        if add_space {
             value.push(' ');
         }
         let chars: Vec<_> = value.chars().collect();
@@ -702,12 +837,22 @@ impl Shell<'_> {
         editor.line.splice(ctx.range.clone(), &chars);
         let end = ctx.range.start + chars.len();
         editor.line.cursor = end;
+        editor.auto_suffix = if add_space {
+            Some((end, ' '))
+        } else {
+            ((unique || cycling || selected.is_some()) && matches[index].auto_slash)
+                .then_some((end, '/'))
+        };
         editor.message.clear();
         if cycling && !unique {
+            if list && base != "menu-select" && insert == "menu" && !automenu_started {
+                editor.listing = listing;
+            }
             let menu = Menu {
                 original,
+                pending: false,
                 range: ctx.range.start..end,
-                values: matches.iter().map(|s| ctx.render(s)).collect(),
+                values: menu_values(),
                 index,
                 line: editor.line.text.clone(),
                 cursor: end,
@@ -860,12 +1005,19 @@ impl Shell<'_> {
         let mut keys = false;
         let mut prequoted = false;
         let mut explanation = None;
+        let mut group = Group::default();
+        let mut filenames = false;
+        let mut directory = self.cwd.clone();
+        let mut displays = vec![];
+        let mut filters = vec![];
+        let mut explicit_suffix = false;
         let mut matching = true;
         let mut matchers = Matchers::default();
         let mut match_prefix = String::new();
         let mut match_suffix = String::new();
         let mut before = self.setting("IPREFIX", "");
-        let mut after = self.setting("ISUFFIX", "");
+        let ignored_suffix = self.setting("ISUFFIX", "");
+        let mut after = String::new();
         let mut output = None;
         while let Some((arg, tail)) = args.split_first() {
             if !arg.starts_with(b"-") {
@@ -882,7 +1034,10 @@ impl Shell<'_> {
                     b'k' => keys = true,
                     b'U' => matching = false,
                     b'Q' => prequoted = true,
-                    b'e' | b'f' | b'q' | b'n' | b'l' | b'1' | b'2' => {}
+                    b'f' => filenames = true,
+                    b'n' => group.hidden = true,
+                    b'l' => group.lines = true,
+                    b'e' | b'q' | b'1' | b'2' => {}
                     b'o' | b'M' | b'P' | b'S' | b'p' | b's' | b'i' | b'I' | b'J' | b'V' | b'X'
                     | b'x' | b'd' | b'D' | b'O' | b'A' | b'F' | b'W' | b'r' | b'R' => {
                         let value: Vec<u8> = if flags.len() > 0 {
@@ -913,8 +1068,22 @@ impl Shell<'_> {
                                 after.insert_str(0, &s);
                             }
                             b'P' | b'i' => before.push_str(&s),
-                            b'S' | b'I' => after.insert_str(0, &s),
-                            b'A' | b'O' | b'D' => output = Some(s.into_owned()),
+                            b'S' | b'I' => {
+                                explicit_suffix |= f == b'S';
+                                after.insert_str(0, &s);
+                            }
+                            b'J' | b'V' => {
+                                group.name = s.into_owned();
+                                group.unsorted |= f == b'V';
+                            }
+                            b'o' => {
+                                group.unsorted |= s == "nosort";
+                                group.reverse |= s.split(',').any(|v| v == "reverse");
+                            }
+                            b'd' => displays = self.get(&s).unwrap_or_default().fields(),
+                            b'W' => directory = self.cwd.join(word::native(&value)?),
+                            b'D' => filters.push(s.into_owned()),
+                            b'A' | b'O' => output = Some((f, s.into_owned())),
                             b'x' | b'X' => explanation = Some((s.into_owned(), f == b'x')),
                             _ => {}
                         }
@@ -937,23 +1106,23 @@ impl Shell<'_> {
                 values.push(v.clone());
             }
         }
-        let mut added = vec![];
-        for v in values {
-            let word = String::from_utf8_lossy(&v);
+        let mut indices = vec![];
+        for (i, v) in values.iter().enumerate() {
+            let word = String::from_utf8_lossy(v);
             let word = if prequoted {
                 std::borrow::Cow::Owned(unquote(&word.chars().collect::<Vec<_>>()))
             } else {
                 word
             };
-            if !matching {
-                added.push(format!("{before}{word}{after}"));
+            let core = if !matching {
+                word.into_owned()
             } else if let Some(rendered) = matchers.complete(
                 &prefix,
                 &suffix,
                 &format!("{match_prefix}{word}{match_suffix}"),
             ) {
                 let start = match_prefix.chars().count();
-                let core: String = rendered
+                rendered
                     .chars()
                     .skip(start)
                     .take(
@@ -962,35 +1131,78 @@ impl Shell<'_> {
                             .count()
                             .saturating_sub(start + match_suffix.chars().count()),
                     )
+                    .collect()
+            } else {
+                continue;
+            };
+            indices.push(i);
+            let source = String::from_utf8_lossy(v);
+            let insertion = if prequoted
+                && (!matching || unquote(&source.chars().collect::<Vec<_>>()) == core)
+            {
+                source.as_ref()
+            } else {
+                &core
+            };
+            let mut word = format!("{before}{insertion}{after}");
+            let mut kind = "no";
+            let mut auto_slash = false;
+            if filenames {
+                let path = directory.join(format!("{before}{core}"));
+                kind = file_kind(&path);
+                if !explicit_suffix && path.is_dir() && !word.ends_with('/') {
+                    word.push('/');
+                    auto_slash = true;
+                }
+            }
+            word.push_str(&ignored_suffix);
+            let display = displays
+                .get(i)
+                .map_or(core, |s| String::from_utf8_lossy(s).into_owned());
+            group.entries.push(Candidate {
+                quoted: prequoted,
+                ignored_suffix: ignored_suffix.clone(),
+                add_space: !explicit_suffix && !auto_slash,
+                auto_slash,
+                word,
+                display,
+                kind,
+            });
+        }
+        let status = i32::from(indices.is_empty());
+        if !filters.is_empty() || output.is_some() {
+            for p in filters {
+                let Some(Data::Array(original)) = self.get(&p) else {
+                    continue;
+                };
+                let kept = indices
+                    .iter()
+                    .filter_map(|&i| original.get(i).cloned())
                     .collect();
-                added.push(format!("{before}{core}{after}"));
+                self.assign(&p, Data::Array(kept), false, fds)?;
             }
-        }
-        let status = i32::from(added.is_empty());
-        if output.is_none()
-            && let Some((text, always)) = explanation
-            && (always || added.len() > 1)
-        {
-            let message = &mut self.editor.as_mut().unwrap().message;
-            if !message.is_empty() && !message.ends_with('\n') {
-                message.push('\n');
+            if let Some((flag, p)) = output {
+                let kept = if flag == b'O' {
+                    indices.iter().map(|&i| values[i].clone()).collect()
+                } else {
+                    group
+                        .entries
+                        .into_iter()
+                        .map(|m| m.word.into_bytes())
+                        .collect()
+                };
+                self.assign(&p, Data::Array(kept), false, fds)?;
             }
-            message.push_str(&text);
-        }
-        if let Some(p) = output {
-            self.assign(
-                &p,
-                Data::Array(added.into_iter().map(String::into_bytes).collect()),
-                false,
-                fds,
-            )?;
         } else {
+            group.explanation =
+                explanation.and_then(|(s, always)| (always || status == 0).then_some(s));
             let editor = self.editor.as_mut().unwrap();
             let m = editor.matches.as_mut().unwrap();
-            m.extend(added);
-            let n = m.len().to_string();
-            if !m.is_empty() {
-                let pos = Context::new(&editor.line).range.start + common_prefix(m).chars().count();
+            m.add(group);
+            let n = m.words().count();
+            if n > 0 {
+                let pos = Context::new(&editor.line).range.start
+                    + common_prefix(m.words()).chars().count();
                 self.assign(
                     "compstate[insert_positions]",
                     Data::Scalar(pos.to_string().into_bytes()),
@@ -1000,7 +1212,7 @@ impl Shell<'_> {
             }
             self.assign(
                 "compstate[nmatches]",
-                Data::Scalar(n.into_bytes()),
+                Data::Scalar(n.to_string().into_bytes()),
                 false,
                 fds,
             )?;

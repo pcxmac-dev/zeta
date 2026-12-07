@@ -122,6 +122,23 @@ pub(super) fn filter() -> io::Result<()> {
     io::stdout().write_all(&job_output(&raw))
 }
 
+fn conpty_comptest(source: &str) -> io::Result<String> {
+    // The two print records are adjacent lines. ConPTY may erase the rest
+    // of the first row before its CRLF when repainting after clear-screen.
+    // Keep both captured buffers and every printable byte intact.
+    let old = "  logs=(${(s:<WIDGET>:)log})";
+    if source.matches(old).count() != 1 {
+        return Err(io::Error::other("unrecognized comptest buffer records"));
+    }
+    Ok(source.replace(
+        old,
+        &format!(
+            "{}\n{old}",
+            r"  log=${log//$'</LBUFFER>\e[K\r\n<RBUFFER>'/$'</LBUFFER>\r\n<RBUFFER>'}"
+        ),
+    ))
+}
+
 pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let dir = fs::canonicalize(xtask::test_dir())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
@@ -158,6 +175,19 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     "\"$ZRSH_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
                 )))?;
+            } else if cfg!(windows) && suite.starts_with('Y') {
+                let setting = "ZTST_comptest=$ZTST_srcroot/Test/comptest";
+                if !source.lines().any(|line| line == setting) {
+                    return Err(io::Error::other("unrecognized ztst comptest setting"));
+                }
+                fs::write(
+                    work.path().join("comptest"),
+                    conpty_comptest(&fs::read_to_string(dir.join("comptest"))?)?,
+                )?;
+                fs::write(
+                    &script,
+                    source.replace(setting, "ZTST_comptest=$ZRSH_TEST_WORK/comptest"),
+                )?;
             } else {
                 fs::write(&script, &source)?;
             }
@@ -182,6 +212,18 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     }
     println!("{passed}/{} terminal suites passed", suites.len());
     Ok(passed == suites.len())
+}
+
+#[cfg(test)]
+#[test]
+fn conpty_buffer_filter_precedes_upstream_record_matching() {
+    let split = "  logs=(${(s:<WIDGET>:)log})";
+    let comparison = r"[[ $log = *$'</LBUFFER>\r\n<RBUFFER>'* ]]";
+    let source = format!("{split}\n{comparison}");
+    let adapted = conpty_comptest(&source).unwrap();
+    assert!(adapted.starts_with(r"  log=${log//$'</LBUFFER>\e[K\r\n<RBUFFER>'/"));
+    assert!(adapted.ends_with(&source));
+    assert!(conpty_comptest(comparison).is_err());
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ impl NativePipeline {
             .iter()
             .map(|m| match m.state {
                 JobState::Done(n) => n,
-                JobState::Stopped(s) => 128 + s,
+                JobState::Stopped(s) | JobState::Signaled(s) => 128 + s,
                 JobState::Running => 0,
             })
             .collect()
@@ -34,7 +34,7 @@ impl NativePipeline {
                 && let Some(event) = child.event(false)?
             {
                 m.state = event;
-                if matches!(event, JobState::Done(_)) {
+                if event.exit_status().is_some() {
                     m.child = None;
                 }
             }
@@ -48,15 +48,13 @@ impl NativePipeline {
         {
             return Ok(m.state);
         }
-        let code = members
+        let state = members
             .iter()
             .rev()
-            .find_map(|m| match m.state {
-                JobState::Done(n) if !self.pipefail || n != 0 => Some(n),
-                _ => None,
-            })
-            .unwrap_or(0);
-        Ok(JobState::Done(code))
+            .map(|m| m.state)
+            .find(|state| !self.pipefail || state.exit_status() != Some(0))
+            .unwrap_or(JobState::Done(0));
+        Ok(state)
     }
 }
 impl JobBackend for NativePipeline {
@@ -391,14 +389,14 @@ impl Shell<'_> {
         }
         self.coprocess = Some([Arc::new(reader), Arc::new(writer)]);
         self.last_pid = group.last_pid();
-        if self.inherited_jobs {
-            self.jobs = Table::default();
-            self.inherited_jobs = false;
-        }
+        self.local_job_table();
         self.job_warning_delay = 0;
-        let id = self
-            .jobs
-            .insert(p.source.into(), Box::new(group), JobState::Running);
+        let id = self.state.jobs.insert(
+            &self.state.cwd,
+            p.source.into(),
+            Box::new(group),
+            JobState::Running,
+        );
         if self.options.contains("monitor") {
             writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
         }

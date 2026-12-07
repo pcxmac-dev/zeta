@@ -159,6 +159,112 @@ fn completion_edits_commands_files_parameters_and_cycles_menu() {
     }
 }
 #[test]
+fn file_list_and_menu_survive_a_reporting_widget_redraw() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    fs::write(dir.path().join("note"), b"").unwrap();
+    eval(
+        &mut s,
+        r#"
+        PS1='>'
+        setopt noalwayslastprompt
+        ZLS_COLORS='lc=[:rc=]:ec=;:fi=file:di=dir'
+        _fileset() { compadd -f -J files -X 'File choices' -- note folder }
+        zle -C pick complete-word _fileset
+        report() { zle pick; print -r -- "<$LBUFFER>|<$RBUFFER>"; zle clear-screen; zle -R }
+        zle -N report
+        bindkey '^I' report
+        save_line() { saved=$BUFFER; zle accept-line }
+        zle -N save_line
+        bindkey '^T' save_line
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b": \t\t\t\t \x14\x04");
+    s.edit(&mut t).unwrap();
+    assert_eq!(
+        output(&s, 1),
+        "<: >|<>\n<: folder/>|<>\n<: note>|<>\n<: folder/>|<>\n"
+    );
+    let screen = String::from_utf8(t.output).unwrap();
+    assert_eq!(
+        screen
+            .matches("File choices\r\n[dir]folder;  [file]note;")
+            .count(),
+        1,
+        "{screen:?}"
+    );
+    assert_eq!(s.shell.get("saved").unwrap().scalar(), b": folder ");
+    assert_eq!(s.shell.get("COLUMNS").unwrap().scalar(), b"40");
+    assert_eq!(s.shell.get("LINES").unwrap().scalar(), b"8");
+}
+
+#[test]
+fn ignored_suffix_stays_right_of_the_cursor_when_menu_completion_starts() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        _prefixes() { ISUFFIX=$SUFFIX SUFFIX=''; compadd -- file1 file2 }
+        zle -C prefixes complete-word _prefixes
+        bindkey '^I' prefixes
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"x suf\x1bbf\t\t\t");
+    assert_eq!(play(&mut s, &mut t, false), ("x file1suf".into(), 7));
+}
+
+#[test]
+fn compvalues_tracks_separated_values_and_argument_actions() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        _values_test() {
+            local -a plain required optional
+            local -A used
+            compvalues -i -w -s , desc '(b)a' b 'c:key:(x y)' '*d'
+            compvalues -V plain required optional
+            compvalues -D descr action
+            compvalues -v used
+            print -r -- "$IPREFIX|$PREFIX|${(j:,:)plain}|${(j:,:)required}|$descr|$action|${+used[a]}"
+        }
+        zle -C value complete-word _values_test
+        bindkey '^I' value
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"x a d,c=x\t");
+    play(&mut s, &mut t, false);
+    assert_eq!(output(&s, 1), "d,c=|x|d|c|key|(x y)|1\n");
+}
+
+#[test]
+fn compadd_filter_keeps_parallel_descriptions_aligned() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        _items() {
+          local -a names=(a bee boat) descriptions=(skip striped blue)
+          compadd -D descriptions -O names -a names
+          print -l -- "$descriptions[@]" "$names[@]"
+          compadd -d descriptions -a names
+        }
+        zle -C items complete-word _items
+        bindkey '^I' items
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"x b\t\r");
+    play(&mut s, &mut t, false);
+    assert_eq!(output(&s, 1), "striped\nblue\nbee\nboat\n");
+}
+
+#[test]
 fn combined_matchers_keep_typed_case_and_complete_at_anchors() {
     let mut s = session();
     eval(
@@ -175,6 +281,13 @@ fn combined_matchers_keep_typed_case_and_complete_at_anchors() {
     let mut t = Scripted::default();
     t.keys(b"pick NOList_Bee\t");
     assert_eq!(play(&mut s, &mut t, false).0, "pick NOList_Beep ");
+    eval(
+        &mut s,
+        r#"_item() { compadd -M 'B:[nN][oO]= M:_=' -- list; }"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"pick no_no_li\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "pick no_no_list ");
 }
 
 #[test]

@@ -7,6 +7,7 @@ mod display;
 mod editor;
 mod input;
 mod keymap;
+mod listing;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,12 @@ pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
         ])
 }
 impl Shell<'_> {
+    fn editor_dimensions(&mut self, (cols, rows): (usize, usize)) {
+        for (name, size) in [("COLUMNS", cols), ("LINES", rows)] {
+            self.variables.entry(name.into()).or_default().data =
+                crate::Data::Scalar(size.to_string().into_bytes());
+        }
+    }
     fn setting(&mut self, name: &str, default: &str) -> String {
         self.get(name).map_or_else(
             || default.into(),
@@ -426,7 +433,10 @@ fn perform(
         dispatched || !shell.fd_handlers.is_empty() || shell.host.is_some(),
     )?;
     let (keys, binding) = match key {
-        Key::Resize => return Ok(()),
+        Key::Resize => {
+            shell.editor_dimensions(t.size()?);
+            return Ok(());
+        }
         Key::Eof => {
             shell.editor.as_mut().unwrap().result = Outcome::Eof;
             return Ok(());
@@ -445,6 +455,9 @@ fn perform(
     let e = shell.editor.as_mut().unwrap();
     e.keys = keys;
     e.message.clear();
+    if w != e.last && e.menu.as_ref().is_some_and(|menu| !menu.selecting()) {
+        e.menu = None;
+    }
     if e.menu_key(&w) {
         return Ok(());
     }
@@ -585,6 +598,15 @@ fn perform(
         return Ok(());
     }
     let old = e.line.clone();
+    if let Some((at, suffix)) = e.auto_suffix.take()
+        && at == e.line.cursor
+        && at > 0
+        && e.line.text.get(at - 1) == Some(&suffix)
+        && w == "self-insert"
+        && (e.keys == b" " || suffix == '/' && e.keys == b"/")
+    {
+        e.line.splice(at - 1..at, &[]);
+    }
     if repeat_change {
         if let Some(keys) = e.repeat_change() {
             decoder.push(&keys);
@@ -695,16 +717,39 @@ impl Interactive {
             self.shell.editor = Some(Box::new(editor));
             let run = (|| {
                 term.enter()?;
-                let (left, right) = self.shell.prompts(!pre.is_empty(), term.size()?.0);
+                let size = term.size()?;
+                self.shell.editor_dimensions(size);
+                let (left, right) = self.shell.prompts(!pre.is_empty(), size.0);
                 self.shell.editor_hook("zle-line-init", &self.fds);
                 let mut display = Display::default();
                 loop {
                     self.shell.editor_hook("zle-line-pre-redraw", &self.fds);
+                    let last_prompt = self.shell.options.contains("alwayslastprompt");
                     let e = self.shell.editor.as_mut().unwrap();
                     if e.redraw {
-                        term.write(b"\x1b[2J\x1b[H")?;
+                        if std::mem::take(&mut e.clear_screen) {
+                            term.write(b"\x1b[2J\x1b[H")?;
+                        } else {
+                            term.write(b"\r")?;
+                        }
                         display = Display::default();
                         e.redraw = false;
+                    }
+                    if !e.listing.is_empty() {
+                        let listing = std::mem::take(&mut e.listing);
+                        if last_prompt {
+                            e.message = listing;
+                        } else {
+                            display.finish(term)?;
+                            term.write(
+                                listing
+                                    .trim_end_matches('\n')
+                                    .replace('\n', "\r\n")
+                                    .as_bytes(),
+                            )?;
+                            term.write(b"\r\n")?;
+                            display = Display::default();
+                        }
                     }
                     let status = if let Some(s) = &e.search {
                         format!(

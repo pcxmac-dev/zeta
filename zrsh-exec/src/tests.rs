@@ -32,6 +32,41 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn unset_patterns_remove_matching_parameters_and_exports() {
+    expect(
+        r#"export TEST_LC_A=1; TEST_LC_B=2; TEST_LANG=keep; unset -m 'TEST_LC_*'; print ":${TEST_LC_A}:${TEST_LC_B}:$TEST_LANG"; unset -m 'TEST_LC_*'"#,
+        1,
+        ":::keep\n",
+    );
+}
+
+#[test]
+fn eval_round_trips_multiline_and_nul_quoted_arguments() {
+    expect(
+        r#"a=$'a\nb\0c'; eval "set -- ${(q+)a} ${(qqqq)a}"; [[ $1 == "$a" && $2 == "$a" ]] && print ok"#,
+        0,
+        "ok\n",
+    );
+}
+
+#[test]
+fn argv_edits_preserve_the_function_arguments() {
+    expect(
+        "f() { shift; argv+=(tail); argv[2]=updated; print -l -- \"$@\" }; f skip first second",
+        0,
+        "first\nupdated\ntail\n",
+    );
+}
+
+#[test]
+fn print_reports_the_invalid_descriptor_operand_in_eval() {
+    let (status, out, err) = eval("eval 'print -u $missing Another word'");
+    assert_eq!(status.last, 1);
+    assert!(out.is_empty());
+    assert_eq!(err, "(eval):print:1: number expected after -u: Another\n");
+}
+
+#[test]
 fn named_references_follow_the_declaring_scope() {
     expect(
         "v=outer; f() { local v=inner; local -nu ref=v; ref+=x; print $ref $v }; f; typeset -n a=v; typeset -n b=a; b+=y; print $v",
@@ -744,6 +779,31 @@ fn test_shift_and_command_lookup() {
         "set -- 'one two' ''; [ $# -eq 2 ] && test -z \"$2\"; print $?; shift; print $#; f(){ :; }; whence -w f print missing; print $?; type print",
         0,
         "0\n1\nf: function\nprint: builtin\nmissing: none\n1\nprint is a shell builtin\n",
+    );
+}
+
+#[test]
+fn zregexparse_plus_keeps_unvisited_sibling_completion_actions() {
+    expect(
+        r#"zmodload zsh/zutil
+        zregexparse -c p1 p2 -- '(' /--/+ /on=/ '|' '/[]/' ':print option' ')' /end/
+        print "$?:$p1:$p2""#,
+        0,
+        "option\n1:0:2\n",
+    );
+}
+
+#[test]
+fn reexpanding_an_array_keeps_its_elements_for_completion() {
+    expect(
+        r#"items=('one two' three); ref='$items'; expanded=(${(e)ref}); print -lr -- "$#expanded" "$expanded[@]""#,
+        0,
+        "2\none two\nthree\n",
+    );
+    expect(
+        "setopt nonomatch; print -r -- ~zrsh_test_unassigned_name",
+        0,
+        "~zrsh_test_unassigned_name\n",
     );
 }
 

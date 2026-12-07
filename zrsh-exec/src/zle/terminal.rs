@@ -44,6 +44,11 @@ impl Terminal for Console {
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         self.input(timeout)
     }
+    #[cfg(unix)]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_screen(bytes)
+    }
+    #[cfg(windows)]
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
         if self.output.is_some() {

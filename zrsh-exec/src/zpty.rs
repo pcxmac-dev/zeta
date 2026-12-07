@@ -57,7 +57,10 @@ impl Session {
     }
     fn running(&mut self) -> io::Result<bool> {
         if let Some(child) = &self.child
-            && matches!(child.event(false)?, Some(JobState::Done(_)))
+            && child
+                .event(false)?
+                .and_then(JobState::exit_status)
+                .is_some()
         {
             self.child = None;
             // ConPTY may flush output while closing. Keep the reader available.

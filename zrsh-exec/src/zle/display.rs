@@ -365,9 +365,7 @@ impl Frame {
         }
         if !status.is_empty() {
             grid.newline();
-            for c in status.chars() {
-                grid.glyph(c);
-            }
+            grid.prompt(status);
         }
         let top = pos.0.saturating_add(1).saturating_sub(height.max(1));
         Self {

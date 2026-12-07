@@ -155,10 +155,21 @@ impl Field {
     }
     fn pattern(&self, filename: bool) -> Vec<u8> {
         let mut out = Vec::new();
+        let mut group_depth = 0usize;
         for (i, &b) in self.bytes.iter().enumerate() {
-            if cfg!(windows) && filename && b == b'\\' {
-                out.push(b'/');
-                continue;
+            let active = self.syntax.binary_search(&i).is_ok();
+            if cfg!(windows) && filename {
+                // Parenthesized filename patterns match within one component.
+                // A literal backslash in a branch cannot delimit a directory.
+                match b {
+                    b'(' if active => group_depth += 1,
+                    b')' if active => group_depth = group_depth.saturating_sub(1),
+                    b'\\' if group_depth == 0 => {
+                        out.push(b'/');
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             if cfg!(windows)
                 && filename
@@ -169,7 +180,7 @@ impl Field {
                 out.push(b);
                 continue;
             }
-            if pattern::META.contains(&b) && self.syntax.binary_search(&i).is_err() {
+            if pattern::META.contains(&b) && !active {
                 out.push(b'\\');
             }
             out.push(b);
@@ -225,13 +236,17 @@ impl Field {
                             .get(&String::from_utf8_lossy(name))
                             .filter(|v| v.clone().scalar().starts_with(b"/"))
                             .or_else(|| platform::user_home(name).map(Data::Scalar)),
-                    }
-                    .ok_or_else(|| {
-                        Fault::error(format!(
+                    };
+                    let Some(home) = home else {
+                        if !sh.options.contains("nomatch") {
+                            out.push(field);
+                            continue;
+                        }
+                        return Err(Fault::error(format!(
                             "no such user or named directory: {}",
                             String::from_utf8_lossy(name)
-                        ))
-                    })?;
+                        )));
+                    };
                     let home = home.scalar();
                     field.syntax.retain(|&i| i >= end);
                     for i in &mut field.syntax {
@@ -258,6 +273,10 @@ fn name_len(s: &str) -> usize {
     }
 }
 pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
+    quote_word(s, false)
+}
+
+fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
     if s.is_empty() {
         return b"''".to_vec();
     }
@@ -265,12 +284,29 @@ pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
     for (i, &b) in s.iter().enumerate() {
         if b.is_ascii_whitespace()
             || b"\\\"'`$&|;()<>*?[]{}".contains(&b)
+            || extended_glob && b"^#~".contains(&b)
             || i == 0 && b"~= #".contains(&b)
         {
             out.push(b'\\');
         }
         out.push(b);
     }
+    out
+}
+
+fn dollar_quote(s: &[u8]) -> Vec<u8> {
+    let mut out = b"$'".to_vec();
+    for &b in s {
+        match b {
+            b'\n' => out.extend(b"\\n"),
+            b'\t' => out.extend(b"\\t"),
+            b'\r' => out.extend(b"\\r"),
+            b'\\' | b'\'' => out.extend([b'\\', b]),
+            0..=31 | 127 => out.extend(format!("\\{b:03o}").bytes()),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'\'');
     out
 }
 impl Shell<'_> {
@@ -368,6 +404,7 @@ impl Shell<'_> {
                     && prefix.ends_with(':')
                     && prefix.as_bytes()[0].is_ascii_alphabetic()
                     || !prefix.is_empty()
+                        && !prefix.ends_with('/')
                         && prefix != "."
                         && !prefix.contains(|c: char| c.is_whitespace() || "'\"`$".contains(c))
                         && tail.contains(['*', '?', '['])
@@ -1221,7 +1258,7 @@ impl Shell<'_> {
         {
             return Ok(data);
         }
-        let array = !matches!(data, Data::Scalar(_)) && join.is_none()
+        let mut array = !matches!(data, Data::Scalar(_)) && join.is_none()
             || split.is_some()
             || flags.contains(['f', 'z'])
             || split_words;
@@ -1285,6 +1322,15 @@ impl Shell<'_> {
         } else if split_words {
             fields = fields.iter().flat_map(|v| self.split_fields(v)).collect();
         }
+        if flags.contains('e') {
+            let mut expanded = Vec::new();
+            for field in fields {
+                let words = self.fields(&String::from_utf8_lossy(&field), fds, Mode::Argument)?;
+                array |= words.len() != 1;
+                expanded.extend(words.into_iter().map(|word| word.bytes));
+            }
+            fields = expanded;
+        }
         for field in &mut fields {
             if flags.contains('%') {
                 let s = String::from_utf8_lossy(field);
@@ -1292,9 +1338,6 @@ impl Shell<'_> {
                     .replace("%N", self.name)
                     .replace("%x", self.name)
                     .into_bytes();
-            }
-            if flags.contains('e') {
-                *field = self.scalar(&String::from_utf8_lossy(field), fds)?;
             }
             if flags.contains('U') {
                 *field = String::from_utf8_lossy(field).to_uppercase().into_bytes();
@@ -1325,7 +1368,13 @@ impl Shell<'_> {
                 }
                 *field = visible;
             }
-            if flags.contains("qq") || flags.contains("q-") && quote_bytes(field) != *field {
+            if flags.contains("qqqq")
+                || flags.contains("q+") && field.iter().any(u8::is_ascii_control)
+            {
+                *field = dollar_quote(field);
+            } else if flags.contains("qq")
+                || (flags.contains("q-") || flags.contains("q+")) && quote_bytes(field) != *field
+            {
                 let mut single = vec![b'\''];
                 for &b in field.iter() {
                     if b == b'\'' {
@@ -1337,7 +1386,7 @@ impl Shell<'_> {
                 single.push(b'\'');
                 *field = single;
             } else if flags.contains('q') {
-                *field = quote_bytes(field);
+                *field = quote_word(field, self.options.contains("extendedglob"));
             }
         }
         if flags.contains('u') {

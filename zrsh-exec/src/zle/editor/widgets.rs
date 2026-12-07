@@ -231,7 +231,11 @@ impl Editor {
                     self.result = Outcome::Accept;
                 }
             }
-            "clear-screen" | "redisplay" => self.redraw = true,
+            "clear-screen" => {
+                self.clear_screen = true;
+                self.redraw = true;
+            }
+            "redisplay" => self.redraw = true,
             "set-mark-command" => self.line.mark = p,
             "what-cursor-position" => {
                 let ch = self.line.text.get(p).map_or_else(

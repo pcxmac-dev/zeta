@@ -331,6 +331,10 @@ impl Shell<'_> {
     }
 
     pub fn store_param(&mut self, name: &str, mut param: Parameter) -> Result<()> {
+        if name == "argv" {
+            self.positional = param.data.fields();
+            return Ok(());
+        }
         let state = &mut self.state;
         if !param.hide_special
             && let Some(editor) = &mut state.editor
@@ -379,6 +383,12 @@ impl Shell<'_> {
         Ok(())
     }
     pub fn current(&self, name: &str) -> Parameter {
+        if name == "argv" {
+            return Parameter {
+                data: Data::Array(self.positional.clone()),
+                ..Default::default()
+            };
+        }
         if let Some(editor) = &self.editor
             && !self.variables.get(name).is_some_and(|p| p.hide_special)
         {
@@ -660,10 +670,6 @@ impl Shell<'_> {
                     self.random = self
                         .math(&String::from_utf8_lossy(&data.scalar()))?
                         .integer() as u32;
-                    return Ok(());
-                }
-                "argv" => {
-                    self.positional = data.fields();
                     return Ok(());
                 }
                 "OLDPWD" => {
