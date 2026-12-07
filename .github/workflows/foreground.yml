@@ -1,0 +1,25 @@
+name: Foreground execution
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      ZRSH_ZSH_TEST_DIR: ${{ github.workspace }}/upstream/Test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pcxmac-dev/zsh
+          ref: a37653f18db2cc0cc05378b3d6d21d95bcd6f7de
+          path: upstream
+      - run: cargo fmt --all --check
+      - run: cargo build --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo run --locked -p xtask -- exec-corpus
