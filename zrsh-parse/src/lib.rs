@@ -64,6 +64,37 @@ fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
     })
 }
 
+/// Return the byte offset immediately after a command substitution's closing parenthesis.
+pub fn command_sub_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
+    substitution(Lexer {
+        source,
+        pos: 0,
+        options: Options::default(),
+        depth: 0,
+        depth_limit: 16,
+        encoding,
+        substitution,
+    })
+    .or_else(|e| {
+        if e.is_nesting_limit() {
+            deep_stack(|| {
+                substitution(Lexer {
+                    source,
+                    pos: 0,
+                    options: Options::default(),
+                    depth: 0,
+                    depth_limit: MAX_NESTING,
+                    encoding,
+                    substitution,
+                })
+            })
+            .map_err(|err| Error::new(0, err.to_string()))?
+        } else {
+            Err(e)
+        }
+    })
+}
+
 fn substitution(lex: Lexer<'_>) -> Result<usize> {
     let mut p = Parser::new(lex);
     p.list_items(&[")"], true)?;
@@ -284,6 +315,8 @@ impl<'a> Parser<'a> {
         }))
     }
     fn command(&mut self) -> Result<Option<ast::Command<'a>>> {
+        let start = self.peek(Command)?.start;
+        let first_document = self.documents.len();
         let mut redirections = vec![];
         while self.peek(Command)?.kind == Kind::Redirection {
             redirections.push(self.redirect(Command)?);
@@ -361,6 +394,15 @@ impl<'a> Parser<'a> {
             if parts.iter().all(|p| matches!(p, Part::Precommand("nocorrect"))))
         {
             return Ok(None);
+        }
+        if let Form::Function {
+            definition,
+            documents,
+            ..
+        } = &mut form
+        {
+            *definition = &self.lex.source[start..self.lex.pos];
+            *documents = first_document..self.documents.len();
         }
         Ok(Some(ast::Command { form, redirections }))
     }
@@ -463,6 +505,8 @@ impl<'a> Parser<'a> {
         };
         let arguments = vec![];
         Ok(Form::Function {
+            definition: "",
+            documents: 0..0,
             names,
             traced,
             body,

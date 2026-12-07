@@ -86,6 +86,9 @@ pub enum Form<'a> {
     Arithmetic(&'a str),
     Time(Option<Box<Pipeline<'a>>>),
     Function {
+        /// Original definition, including call-time redirections, for dynamic evaluation.
+        definition: &'a str,
+        documents: std::ops::Range<usize>,
         names: Vec<&'a str>,
         traced: bool,
         body: List<'a>,

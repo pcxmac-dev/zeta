@@ -1,7 +1,7 @@
 // Follows zsh Src/exec.c (gethere) and Src/utils.c (getkeystring); zsh's licence applies, see LICENSE.md.
 use super::SourceEncoding;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HereDoc {
     pub delimiter: String,
     delimiter_bytes: Vec<u8>,

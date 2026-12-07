@@ -186,6 +186,7 @@ impl Dump {
                 traced,
                 body,
                 arguments,
+                ..
             } => self.node("function", |d| {
                 if *traced {
                     d.atom("-T")

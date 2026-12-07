@@ -109,3 +109,26 @@ fn open_parameter_at_end_of_here_document() {
         assert!(parse(&format!("cat <<E\n{bad}\nE\n")).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn function_definition_retains_its_source_and_document_range() {
+    let script = zrsh_parse::parse("<<A\nfirst\nA\nf() { <<B\nsecond\nB\n} >file; f").unwrap();
+    let zrsh_parse::ast::Form::Function {
+        definition,
+        documents,
+        ..
+    } = &script.list[1].first.commands[0].form
+    else {
+        panic!()
+    };
+    assert_eq!(*definition, "f() { <<B\nsecond\nB\n} >file");
+    assert_eq!(documents, &(1..2));
+    assert_eq!(
+        zrsh_parse::command_sub_end(
+            "case a in a) :;; esac)tail",
+            zrsh_parse::SourceEncoding::Utf8
+        )
+        .unwrap(),
+        22
+    );
+}
