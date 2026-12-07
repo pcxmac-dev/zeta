@@ -1,0 +1,8 @@
+[package]
+name = "zrsh-lex"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
