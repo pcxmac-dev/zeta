@@ -1,41 +1,61 @@
 use std::collections::BTreeMap;
 use xtask::corpus;
-use zrsh_parse::{decode_source, parse};
+use zrsh_parse::{Options, decode_source, parse, parse_with};
 
 #[test]
 fn upstream_chunks() {
-    let mut expected: BTreeMap<_, _> = include_str!("expectations.tsv")
+    let mut expected = BTreeMap::new();
+    for line in include_str!("expectations.tsv")
         .lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .map(|l| {
-            let mut fields = l.splitn(3, '\t');
-            let id = fields.next().unwrap();
-            let kind = fields.next().unwrap();
-            assert!(matches!(kind, "reject" | "xfail"));
-            assert!(!fields.next().unwrap().is_empty(), "{id} needs a reason");
-            (id, kind)
-        })
-        .collect();
+    {
+        let mut fields = line.splitn(3, '\t');
+        let id = fields.next().unwrap();
+        let kind = fields.next().unwrap();
+        assert!(matches!(kind, "reject" | "xfail" | "ignore-braces"));
+        assert!(!fields.next().unwrap().is_empty(), "{id} needs a reason");
+        assert!(expected.insert(id, kind).is_none(), "duplicate {id}");
+    }
     let chunks = corpus().unwrap();
     let mut errors = vec![];
-    let mut negatives = 0;
-    let mut xfails = 0;
+    let (mut positives, mut defaults, mut suite, mut negatives) = (0, 0, 0, 0);
     for chunk in &chunks {
         let source = decode_source(&chunk.code);
         let result = parse(&source);
-        match (expected.remove(chunk.id.as_str()), result) {
-            (Some("reject"), Err(_)) => negatives += 1,
-            (Some("xfail"), Err(_)) => xfails += 1,
-            (None, Ok(_)) => {}
-            (Some(kind), Ok(_)) => errors.push(format!("{} expected {kind}, accepted", chunk.id)),
-            (_, Err(e)) => errors.push(format!("{} at {} {}", chunk.id, e.offset, e.message)),
+        let kind = expected.remove(chunk.id.as_str());
+        if kind == Some("reject") {
+            negatives += 1;
+            if result.is_ok() {
+                errors.push(format!("{} accepted invalid syntax", chunk.id))
+            }
+            continue;
+        }
+        positives += 1;
+        defaults += usize::from(result.is_ok());
+        // Some tests deliberately set an option in a preceding *executed*
+        // chunk. Test its effect without running setup code in this process.
+        let result = if kind == Some("ignore-braces") {
+            parse_with(
+                &source,
+                Options {
+                    ignore_braces: true,
+                    ..Options::default()
+                },
+            )
+        } else {
+            result
+        };
+        match (result, kind) {
+            (Ok(_), Some("xfail")) => errors.push(format!("{} unexpectedly passed", chunk.id)),
+            (Ok(_), _) => suite += 1,
+            (Err(_), Some("xfail")) => {}
+            (Err(e), _) => errors.push(format!("{} at {} {}", chunk.id, e.offset, e.message)),
         }
     }
-    let positives = chunks.len() - negatives;
-    let passed = positives - xfails - errors.len().min(positives - xfails);
     println!(
-        "{passed}/{positives} expected-to-parse chunks accepted ({:.2}%), {negatives} expected syntax errors, {xfails} known failures",
-        100. * passed as f64 / positives as f64
+        "{defaults}/{positives} accepted with default options ({:.2}%), {suite}/{positives} with suite options ({:.2}%), {negatives} expected syntax errors",
+        100. * defaults as f64 / positives as f64,
+        100. * suite as f64 / positives as f64
     );
     assert!(expected.is_empty(), "stale expectations: {expected:?}");
     assert!(errors.is_empty(), "\n{}", errors.join("\n"));

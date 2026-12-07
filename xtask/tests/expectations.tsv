@@ -12,5 +12,5 @@ D10nofork.ztst:198	reject	Missing outer brace around capture.
 D10nofork.ztst:202	reject	Unterminated quoted capture.
 D10nofork.ztst:206	reject	Misordered quote in nested capture.
 D10nofork.ztst:210	reject	Missing brace after quoted capture.
-D10nofork.ztst:461	xfail	Requires IGNORE_BRACES set by the previous test chunk. A fresh zsh-mode parser treats the extra brace as syntax.
+D10nofork.ztst:461	ignore-braces	Requires IGNORE_BRACES set by the previous test chunk. A fresh zsh-mode parser treats the extra brace as syntax.
 E03posix.ztst:131	reject	Upstream marks this POSIX case f (expected failure). Its outer single-quoted command string lacks a closing quote.

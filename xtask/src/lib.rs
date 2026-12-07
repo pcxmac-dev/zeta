@@ -54,11 +54,7 @@ pub fn test_dir() -> PathBuf {
         return dir.into();
     }
     // The dispatch worktree sits one level below the Liminal source root.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .unwrap()
-        .join("zsh-forks/zsh/Test")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../zsh-forks/zsh/Test")
 }
 pub fn corpus() -> io::Result<Vec<Chunk>> {
     let mut files = vec![];

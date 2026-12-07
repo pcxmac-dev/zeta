@@ -40,12 +40,21 @@ fn oracle() -> io::Result<bool> {
             "native zsh probe failed; check access to zsh (WSL Ubuntu on Windows)",
         ));
     }
-    let zrsh = env::current_exe()?.with_file_name(format!("zrsh{}", env::consts::EXE_SUFFIX));
-    if !zrsh.is_file() {
-        return Err(io::Error::other(
-            "build zrsh with cargo build -p zrsh first",
-        ));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let target = root.join("target");
+    let build = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args(["build", "-p", "zrsh", "--target-dir"])
+        .arg(&target)
+        .status()?;
+    if !build.success() {
+        return Err(io::Error::other("could not build the candidate parser"));
     }
+    let zrsh = target
+        .join("debug")
+        .join(format!("zrsh{}", env::consts::EXE_SUFFIX));
     let chunks = corpus()?;
     let mut differences = 0;
     for chunk in &chunks {
@@ -58,12 +67,14 @@ fn oracle() -> io::Result<bool> {
         if a.status.code() != b.status.code() || a.stderr != b.stderr || a.stdout != b.stdout {
             differences += 1;
             println!(
-                "{}  zsh {:?} {:?}, zrsh {:?} {:?}",
+                "{}  zsh status {:?} stderr {:?} stdout {:?}, zrsh status {:?} stderr {:?} stdout {:?}",
                 chunk.id,
                 a.status.code(),
                 String::from_utf8_lossy(&a.stderr),
+                String::from_utf8_lossy(&a.stdout),
                 b.status.code(),
-                String::from_utf8_lossy(&b.stderr)
+                String::from_utf8_lossy(&b.stderr),
+                String::from_utf8_lossy(&b.stdout)
             );
         }
     }

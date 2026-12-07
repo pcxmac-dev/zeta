@@ -14,6 +14,6 @@ Build with stable Rust using `cargo build`. Run `zrsh -n FILE` or `zrsh -n -c ST
 
 `cargo test` includes an in-process syntax check over the fork's indented prep, test and clean chunks. Set `ZRSH_ZSH_TEST_DIR` to its `Test` directory outside the dispatch layout. Runtime failures still count as parseable inputs. The exceptions and reasons are in `xtask/tests/expectations.tsv`. Run `cargo test -p xtask --test corpus -- --nocapture` for counts.
 
-After building the workspace, run `cargo run -p xtask -- oracle` to compare exit status and diagnostics per chunk. The harness reads the same bytes through standard input in both shells and disables native startup files with `-f`. On Windows it uses Ubuntu in WSL. Exit statuses are 0 for agreement, 1 for differences and 2 for an unavailable oracle or other harness error.
+Run `cargo run -p xtask -- oracle` to compare exit status and diagnostics per chunk. The harness reads the same bytes through standard input in both shells and disables native startup files with `-f`. On Windows it uses Ubuntu in WSL. After probing native zsh, the harness builds the current candidate in the workspace target directory. Exit statuses are 0 for agreement, 1 for differences and 2 for an unavailable oracle or other harness error.
 
 See [the source map](docs/MAP.md) for the upstream correspondences and proposed runtime work.
