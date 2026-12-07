@@ -98,6 +98,35 @@ impl Lexer<'_> {
 }
 
 impl<'a> Lexer<'a> {
+    /// Split a DINPAR header at the two outer semicolons, skipping quoted
+    /// text and substitutions with the same rules as arithmetic scanning.
+    pub fn for_clauses(&self, token: Token<'a>) -> Result<[&'a str; 3]> {
+        let mut lexer = *self;
+        lexer.pos = token.start + 2;
+        let mut start = lexer.pos;
+        let end = token.end - 2;
+        let mut fields = Vec::with_capacity(3);
+        while lexer.pos < end {
+            let c = lexer.bump().unwrap();
+            match c {
+                ';' => {
+                    fields.push(&lexer.source[start..lexer.pos - 1]);
+                    start = lexer.pos;
+                }
+                '\\' => {
+                    lexer.bump();
+                }
+                '$' => lexer.dollar(0, false)?,
+                '(' => lexer.balanced(')', 0)?,
+                '\'' | '"' | '`' => lexer.quote(c, false, 0)?,
+                _ => {}
+            }
+        }
+        fields.push(&lexer.source[start..end]);
+        fields
+            .try_into()
+            .map_err(|_| Error::new(end, "parse error near `))'"))
+    }
     pub(super) fn word(&mut self, context: Context, start: usize) -> Result<Token<'a>> {
         let mut braces = 0usize;
         while let Some(c) = self.rest().chars().next() {

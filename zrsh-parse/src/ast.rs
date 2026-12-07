@@ -50,6 +50,33 @@ pub struct Command<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Form<'a> {
     Simple(Vec<Part<'a>>),
+    If {
+        branches: Vec<(List<'a>, List<'a>)>,
+        otherwise: Option<List<'a>>,
+    },
+    While {
+        until: bool,
+        condition: List<'a>,
+        body: List<'a>,
+    },
+    Repeat {
+        count: &'a str,
+        body: List<'a>,
+    },
+    For {
+        header: Iteration<'a>,
+        body: List<'a>,
+    },
+    Select {
+        name: &'a str,
+        words: Option<Vec<&'a str>>,
+        body: List<'a>,
+    },
+    Case {
+        subject: &'a str,
+        arms: Vec<CaseArm<'a>>,
+    },
+    Test(Condition<'a>),
     Group(List<'a>),
     Subshell(List<'a>),
     Always {
@@ -64,6 +91,42 @@ pub enum Form<'a> {
         body: List<'a>,
         arguments: Vec<&'a str>,
     },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Iteration<'a> {
+    Words {
+        names: Vec<&'a str>,
+        words: Option<Vec<&'a str>>,
+    },
+    Arithmetic([&'a str; 3]),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct CaseArm<'a> {
+    pub patterns: Vec<&'a str>,
+    pub body: List<'a>,
+    pub action: CaseAction,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaseAction {
+    Stop,
+    FallThrough,
+    Retest,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Condition<'a> {
+    Word(&'a str),
+    Prefix {
+        operator: &'a str,
+        arguments: Vec<&'a str>,
+    },
+    Binary {
+        left: &'a str,
+        operator: &'a str,
+        right: &'a str,
+    },
+    Not(Box<Self>),
+    And(Vec<Self>),
+    Or(Vec<Self>),
 }
 /// TODO(expansion): decode parameter flags and compile glob qualifiers from the raw word.
 #[derive(Debug, PartialEq, Eq)]

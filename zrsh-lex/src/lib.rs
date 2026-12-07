@@ -210,10 +210,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if s.starts_with('(')
-            && (matches!(
-                context,
-                Context::Command | Context::Condition | Context::Case
-            ) || self.options.sh_glob)
+            && (matches!(context, Context::Command | Context::Condition) || self.options.sh_glob)
         {
             return Ok(self.take(start, 1, Kind::Operator));
         }

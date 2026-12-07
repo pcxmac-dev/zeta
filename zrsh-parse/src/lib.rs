@@ -1,5 +1,7 @@
 // Follows zsh Src/parse.c; zsh's licence applies, see LICENSE.md.
 pub mod ast;
+mod compound;
+mod condition;
 use ast::*;
 use zrsh_lex::{
     Context,
@@ -213,6 +215,12 @@ impl<'a> Parser<'a> {
         }
         let t = self.peek(Command)?;
         let form = match t.raw {
+            "for" | "foreach" | "select" => self.for_loop()?,
+            "while" | "until" => self.while_loop()?,
+            "repeat" => self.repeat()?,
+            "if" => self.if_command()?,
+            "case" => self.case_command()?,
+            "[[" => self.test_command()?,
             "(" => {
                 self.pop(Command)?;
                 let list = self.list(&[")"])?;
