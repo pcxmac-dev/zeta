@@ -1,6 +1,5 @@
 use super::*;
 use std::{
-    ffi::OsStr,
     mem::{size_of, size_of_val},
     os::windows::{
         ffi::OsStrExt,
@@ -180,8 +179,8 @@ static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn spawn(
     path: &Path,
-    name: &str,
-    args: &[String],
+    name: &OsStr,
+    args: &[&OsStr],
     cwd: &Path,
     fds: &Descriptors,
 ) -> io::Result<Child> {
@@ -216,10 +215,10 @@ pub(super) fn spawn(
     }
     let path = wide(path.as_os_str())?;
     let cwd = wide(cwd.as_os_str())?;
-    let mut line = format!("\"{name}\"");
+    let mut line = format!("\"{}\"", name.to_string_lossy());
     for arg in args {
         line.push(' ');
-        line.push_str(&quote(arg));
+        line.push_str(&quote(&arg.to_string_lossy()));
     }
     let mut line = wide(OsStr::new(&line))?;
     let count = fds

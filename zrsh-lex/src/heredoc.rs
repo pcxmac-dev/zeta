@@ -129,6 +129,20 @@ fn push_char(bytes: &mut Vec<u8>, c: char, encoding: SourceEncoding) {
     }
 }
 
+/// Decode the contents between the delimiters of a parsed $'...' quote.
+pub fn dollar_quoted_bytes(contents: &str, encoding: SourceEncoding) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chars = contents.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            ansi_escape(&mut chars, &mut bytes, encoding);
+        } else {
+            push_char(&mut bytes, c, encoding);
+        }
+    }
+    bytes
+}
+
 fn ansi_escape(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     out: &mut Vec<u8>,

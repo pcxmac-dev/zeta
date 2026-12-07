@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsStr,
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -34,8 +35,8 @@ pub(crate) fn file(fds: &Descriptors, fd: i32) -> io::Result<&File> {
 }
 
 pub(crate) fn spawn(
-    name: &str,
-    args: &[String],
+    name: &OsStr,
+    args: &[&OsStr],
     cwd: &Path,
     fds: &Descriptors,
 ) -> io::Result<Child> {
@@ -44,8 +45,8 @@ pub(crate) fn spawn(
     }
     let path = Path::new(name);
     let dirs = if path.components().count() > 1
-        || name.contains('/')
-        || cfg!(windows) && name.contains('\\')
+        || name.as_encoded_bytes().contains(&b'/')
+        || cfg!(windows) && name.as_encoded_bytes().contains(&b'\\')
     {
         vec![cwd.to_owned()]
     } else {

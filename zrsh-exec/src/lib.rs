@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
     thread,
 };
-use zrsh_parse::ast::*;
+use zrsh_parse::{ParseSource, SourceEncoding, ast::*};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {
@@ -72,11 +72,12 @@ impl From<io::Error> for Fault {
 struct Shell<'a> {
     script: &'a Script<'a>,
     source: &'a str,
+    encoding: SourceEncoding,
     name: &'a str,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
-    functions: HashMap<String, &'a Command<'a>>,
-    variables: HashMap<String, String>,
+    functions: HashMap<Vec<u8>, &'a Command<'a>>,
+    variables: HashMap<String, Vec<u8>>,
     last: i32,
     pipeline: Vec<i32>,
     jump: Option<Jump>,
@@ -84,16 +85,28 @@ struct Shell<'a> {
     calls: usize,
 }
 
-pub fn execute(script: &Script<'_>, source: &str, name: &str) -> io::Result<Status> {
+pub fn execute(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+) -> io::Result<Status> {
     let cwd = env::current_dir()?;
     let fds = platform::inherited()?;
     Ok(run(script, source, name, cwd, &fds))
 }
 
-fn run(script: &Script<'_>, source: &str, name: &str, cwd: PathBuf, fds: &Descriptors) -> Status {
+fn run(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+    cwd: PathBuf,
+    fds: &Descriptors,
+) -> Status {
+    let (source, encoding) = source.source();
     let mut shell = Shell {
         script,
         source,
+        encoding,
         name,
         cwd,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
@@ -113,6 +126,9 @@ fn run(script: &Script<'_>, source: &str, name: &str, cwd: PathBuf, fds: &Descri
 }
 
 impl<'a> Shell<'a> {
+    fn literal(&self, raw: &str) -> Result<Vec<u8>> {
+        word::literal(raw, self.last, self.encoding)
+    }
     fn report(&mut self, e: Fault, fds: &Descriptors, token: Option<&str>) -> i32 {
         if let Ok(mut err) = platform::file(fds, 2) {
             let line = token
@@ -333,7 +349,7 @@ impl<'a> Shell<'a> {
             } => {
                 let words = words
                     .iter()
-                    .map(|w| word::literal(w, self.last))
+                    .map(|w| self.literal(w))
                     .collect::<Result<Vec<_>>>()?;
                 let mut code = 0;
                 for values in words.chunks(names.len()) {
@@ -349,7 +365,7 @@ impl<'a> Shell<'a> {
                 Ok(code)
             }
             Form::Case { subject, arms } => {
-                let subject = word::literal(subject, self.last)?;
+                let subject = self.literal(subject)?;
                 let mut fall_through = false;
                 let mut result = 0;
                 for arm in arms {
@@ -358,7 +374,7 @@ impl<'a> Shell<'a> {
                         if matches {
                             break;
                         }
-                        matches = word::literal(pattern, self.last)? == subject;
+                        matches = self.literal(pattern)? == subject;
                     }
                     if matches {
                         result = self.list(&arm.body, fds);
@@ -381,12 +397,12 @@ impl<'a> Shell<'a> {
                 }
                 if names.is_empty() {
                     for arg in arguments {
-                        word::literal(arg, self.last)?;
+                        self.literal(arg)?;
                     }
                     return self.call(body, fds);
                 }
                 for name in names {
-                    self.functions.insert(word::literal(name, self.last)?, cmd);
+                    self.functions.insert(self.literal(name)?, cmd);
                 }
                 Ok(0)
             }
@@ -420,7 +436,7 @@ impl<'a> Shell<'a> {
         let words = parts
             .iter()
             .map(|part| match part {
-                Part::Word(raw) => word::literal(raw, self.last),
+                Part::Word(raw) => self.literal(raw),
                 Part::Assignment { .. } => Err(Fault::unsupported("assignment")),
                 Part::Precommand(p) => Err(Fault::unsupported(format!("precommand {p}"))),
             })
@@ -442,11 +458,11 @@ impl<'a> Shell<'a> {
             io.finish()?;
             return Ok(result);
         }
-        match name.as_str() {
-            ":" | "true" => Ok(0),
-            "false" => Ok(1),
-            "echo" | "print" => {
-                let bytes = output::output(name, args)?;
+        match name.as_slice() {
+            b":" | b"true" => Ok(0),
+            b"false" => Ok(1),
+            b"echo" | b"print" => {
+                let bytes = output::output(name == b"echo", args)?;
                 if let Ok(mut out) = platform::file(fds, 1)
                     && let Err(e) = out.write_all(&bytes)
                 {
@@ -457,11 +473,15 @@ impl<'a> Shell<'a> {
                 }
                 Ok(0)
             }
-            "exit" | "return" => {
+            b"exit" | b"return" => {
+                let name = String::from_utf8_lossy(name);
                 let code = match args {
                     [] => self.last,
-                    [n] => n.parse::<i64>().map_err(|_| {
-                        Fault::unsupported(format!("{name} arithmetic argument {n}"))
+                    [n] => String::from_utf8_lossy(n).parse::<i64>().map_err(|_| {
+                        Fault::unsupported(format!(
+                            "{name} arithmetic argument {}",
+                            String::from_utf8_lossy(n)
+                        ))
                     })? as u8 as i32,
                     _ => return Err(Fault::error(format!("{name}: too many arguments"))),
                 };
@@ -472,17 +492,17 @@ impl<'a> Shell<'a> {
                 });
                 Ok(code)
             }
-            "cd" => {
+            b"cd" => {
                 let path = match args {
                     [] => env::var_os("HOME")
                         .or_else(|| env::var_os("USERPROFILE"))
                         .map(PathBuf::from)
                         .ok_or_else(|| Fault::error("cd: HOME not set"))?,
-                    [s] if s == "-" => self
+                    [s] if s == b"-" => self
                         .old_cwd
                         .clone()
                         .ok_or_else(|| Fault::error("cd: OLDPWD not set"))?,
-                    [s] => self.cwd.join(s),
+                    [s] => self.cwd.join(word::native(s)?),
                     _ => return Err(Fault::error("cd: too many arguments")),
                 };
                 let path = path
@@ -494,13 +514,19 @@ impl<'a> Shell<'a> {
                 self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
                 Ok(0)
             }
-            "jobs" | "fg" | "bg" => Err(Fault::unsupported(name)),
+            b"jobs" | b"fg" | b"bg" => Err(Fault::unsupported(String::from_utf8_lossy(name))),
             _ => {
-                let child = platform::spawn(name, args, &self.cwd, fds).map_err(|e| {
+                let native = word::native(name)?;
+                let argv = args
+                    .iter()
+                    .map(|arg| word::native(arg))
+                    .collect::<Result<Vec<_>>>()?;
+                let child = platform::spawn(native, &argv, &self.cwd, fds).map_err(|e| {
+                    let name = native.to_string_lossy();
                     let (code, message) = if e.kind() == io::ErrorKind::NotFound {
                         (127, format!("command not found: {name}"))
                     } else {
-                        (126, Fault::path(name, e).message)
+                        (126, Fault::path(&name, e).message)
                     };
                     Fault {
                         code,

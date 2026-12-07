@@ -58,6 +58,22 @@ fn native_children_preserve_argv_and_descriptor_numbers() {
 }
 
 #[test]
+fn script_literals_and_heredocs_preserve_source_bytes() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("bytes.zsh");
+    fs::write(
+        &script,
+        b"print -r -- '\xe9' $'\\xc3\\xa9'; <<'E'\n\xff\xc3\xa9\nE\n",
+    )
+    .unwrap();
+    check(
+        Command::new(SHELL).arg(script).output().unwrap(),
+        0,
+        b"\xe9 \xc3\xa9\n\xff\xc3\xa9\n",
+    );
+}
+
+#[test]
 fn external_stages_stream_to_eof_without_retaining_neighbour_handles() {
     let exe = quote(SHELL);
     let tmp = tempdir().unwrap();

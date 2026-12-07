@@ -115,6 +115,11 @@ fn literal_words_and_unsupported_expansions() {
 #[test]
 fn echo_and_print_modes() {
     expect(
+        r#"print -rl -- $'a\'b' $'\x21' {a','b}; echo -eE 'a\tb'; echo '\0101\123'; print '\101\q'"#,
+        0,
+        "a'b\n!\n{a,b}\na\tb\nA\\123\nAq\n",
+    );
+    expect(
         r#"echo -n A; echo -e 'B\tC\cignored' no; print -rl 'a\b' '' c; echo -E '\n'; echo -- -x; echo - -n"#,
         0,
         "AB\tCa\\b\n\nc\n\\n\n-- -x\n-n\n",

@@ -48,13 +48,14 @@ impl Redirections {
             };
             let file = if let Some(i) = redir.document {
                 let doc = &shell.script.documents[i];
-                let body = word::document(&doc.text, doc.quoted)?;
+                let body = word::document(&doc.text, doc.quoted, shell.encoding)?;
                 let mut file = tempfile::tempfile()?;
-                file.write_all(body.as_bytes())?;
+                file.write_all(&body)?;
                 file.rewind()?;
                 Arc::new(file)
             } else {
-                let name = word::literal(redir.target, shell.last)?;
+                let bytes = shell.literal(redir.target)?;
+                let name = String::from_utf8_lossy(&bytes);
                 match redir.operator {
                     ">&" | "<&" if name == "-" => {
                         self.fds.insert(fd, None);
@@ -76,7 +77,7 @@ impl Redirections {
                             ">>" | ">>|" | ">>!" => opts.append(true).create(true),
                             _ => opts.write(true).truncate(true).create(true),
                         };
-                        let path = shell.cwd.join(&name);
+                        let path = shell.cwd.join(word::native(&bytes)?);
                         Arc::new(opts.open(path).map_err(|e| Fault::path(&name, e))?)
                     }
                     op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),

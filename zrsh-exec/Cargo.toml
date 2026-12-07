@@ -9,6 +9,7 @@ license-file.workspace = true
 unsafe_code = "deny"
 
 [dependencies]
+zrsh-lex = { path = "../zrsh-lex" }
 zrsh-parse = { path = "../zrsh-parse" }
 tempfile = { version = "3", default-features = false }
 

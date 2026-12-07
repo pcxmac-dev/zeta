@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    ffi::{CString, OsStr},
+    ffi::CString,
     mem::MaybeUninit,
     os::unix::{
         ffi::OsStrExt,
@@ -82,8 +82,8 @@ impl Drop for Attributes {
 
 pub(super) fn spawn(
     path: &Path,
-    name: &str,
-    args: &[String],
+    name: &OsStr,
+    args: &[&OsStr],
     cwd: &Path,
     fds: &Descriptors,
 ) -> io::Result<Child> {
@@ -101,8 +101,8 @@ pub(super) fn spawn(
     environment.push(cstr(&pwd)?);
     let cwd = cstr(cwd.as_os_str())?;
     let argv = std::iter::once(name)
-        .chain(args.iter().map(String::as_str))
-        .map(CString::new)
+        .chain(args.iter().copied())
+        .map(cstr)
         .collect::<Result<Vec<_>, _>>()?;
     let pointers = |strings: &[CString]| {
         strings
