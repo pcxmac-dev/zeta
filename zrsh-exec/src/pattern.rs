@@ -16,6 +16,7 @@ enum Case {
 pub(super) struct Flags {
     case: Case,
     capture: bool,
+    whole_match: bool,
     approximate: bool,
 }
 impl Flags {
@@ -58,6 +59,7 @@ enum Atom {
 }
 enum Node {
     Atom(Atom, Flags),
+    Anchor(bool),
     DecimalRange(u64, Option<u64>),
     Star,
     Sequence(Vec<Node>),
@@ -151,6 +153,10 @@ impl Parser {
                             'I' => flags.case = Case::Exact,
                             'b' => flags.capture = true,
                             'B' => flags.capture = false,
+                            's' => seq.push(Node::Anchor(false)),
+                            'e' => seq.push(Node::Anchor(true)),
+                            'm' => flags.whole_match = true,
+                            'M' => flags.whole_match = false,
                             'a' if self.eat('1') => flags.approximate = true,
                             'a' if self.eat('0') => flags.approximate = false,
                             _ => return None,
@@ -379,6 +385,10 @@ impl Node {
                 }
                 out
             }
+            Self::Anchor(end) => (s.pos == if *end { input.len() } else { 0 })
+                .then_some(s)
+                .into_iter()
+                .collect(),
             Self::Star => (s.pos..=input.len()).rev().map(|pos| s.at(pos)).collect(),
             Self::Sequence(seq) => {
                 let mut states = vec![s];
@@ -602,6 +612,19 @@ impl Shell<'_> {
         let Some(state) = pat.matched(&input.chars, start, end, false, false) else {
             return Ok(None);
         };
+        if pat.flags.whole_match {
+            let base = usize::from(!self.options.contains("ksharrays"));
+            for (name, value) in [
+                ("MATCH", input.slice(start..state.pos).to_vec()),
+                ("MBEGIN", (start + base).to_string().into_bytes()),
+                (
+                    "MEND",
+                    ((state.pos + base) as isize - 1).to_string().into_bytes(),
+                ),
+            ] {
+                self.assign(name, Data::Scalar(value), false, fds)?;
+            }
+        }
         if !state.groups.is_empty() {
             let mut matches = vec![];
             let mut begins = vec![];

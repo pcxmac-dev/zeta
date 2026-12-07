@@ -362,3 +362,149 @@ creating keymaps from existing keymaps
 deleting keymaps
 in multibyte mode all bytes with bit 7 set start self-insert
 delete all keymaps after expanding keymapnamtab
+
+[V01zmodload.ztst]
+Test reloading an already-loaded module
+Add/remove autoloaded builtin
+Add/remove autoloaded condition
+Add/remove autoloaded parameter
+Add/remove autoloaded math function
+
+[V03mathfunc.ztst]
+Basic operation with atan
+atan with two arguments
+
+[V04features.ztst]
+Enabling features
+Disabling features
+Testing existing features
+Testing features are in given state (on feature is on)
+Testing features are in given state (on feature is not off
+Testing features are in given state (off feature is not on)
+Testing features are in given state (off feature is off
+Testing non-existent features
+Testing features via array parameter
+Module unloaded
+Module doesn't exist when unloaded
+Module doesn't have features when unloaded
+Successfully unloaded a module despite a parameter being hidden
+Loading modules with no features
+
+[V05styles.ztst]
+zstyle -d restores a pristine state
+defining styles
+patterns of equal weight are used in order of definition
+the example in the documentation remains correct
+
+[V09datetime.ztst]
+basic format specifiers
+zsh extensions
+optional nanoseconds
+empty epochtime not allowed
+empty nanoseconds not allowed
+too-large nanoseconds not allowed
+negative nanoseconds not allowed
+
+[V02zregexparse.ztst]
+empty
+element
+closure
+concatenation
+alternation 1
+alternation 2
+grouping
+alternation, grouping and closure
+lookahead 1
+lookahead 2
+pattern, lookahead, guard and completion action
+guard failure
+action
+aaa
+aaa /a/
+aaa 2*/a/
+aaa 3*/a/
+aaa 4*/a/
+aaa 5*/a/
+aaa /aaa/
+aaa /aaa/ /a/
+aaa /aaa/ #
+aaa /aaa/ # #
+aaa ( /a/ )
+aaa ( /a/ ) #
+aaa /a/ /b/
+a /a/ '{A}'
+a /b/ '{A}'
+a /b/ ':A' '{B}'
+ab /a/ '{A}'
+ab /a/ '{A}' /b/ '{B}'
+ab /a/ ':A' '{B}' /b/ ':C' '{D}'
+abc /a/ '{A}' /b/ '{B}' /c/ '{C}'
+abz /a/ '{A}' /b/ '{B}' /c/ '{C}'
+azz /a/ '{A}' /b/ '{B}' /c/ '{C}'
+aba '{A}' /a/ '{B}' /b/ '{C}' /c/ '{D}'
+a /a/ '{M1}'
+aaa /a/ '{A}' //
+aaa /a/ '{M1}' // '{A}'
+abcdef /a/ '{M1}' /b/ '{M1}' /c/ '{M1}' // '{A}'
+abcdef /a/ '{A}' /b/ '{B}' /c/ '{C}' // '{D}'
+a /a/ {A} /b/ {B}
+abcdef /a/ -Ga {Aa} /b/ -Gb {Aa} /c/ -Gc {Ac} //
+abcdef /a/ -Ga {Aa} /b/ -Gb {Ab} /c/ -Gc {Ac} /[]/ :F
+abcdef /a/ -Ga {Aa} /b/ -Gb {Ab} /c/ -Gc {Ac} ( /[]/ :F1 | /z/ :F2 )
+a /[]/ :A
+"\0" /\0/ {A}
+"\0" /\0/ {A} / / {B}
+abcdef ( /?/ {M1} ) #
+abcdef ( /c?|?/ {M1} ) #
+abcacdef ( /a/ {M1} | /b/ {M1} | /c/ {M1} ) #
+abcdef ( /a/ :A | /b/ :B | /c/ :C ) #
+abcdef ( /a/ :A {M1} | /b/ :B {M1} | /c/ :C {M1} ) #
+"com\0xx" /W/ ( /W/ :A /W/ :B ) #
+"com\0xx\0yy" /W/ ( /W/ :A /W/ :B ) #
+"com\0xx\0yy\0zz" /W/ ( /W/ :A /W/ :B ) #
+abcdez /abc/ :A /def/ :B
+abcdez /abc/+ :A /def/ :B
+abcdez /abc/+ :A // /def/ :B
+abcdez /abc/+ :A //- /def/ :B
+"ZZZZ\0abcdef" /ZZZZ\0/ /abc/+ :A /dee/ :B
+
+[V12zparseopts.ztst]
+zparseopts -a
+zparseopts -D
+zparseopts -E
+zparseopts -D -E
+
+[V13zformat.ztst]
+basic zformat test
+basic conditionals test
+nested conditionals test
+conditionals with empty and missing values
+minimum and maximum widths
+basic -a test
+one of -f -F -a required
+duplicate -f -F -a ignored
+more than one of -f -F -a not allowed
+-f and -F: param and format string required
+-a: param and separator required
+-a with empty separator
+sequence with no matching spec falls through
+impossible spec in format string
+%% and %) in format string
+more literal % in format string
+spec with invalid char
+weird spec char
+%( at end of format string
+incomplete ternary expression
+ternary expression with impossible spec char
+ternary expression with alternate delimiters
+ternary expression returning matching spec
+ternary expression returning non-matching spec
+ternary expression returning impossible spec
+ternary expression returning literal % or )
+-a + -qQ not allowed
+more than one of -qQ not allowed
+spec quoting indicators, -Q vs -q
+-q with ternary expression
+-q: min-width specifier ignores extra %s
+-q: max-width specifier ignores extra %s
+-q: ternary width test ignores extra %s

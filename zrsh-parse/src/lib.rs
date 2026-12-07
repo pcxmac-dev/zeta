@@ -11,7 +11,7 @@ use zrsh_lex::{
     heredoc::HereDoc,
 };
 pub use zrsh_lex::{
-    DecodedSource, Error, Options, ParseSource, Result, SourceEncoding, decode_source,
+    DecodedSource, Error, Options, ParseSource, Result, SourceEncoding, decode_source, read_script,
 };
 
 pub fn parse(source: &(impl ParseSource + ?Sized)) -> Result<Script<'_>> {

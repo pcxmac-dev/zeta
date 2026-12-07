@@ -58,6 +58,9 @@ pub(crate) struct Parameter {
     pub exported: bool,
     pub readonly: bool,
     pub case: Option<bool>,
+    pub tied_to: Option<(String, u8)>,
+    pub unique: bool,
+    pub hide_special: bool,
 }
 
 fn integer_text(value: i64, base: u32) -> String {
@@ -107,13 +110,24 @@ pub(crate) fn identifier(name: &str) -> bool {
 
 impl Shell<'_> {
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
-        if let Some(editor) = &self.editor {
+        if let Some(editor) = &self.editor
+            && !self.variables.get(name).is_some_and(|p| p.hide_special)
+        {
             if let Some(p) = editor.parameter(name) {
                 return Some(p.data);
             }
             if name == "NUMERIC" {
                 return None;
             }
+        }
+        if name == "fpath" {
+            return Some(self.current("fpath").data);
+        }
+        if !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+            && let Some(value) = self.module_parameter(name)
+        {
+            return Some(value);
         }
         let scalar = match name {
             "?" | "status" => self.last.to_string(),
@@ -158,6 +172,8 @@ impl Shell<'_> {
             {
                 (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
             }
+            "OPTIND" if !self.variables.contains_key(name) => "1".into(),
+            "ZSH_VERSION" => "5.9.999.3-test".into(),
             "LINENO" => self.line.to_string(),
             "KEYTIMEOUT" | "WORDCHARS" | "PS1" | "PS2" | "RPS1"
                 if self.options.contains("interactive")
@@ -211,8 +227,14 @@ impl Shell<'_> {
 
     pub fn snapshot(&self, name: &str) -> Saved {
         Saved {
-            parameter: self.variables.get(name).cloned(),
-            environment: self.environment.get(name).map(OsString::from),
+            parameter: self
+                .variables
+                .get(if name == "fpath" { "FPATH" } else { name })
+                .cloned(),
+            environment: self
+                .environment
+                .get(if name == "fpath" { "FPATH" } else { name })
+                .map(OsString::from),
             special: match name {
                 "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
                 "RANDOM" => Some(Special::Random(self.random)),
@@ -223,7 +245,10 @@ impl Shell<'_> {
         }
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
-        for (name, entry) in saved {
+        for (mut name, entry) in saved {
+            if name == "fpath" {
+                name = "FPATH".into();
+            }
             match entry.special {
                 Some(Special::Seconds(start, offset)) => {
                     self.seconds = start;
@@ -247,13 +272,42 @@ impl Shell<'_> {
         }
     }
 
-    pub fn store_param(&mut self, name: &str, param: Parameter) -> Result<()> {
+    pub fn store_param(&mut self, name: &str, mut param: Parameter) -> Result<()> {
         let state = &mut self.state;
-        if let Some(editor) = &mut state.editor
+        if !param.hide_special
+            && let Some(editor) = &mut state.editor
             && let Some(result) = editor.set(name, &param.data, &state.history)
         {
             return result;
         }
+        if name == "fpath" {
+            let components = param.data.fields();
+            let paths: Result<Vec<_>> = components.iter().map(|s| word::native(s)).collect();
+            let joined = env::join_paths(paths?).map_err(|e| Fault::error(e.to_string()))?;
+            let mut upper = self.current("FPATH");
+            upper.data = Data::Scalar(joined.as_encoded_bytes().into());
+            return self.store_param("FPATH", upper);
+        }
+        if param.unique
+            && let Data::Array(vals) = &mut param.data
+        {
+            let mut seen = HashSet::new();
+            vals.retain(|v| seen.insert(v.clone()));
+        }
+        if let Some((peer, sep)) = &param.tied_to {
+            let mut other = self.current(peer);
+            other.data = match &param.data {
+                Data::Scalar(v) => Data::Array(v.split(|c| c == sep).map(<[u8]>::to_vec).collect()),
+                Data::Array(v) => Data::Scalar(v.join(sep)),
+                _ => return Err(Fault::error("invalid tied parameter type")),
+            };
+            if other.tied_to.as_ref().is_some_and(|(n, _)| n == name) {
+                self.store_single(peer, other)?;
+            }
+        }
+        self.store_single(name, param)
+    }
+    fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
         if param.exported && matches!(param.data, Data::Scalar(_)) {
             let bytes = param.data.clone().scalar();
             if bytes.contains(&0) {
@@ -267,7 +321,9 @@ impl Shell<'_> {
         Ok(())
     }
     pub fn current(&self, name: &str) -> Parameter {
-        if let Some(editor) = &self.editor {
+        if let Some(editor) = &self.editor
+            && !self.variables.get(name).is_some_and(|p| p.hide_special)
+        {
             if let Some(p) = editor.parameter(name) {
                 return p;
             }
@@ -277,6 +333,21 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
+        }
+        if name == "fpath" {
+            let mut p = self.current("FPATH");
+            let value = p.data.scalar();
+            p.data = Data::Array(if value.is_empty() {
+                vec![]
+            } else {
+                word::native(&value)
+                    .ok()
+                    .into_iter()
+                    .flat_map(env::split_paths)
+                    .map(|p| p.as_os_str().as_encoded_bytes().into())
+                    .collect()
+            });
+            return p;
         }
         self.variables.get(name).cloned().unwrap_or_else(|| {
             let env = self.environment.get(name);
@@ -535,13 +606,39 @@ impl Shell<'_> {
             let (flag, sub) = flags
                 .split_once(')')
                 .ok_or_else(|| Fault::error("invalid subscript flags"))?;
-            if !matches!(flag, "r" | "i" | "R" | "I") {
+            let flag = if flag == "e" { "" } else { flag };
+            if !flag.is_empty()
+                && !flag.starts_with("ib:")
+                && !matches!(flag, "r" | "i" | "R" | "I" | "k" | "K")
+            {
                 return Err(Fault::error("invalid subscript flags"));
             }
             (flag, sub)
         } else {
             ("", sub)
         };
+        let (flag, from) =
+            if let Some(n) = flag.strip_prefix("ib:").and_then(|s| s.strip_suffix(':')) {
+                ("i", self.math(n)?.integer().max(1) as usize - 1)
+            } else {
+                (flag, 0)
+            };
+        if flag.is_empty()
+            && let Some((left, right)) = sub.split_once(",(")
+        {
+            let (f, pat) = right
+                .split_once(')')
+                .ok_or_else(|| Fault::error("invalid subscript"))?;
+            let index = self
+                .subscript(data.clone(), &format!("({f}){pat}"), fds)?
+                .unwrap_or_default()
+                .scalar();
+            return self.subscript(
+                data,
+                &format!("{left},{}", String::from_utf8_lossy(&index)),
+                fds,
+            );
+        }
         if !flag.is_empty()
             && let Some((left, right)) = sub.split_once(",(")
         {
@@ -580,6 +677,18 @@ impl Shell<'_> {
         if let Data::Association(map) = data {
             if flag.is_empty() {
                 return Ok(map.get(&key).cloned().map(Data::Scalar));
+            }
+            if matches!(flag, "k" | "K") {
+                let mut selected = BTreeMap::new();
+                for (k, v) in map {
+                    if self.compile_pattern(&k)?.matches(&key) {
+                        selected.insert(k, v);
+                        if flag == "k" {
+                            break;
+                        }
+                    }
+                }
+                return Ok(Some(Data::Association(selected)));
             }
             let pattern = self.compile_pattern(&key)?;
             if flag.eq_ignore_ascii_case("r") {
@@ -624,7 +733,7 @@ impl Shell<'_> {
                     pattern.matches(&fields[i])
                 }
             };
-            let range = 0..fields.len();
+            let range = from..fields.len();
             let found = if matches!(flag, "I" | "R") {
                 range.rev().find(|&i| test(i))
             } else {

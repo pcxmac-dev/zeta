@@ -32,6 +32,9 @@ struct Qualifiers {
     null: bool,
     dots: bool,
     by_time: bool,
+    mark_dirs: bool,
+    follow_links: bool,
+    alternatives: Vec<Qualifiers>,
     larger: Option<u64>,
     index: Option<isize>,
     modifiers: Vec<u8>,
@@ -52,7 +55,7 @@ fn unquote(s: &[u8]) -> Vec<u8> {
 
 // Only a final, unescaped parenthesis pair without alternation or nested
 // groups is a bare qualifier. Slash inside the pair is a file-type test.
-fn qualifier_start(s: &[u8]) -> Option<usize> {
+fn qualifier_start(s: &[u8], bare: bool, extended: bool) -> Option<usize> {
     let mut open = None;
     let mut escaped = false;
     for (i, &b) in s.iter().enumerate() {
@@ -64,7 +67,11 @@ fn qualifier_start(s: &[u8]) -> Option<usize> {
             b'\\' => escaped = true,
             b'(' => open = Some(i),
             b'|' => open = None,
-            b')' if i + 1 == s.len() => return open.filter(|&j| j > 0 && s[j + 1] != b'#'),
+            b')' if i + 1 == s.len() => {
+                return open.filter(|&j| {
+                    j > 0 && (bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q"))
+                });
+            }
             b')' => open = None,
             _ => {}
         }
@@ -74,10 +81,26 @@ fn qualifier_start(s: &[u8]) -> Option<usize> {
 impl Qualifiers {
     fn parse(mut s: &[u8]) -> Result<Self> {
         let mut q = Self::default();
+        if s.contains(&b',') {
+            for group in s.split(|c| *c == b',') {
+                let group = Self::parse(group)?;
+                q.null |= group.null;
+                q.dots |= group.dots;
+                q.mark_dirs |= group.mark_dirs;
+                q.alternatives.push(group);
+            }
+            return Ok(q);
+        }
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
                 b'.' | b'/' | b'@' | b'*' => q.types.push(b),
+                b'-' => q.follow_links = !q.follow_links,
+                b'M' => q.mark_dirs = true,
+                b'^' if s.starts_with(b"M") => {
+                    q.mark_dirs = false;
+                    s = &s[1..];
+                }
                 b'N' => q.null = true,
                 b'D' => q.dots = true,
                 b'o' if s.starts_with(b"n") || s.starts_with(b"m") => {
@@ -121,7 +144,23 @@ impl Qualifiers {
         }
         Ok(q)
     }
-    fn accepts(&self, _path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> bool {
+    fn accepts(&self, path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> bool {
+        if !self.alternatives.is_empty() {
+            return self
+                .alternatives
+                .iter()
+                .any(|q| q.accepts(path, meta, _shell));
+        }
+        let followed;
+        let meta = if self.follow_links && meta.is_symlink() {
+            let Ok(target) = fs::metadata(path) else {
+                return false;
+            };
+            followed = target;
+            &followed
+        } else {
+            meta
+        };
         self.larger.is_none_or(|n| meta.len() > n)
             && self.types.iter().all(|b| match b {
                 b'.' => meta.is_file(),
@@ -135,7 +174,7 @@ impl Qualifiers {
                     }
                     #[cfg(windows)]
                     {
-                        meta.is_file() && super::platform::executable(_path, &_shell.environment)
+                        meta.is_file() && super::platform::executable(path, &_shell.environment)
                     }
                 }
                 _ => false,
@@ -268,18 +307,15 @@ impl Shell<'_> {
         out: &mut Vec<Vec<u8>>,
     ) -> Result<()> {
         let ext = self.options.contains("extendedglob");
-        let start = self
-            .options
-            .contains("bareglobqual")
-            .then(|| qualifier_start(&source))
-            .flatten();
+        let start = qualifier_start(&source, self.options.contains("bareglobqual"), ext);
         if start.is_none() && !magic(&source, ext) {
             out.push(bytes);
             return Ok(());
         }
         let mut source = source.as_slice();
         let mut q = if let Some(start) = start {
-            let q = Qualifiers::parse(&unquote(&source[start + 1..source.len() - 1]))?;
+            let spec = &source[start + 1..source.len() - 1];
+            let q = Qualifiers::parse(&unquote(spec.strip_prefix(b"#q").unwrap_or(spec)))?;
             source = &source[..start];
             q
         } else {
@@ -396,7 +432,7 @@ impl Shell<'_> {
                 if trailing && !here.path.is_dir() || !q.accepts(&here.path, &meta, self) {
                     continue;
                 }
-                if trailing && !here.name.ends_with(b"/") {
+                if (trailing || q.mark_dirs && here.path.is_dir()) && !here.name.ends_with(b"/") {
                     if here.name.is_empty() {
                         here.name.push(b'.');
                     }

@@ -25,6 +25,7 @@ pub(crate) type Connected = BTreeMap<i32, Direction>;
 pub(crate) struct Redirections {
     pub fds: Descriptors,
     connected: Connected,
+    pub changed: std::collections::BTreeSet<i32>,
     workers: Vec<thread::JoinHandle<io::Result<()>>>,
 }
 impl Redirections {
@@ -32,6 +33,7 @@ impl Redirections {
         Self {
             fds,
             connected,
+            changed: Default::default(),
             workers: Vec::new(),
         }
     }
@@ -46,6 +48,8 @@ impl Redirections {
                     .ok_or_else(|| Fault::unsupported(format!("descriptor {s}")))?,
                 None => i32::from(!input),
             };
+            self.changed.insert(fd);
+            let mut both = matches!(redir.operator, "&>" | "&>>");
             let file = if let Some(i) = redir.document {
                 let doc = &shell.script.documents[i];
                 let body = if doc.quoted {
@@ -114,12 +118,13 @@ impl Redirections {
                             .and_then(Clone::clone)
                             .ok_or_else(|| Fault::error(format!("bad file descriptor: {name}")))?
                     }
-                    "<" | "<>" | ">" | ">|" | ">!" | ">>" | ">>|" | ">>!" => {
+                    "<" | "<>" | ">" | ">|" | ">!" | ">>" | ">>|" | ">>!" | "&>" | "&>>" | ">&" => {
+                        both |= redir.operator == ">&";
                         let mut opts = OpenOptions::new();
                         match redir.operator {
                             "<" => opts.read(true),
                             "<>" => opts.read(true).write(true).create(true),
-                            ">>" | ">>|" | ">>!" => opts.append(true).create(true),
+                            "&>>" | ">>" | ">>|" | ">>!" => opts.append(true).create(true),
                             _ => opts.write(true).truncate(true).create(true),
                         };
                         #[cfg(windows)]
@@ -137,6 +142,10 @@ impl Redirections {
             };
             if !shell.options.contains("multios") {
                 self.connected.remove(&fd);
+            }
+            if both {
+                self.changed.insert(2);
+                self.connect(2, file.clone(), Direction::Output)?;
             }
             self.connect(
                 fd,
@@ -196,6 +205,9 @@ impl Redirections {
             self.fds.insert(fd, Some(file));
         }
         Ok(())
+    }
+    pub fn has_relays(&self) -> bool {
+        !self.workers.is_empty()
     }
     pub fn finish(self) -> io::Result<()> {
         drop(self.fds);

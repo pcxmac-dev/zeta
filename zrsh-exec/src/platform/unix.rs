@@ -9,6 +9,66 @@ use std::{
     ptr,
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) fn locale_info(env: &Environment) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut result = BTreeMap::new();
+    for (category, mask, items) in [
+        (
+            "LC_CTYPE",
+            libc::LC_CTYPE_MASK,
+            &[("CODESET", libc::CODESET)][..],
+        ),
+        (
+            "LC_TIME",
+            libc::LC_TIME_MASK,
+            &[
+                ("D_FMT", libc::D_FMT),
+                ("T_FMT", libc::T_FMT),
+                ("D_T_FMT", libc::D_T_FMT),
+                ("AM_STR", libc::AM_STR),
+                ("PM_STR", libc::PM_STR),
+            ][..],
+        ),
+        (
+            "LC_NUMERIC",
+            libc::LC_NUMERIC_MASK,
+            &[("RADIXCHAR", libc::RADIXCHAR), ("THOUSEP", libc::THOUSEP)][..],
+        ),
+        (
+            "LC_MESSAGES",
+            libc::LC_MESSAGES_MASK,
+            &[("YESEXPR", libc::YESEXPR), ("NOEXPR", libc::NOEXPR)][..],
+        ),
+    ] {
+        let name = ["LC_ALL", category, "LANG"]
+            .into_iter()
+            .find_map(|key| env.get(key).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| OsStr::new("C"));
+        let Ok(name) = CString::new(name.as_bytes()) else {
+            continue;
+        };
+        // SAFETY: this locale belongs to this call. Copy every returned C string
+        // before freeing it. No process-wide locale is changed.
+        unsafe {
+            let locale = libc::newlocale(mask, name.as_ptr(), ptr::null_mut());
+            if locale.is_null() {
+                continue;
+            }
+            for &(name, item) in items {
+                let value = libc::nl_langinfo_l(item, locale);
+                if !value.is_null() {
+                    result.insert(
+                        name.as_bytes().to_vec(),
+                        std::ffi::CStr::from_ptr(value).to_bytes().to_vec(),
+                    );
+                }
+            }
+            libc::freelocale(locale);
+        }
+    }
+    result
+}
+
 pub(super) fn inherited() -> io::Result<Descriptors> {
     let mut table = Descriptors::new();
     // Linux exposes inherited shell descriptors as well as standard streams.

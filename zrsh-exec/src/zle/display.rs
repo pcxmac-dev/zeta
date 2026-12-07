@@ -264,6 +264,57 @@ impl Layout {
         }
     }
 }
+struct Region {
+    range: std::ops::Range<usize>,
+    sgr: String,
+}
+impl Region {
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let mut words = std::str::from_utf8(raw).ok()?.split_ascii_whitespace();
+        let start = words.next()?.parse().ok()?;
+        let end = words.next()?.parse().ok()?;
+        let mut codes = vec![];
+        for attr in words.next()?.split(',').filter(|a| !a.is_empty()) {
+            let code = match attr {
+                "none" => "0".into(),
+                "bold" => "1".into(),
+                "faint" => "2".into(),
+                "italic" => "3".into(),
+                "underline" => "4".into(),
+                "standout" | "reverse" => "7".into(),
+                _ => {
+                    let (kind, color) = attr.split_once('=')?;
+                    let (base, ext) = match kind {
+                        "fg" => (30, 38),
+                        "bg" => (40, 48),
+                        _ => return None,
+                    };
+                    if let Some(idx) = [
+                        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+                    ]
+                    .iter()
+                    .position(|n| *n == color)
+                    {
+                        (idx + base).to_string()
+                    } else if let Some(hex) = color.strip_prefix('#') {
+                        if hex.len() != 6 {
+                            return None;
+                        }
+                        let rgb = u32::from_str_radix(hex, 16).ok()?;
+                        format!("{ext};2;{};{};{}", rgb >> 16, (rgb >> 8) & 255, rgb & 255)
+                    } else {
+                        format!("{ext};5;{}", color.parse::<u8>().ok()?)
+                    }
+                }
+            };
+            codes.push(code);
+        }
+        Some(Self {
+            range: start..end,
+            sgr: format!("\x1b[{}m", codes.join(";")),
+        })
+    }
+}
 impl Frame {
     fn build(
         left: &str,
@@ -272,6 +323,7 @@ impl Frame {
         cursor: usize,
         status: &str,
         (width, height): (usize, usize),
+        regions: &[Region],
     ) -> Self {
         let width = width.max(1);
         let mut grid = Layout::new(width);
@@ -281,7 +333,19 @@ impl Frame {
             if i == cursor {
                 pos = grid.pos();
             }
+            let highlighted = regions.iter().rev().find(|r| r.range.contains(&i));
+            let row = grid.rows.len() - 1;
+            let offset = grid.rows[row].len();
             grid.glyph(*c);
+            if let Some(region) = highlighted {
+                for (j, line) in grid.rows[row..].iter_mut().enumerate() {
+                    let begin = if j == 0 { offset } else { 0 };
+                    if line.len() > begin {
+                        line.insert_str(begin, &region.sgr);
+                        line.push_str("\x1b[0m");
+                    }
+                }
+            }
         }
         if cursor >= buf.len() {
             pos = grid.pos();
@@ -322,9 +386,16 @@ impl Frame {
 #[derive(Default)]
 pub(super) struct Display {
     last: Frame,
+    regions: Vec<Region>,
     pub(super) at: (usize, usize),
 }
 impl Display {
+    pub fn set_regions(&mut self, regions: &[Vec<u8>]) {
+        self.regions = regions
+            .iter()
+            .filter_map(|raw| Region::parse(raw))
+            .collect();
+    }
     fn go(&mut self, out: &mut String, (row, col): (usize, usize)) {
         let (r, c) = self.at;
         if r != row {
@@ -352,7 +423,15 @@ impl Display {
         cursor: usize,
         status: &str,
     ) -> io::Result<()> {
-        let next = Frame::build(left, right, buf, cursor, status, term.size()?);
+        let next = Frame::build(
+            left,
+            right,
+            buf,
+            cursor,
+            status,
+            term.size()?,
+            &self.regions,
+        );
         let mut out = String::new();
         for i in 0..self.last.rows.len().max(next.rows.len()) {
             let new = next.rows.get(i);

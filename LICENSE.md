@@ -171,3 +171,159 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
+
+### Src/module.c
+
+~~~
+Copyright (c) 1996-1997 Zoltán Hidvégi
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Zoltán Hidvégi or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Zoltán Hidvégi and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Zoltán Hidvégi and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Zoltán Hidvégi and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+~~~
+
+### Src/Zle/complete.c
+
+~~~
+Copyright (c) 1999 Sven Wischnowsky
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Sven Wischnowsky or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Sven Wischnowsky and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Sven Wischnowsky and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Sven Wischnowsky and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+~~~
+
+### Src/Modules/system.c
+
+~~~
+Copyright (c) 1998-2003 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development
+Group be liable to any party for direct, indirect, special, incidental,
+or consequential damages arising out of the use of this software and
+its documentation, even if Peter Stephenson, and the Zsh
+Development Group have been advised of the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically
+disclaim any warranties, including, but not limited to, the implied
+warranties of merchantability and fitness for a particular purpose.  The
+software provided hereunder is on an "as is" basis, and Peter Stephenson
+and the Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+~~~
+
+### Src/Modules/mathfunc.c
+
+~~~
+Copyright (c) 1999 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Peter Stephenson and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Peter Stephenson and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+~~~
+
+### Src/Modules/datetime.c and Src/Modules/langinfo.c
+
+~~~
+Copyright (c) 2002 Peter Stephenson, Clint Adams
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson, Clint Adams or the Zsh Development Group
+be liable to any party for direct, indirect, special, incidental, or
+consequential damages arising out of the use of this software and its
+documentation, even if Peter Stephenson, Clint Adams and the Zsh
+Development Group have been advised of the possibility of such damage.
+
+Peter Stephenson, Clint Adams and the Zsh Development Group specifically
+disclaim any warranties, including, but not limited to, the implied
+warranties of merchantability and fitness for a particular purpose.
+The software provided hereunder is on an "as is" basis, and Peter
+Stephenson, Clint Adams and the Zsh Development Group have no obligation
+to provide maintenance, support, updates, enhancements, or modifications.
+~~~
+
+### Src/Modules/terminfo.c
+
+~~~
+Copyright (c) 2000 Sven Wishnowsky, Clint Adams
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Sven Wishnowsky, Clint Adams or the Zsh Development Group
+be liable to any party for direct, indirect, special, incidental, or
+consequential damages arising out of the use of this software and its
+documentation, even if Sven Wishnowsky, Clint Adams and the Zsh
+Development Group have been advised of the possibility of such damage.
+
+Sven Wishnowsky, Clint Adams and the Zsh Development Group specifically
+disclaim any warranties, including, but not limited to, the implied
+warranties of merchantability and fitness for a particular purpose.
+The software provided hereunder is on an "as is" basis, and Sven
+Wishnowsky, Clint Adams and the Zsh Development Group have no obligation
+to provide maintenance, support, updates, enhancements, or modifications.
+~~~

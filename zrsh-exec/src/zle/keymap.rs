@@ -32,6 +32,9 @@ impl Default for Keymaps {
     }
 }
 impl Keymaps {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.keys().map(String::as_str)
+    }
     fn defaults() -> Self {
         let mut km = Self {
             names: BTreeMap::new(),

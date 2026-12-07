@@ -336,6 +336,26 @@ impl Shell<'_> {
         result
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
+        let fields = self.word_fields(raw, fds, mode, 0)?;
+        if mode == Mode::Pattern {
+            return Ok(fields);
+        }
+        let mut out = vec![];
+        for field in fields {
+            field.expand(self, &mut out)?;
+        }
+        Ok(out)
+    }
+    fn word_fields(
+        &mut self,
+        raw: &str,
+        fds: &Descriptors,
+        mode: Mode,
+        depth: usize,
+    ) -> Result<Vec<Field>> {
+        if depth >= 64 {
+            return Err(Fault::error("array expansion nested too deeply"));
+        }
         let single = matches!(mode, Mode::Scalar | Mode::Pattern);
         #[cfg(windows)]
         let native_path = mode == Mode::Argument
@@ -405,6 +425,7 @@ impl Shell<'_> {
                 continue;
             }
             let quoted = quote.is_some() || single;
+            let mut cross = false;
             let mut glob_subst = quote.is_none() && self.options.contains("globsubst");
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
@@ -447,7 +468,7 @@ impl Shell<'_> {
                 }
             } else if c == '$'
                 && (tail.starts_with('{')
-                    || tail.starts_with('~')
+                    || tail.starts_with(['~', '^'])
                     || name_len(tail) > 0
                     || tail.starts_with('+'))
             {
@@ -456,7 +477,10 @@ impl Shell<'_> {
                     let n = balanced(tail, '{', '}')?;
                     (&tail[1..n - 1], n)
                 } else {
-                    let prefix = usize::from(tail.starts_with('~'))
+                    let prefix = tail
+                        .bytes()
+                        .take_while(|c| matches!(c, b'~' | b'^'))
+                        .count()
                         + usize::from(
                             (tail.starts_with('#') || tail.starts_with('+'))
                                 && name_len(&tail[1..]) > 0,
@@ -468,15 +492,32 @@ impl Shell<'_> {
                     (&tail[..n], n)
                 };
                 i += n;
+                let expr = if let Some(name) = expr.strip_prefix('^') {
+                    cross = quote.is_none() && mode == Mode::Argument;
+                    name
+                } else {
+                    expr
+                };
                 let expr = if let Some(name) = expr.strip_prefix('~') {
                     glob_subst = quote.is_none();
                     name
                 } else {
                     expr
                 };
+                if expr.starts_with('(')
+                    && expr
+                        .split_once(')')
+                        .is_some_and(|(_, tail)| tail.starts_with('~'))
+                {
+                    glob_subst = quote.is_none();
+                }
                 self.parameter(expr, quoted, fds)?.fields()
             } else {
-                if quote.is_none() && matches!(c, '=' | '<' | '>') && tail.starts_with('(') {
+                if quote.is_none()
+                    && (matches!(c, '<' | '>') || c == '=' && i == 1)
+                    && mode != Mode::Pattern
+                    && tail.starts_with('(')
+                {
                     return Err(Fault::unsupported("process substitution"));
                 }
                 if quote.is_none()
@@ -493,6 +534,33 @@ impl Shell<'_> {
             };
             if !quoted {
                 values.retain(|s| !s.is_empty());
+            }
+            if cross {
+                let prefix = fields.pop().unwrap();
+                let tails = self.word_fields(&raw[i..], fds, mode, depth + 1)?;
+                if values.len().saturating_mul(tails.len()) > 100_000 {
+                    return Err(Fault::error("array expansion too large"));
+                }
+                for value in values {
+                    let mut item = prefix.clone();
+                    if glob_subst {
+                        item.syntax.extend(
+                            value
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| pattern::META.contains(c))
+                                .map(|(i, _)| item.bytes.len() + i),
+                        );
+                    }
+                    item.bytes.extend(value);
+                    for tail in &tails {
+                        let mut combined = item.clone();
+                        combined.append(tail);
+                        combined.keep |= tail.keep;
+                        fields.push(combined);
+                    }
+                }
+                return Ok(fields);
             }
             if let Some((first, rest)) = values.split_first() {
                 if glob_subst {
@@ -523,14 +591,7 @@ impl Shell<'_> {
                 }
             }
         }
-        if mode == Mode::Pattern {
-            return Ok(fields);
-        }
-        let mut out = vec![];
-        for field in fields {
-            field.expand(self, &mut out)?;
-        }
-        Ok(out)
+        Ok(fields)
     }
 }
 
@@ -597,6 +658,23 @@ impl Shell<'_> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
         }
+        if expr.starts_with(char::is_whitespace) {
+            let out = Arc::new(tempfile::tempfile()?);
+            let mut redirected = fds.clone();
+            redirected.insert(1, Some(out.clone()));
+            let name = self.name;
+            let result =
+                self.evaluate(&word::bytes(expr, self.encoding), name, &redirected, None)?;
+            self.substitution_status = Some(result);
+            let mut f = &*out;
+            f.rewind()?;
+            let mut bytes = vec![];
+            f.read_to_end(&mut bytes)?;
+            while bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            return Ok(Data::Scalar(bytes));
+        }
         let mut flags = String::new();
         let mut join = None;
         let mut split = None;
@@ -630,12 +708,18 @@ impl Shell<'_> {
                     } else {
                         split = Some(sep.into_bytes());
                     }
-                } else if "ULfFkv@qQPoit".contains(c) {
+                } else if "AULfFkv@qQPoit%OnMzVu".contains(c)
+                    || matches!(c, '+' | '-') && flags.ends_with('q')
+                {
                     flags.push(c);
                 } else {
                     return Err(Fault::error(format!("error in flags near {c}")));
                 }
             }
+        }
+        expr = expr.strip_prefix('~').unwrap_or(expr);
+        if let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            expr = inner;
         }
         let mut split_words = !quoted && self.options.contains("shwordsplit");
         let mut forced_split = false;
@@ -687,12 +771,26 @@ impl Shell<'_> {
             value = v.first().cloned().map(Data::Scalar);
         }
         let mut target = name;
-        if rest.starts_with('[') {
+        while rest.starts_with('[') {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];
             separate |= sub == "@";
-            target = &expr[..n + end];
             rest = &rest[end..];
+            if target == "history"
+                && sub.starts_with("(r)")
+                && !self.variables.contains_key(name)
+                && value.is_some()
+            {
+                value = Some(Data::Array(
+                    self.history
+                        .entries()
+                        .iter()
+                        .rev()
+                        .map(|e| e.command.clone())
+                        .collect(),
+                ));
+            }
+            target = &expr[..expr.len() - rest.len()];
             value = if sub == "*" || sub == "@" {
                 value
             } else {
@@ -702,9 +800,12 @@ impl Shell<'_> {
                     .flatten()
             };
         }
+        let indirect_name;
         if flags.contains('P') {
             let key = value.unwrap_or_default().scalar();
-            let key = String::from_utf8_lossy(&key);
+            indirect_name = String::from_utf8_lossy(&key).into_owned();
+            target = &indirect_name;
+            let key = indirect_name.as_str();
             if let Some((k, index)) = key.split_once('[')
                 && let Some(index) = index.strip_suffix(']')
             {
@@ -714,7 +815,7 @@ impl Shell<'_> {
                     .transpose()?
                     .flatten();
             } else {
-                value = self.get(&key);
+                value = self.get(key);
             }
         }
         if exists {
@@ -726,6 +827,19 @@ impl Shell<'_> {
         }
         let set = value.is_some();
         let mut data = value.unwrap_or_default();
+        if flags.contains('k')
+            && !rest.is_empty()
+            && let Data::Association(map) = data
+        {
+            let mut keys = Vec::new();
+            for (k, v) in map {
+                keys.push(k);
+                if flags.contains('v') {
+                    keys.push(v);
+                }
+            }
+            data = Data::Array(keys);
+        }
         let default_op = ["::=", ":-", ":=", ":?", ":+", "-", "=", "?", "+"]
             .into_iter()
             .find(|op| rest.starts_with(op));
@@ -733,8 +847,18 @@ impl Shell<'_> {
             let empty = !set || op.starts_with(':') && data.length() == 0;
             let kind = op.as_bytes()[op.len() - 1];
             if op == "::=" || if kind == b'+' { !empty } else { empty } {
-                let bytes = self.scalar(&rest[op.len()..], fds)?;
+                let data_to_assign = if kind == b'=' && flags.contains('A') {
+                    Data::Array(
+                        self.fields(&rest[op.len()..], fds, Mode::Argument)?
+                            .into_iter()
+                            .map(|f| f.bytes)
+                            .collect(),
+                    )
+                } else {
+                    Data::Scalar(self.scalar(&rest[op.len()..], fds)?)
+                };
                 if kind == b'?' {
+                    let bytes = data_to_assign.scalar();
                     let message = if bytes.is_empty() {
                         "parameter not set".into()
                     } else {
@@ -742,13 +866,125 @@ impl Shell<'_> {
                     };
                     return Err(Fault::error(format!("{name}: {message}")));
                 }
-                data = Data::Scalar(bytes);
+                data = data_to_assign;
                 if kind == b'=' {
                     self.assign(target, data.clone(), false, fds)?;
                 }
             } else if kind == b'+' {
                 data = Data::default();
             }
+        } else if let Some(n) = rest.strip_prefix(":|").or_else(|| rest.strip_prefix(":*")) {
+            let values = self.get(n).map(Data::fields).unwrap_or_default();
+            let fields = if set { data.fields() } else { vec![] };
+            data = Data::Array(
+                fields
+                    .into_iter()
+                    .filter(|v| values.contains(v) == rest.starts_with(":*"))
+                    .collect(),
+            );
+        } else if let Some(raw) = rest.strip_prefix(":s").filter(|r| r.len() > 1) {
+            let delim = raw.chars().next().unwrap();
+            let mut parts = raw[delim.len_utf8()..].split(delim);
+            let from = parts.next().unwrap_or("");
+            let to = parts
+                .next()
+                .ok_or_else(|| Fault::error("invalid substitution modifier"))?;
+            let from = self.scalar(from, fds)?;
+            let to = self.scalar(to, fds)?;
+            let array = matches!(data, Data::Array(_));
+            let mut fields = data.fields();
+            for value in &mut fields {
+                if !from.is_empty()
+                    && let Some(start) = value.windows(from.len()).position(|v| v == from)
+                {
+                    value.splice(start..start + from.len(), to.iter().copied());
+                }
+            }
+            data = if array {
+                Data::Array(fields)
+            } else {
+                Data::Scalar(fields.concat())
+            };
+        } else if let Some(raw) = rest.strip_prefix(":/") {
+            let (pattern, repl) = self.parameter_pattern(raw, fds, PatternUse::Replacement)?;
+            let pattern = self.compile_pattern(&pattern)?;
+            let array = matches!(data, Data::Array(_));
+            let mut fields = data.fields();
+            for value in &mut fields {
+                let subject = pattern::Subject::new(value);
+                if self
+                    .match_at(&pattern, &subject, 0, pattern::End::Full, fds)?
+                    .is_some()
+                {
+                    *value = self.scalar(repl, fds)?;
+                }
+            }
+            data = if array {
+                Data::Array(fields)
+            } else {
+                Data::Scalar(fields.concat())
+            };
+        } else if let Some(pat) = rest.strip_prefix(":#") {
+            let p = self.pattern_argument(pat, fds)?;
+            let p = self.compile_pattern(&p)?;
+            let array = matches!(data, Data::Array(_));
+            let selected = data
+                .fields()
+                .into_iter()
+                .filter(|v| p.matches(v) == flags.contains('M'))
+                .collect::<Vec<_>>();
+            data = if array {
+                Data::Array(selected)
+            } else {
+                Data::Scalar(selected.concat())
+            };
+        } else if rest.starts_with(':')
+            && rest[1..]
+                .split(':')
+                .all(|m| matches!(m, "A" | "a" | "h" | "t" | "r" | "e"))
+        {
+            let array = matches!(data, Data::Array(_));
+            let mut values = data.fields();
+            for v in &mut values {
+                let mut p = PathBuf::from(word::native(v)?);
+                for m in rest[1..].split(':') {
+                    p = match m {
+                        "a" | "A" => {
+                            let full = self.cwd.join(&p);
+                            if m == "A" {
+                                platform::physical_path(&full).unwrap_or(full)
+                            } else {
+                                full
+                            }
+                        }
+                        "h" => p
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or(if p.has_root() {
+                                &p
+                            } else {
+                                std::path::Path::new(".")
+                            })
+                            .into(),
+                        "t" => p.file_name().unwrap_or_default().into(),
+                        "e" => p.extension().unwrap_or_default().into(),
+                        _ => {
+                            p.set_extension("");
+                            p
+                        }
+                    };
+                }
+                *v = p.as_os_str().as_encoded_bytes().to_vec();
+                #[cfg(windows)]
+                v.iter_mut()
+                    .filter(|b| **b == b'\\')
+                    .for_each(|b| *b = b'/');
+            }
+            data = if array {
+                Data::Array(values)
+            } else {
+                Data::Scalar(values.concat())
+            };
         } else if let Some(offset) = rest.strip_prefix(':') {
             let (off, len) = offset
                 .split_once(':')
@@ -849,7 +1085,13 @@ impl Shell<'_> {
                         pattern::End::Shortest
                     };
                     if let Some(end) = self.match_at(&pat, &subject, 0, end, fds)? {
-                        *value = subject.slice(end..count).to_vec();
+                        *value = subject
+                            .slice(if flags.contains('M') {
+                                0..end
+                            } else {
+                                end..count
+                            })
+                            .to_vec();
                     }
                 } else {
                     for step in 0..=count {
@@ -907,7 +1149,7 @@ impl Shell<'_> {
         }
         let array = !matches!(data, Data::Scalar(_)) && join.is_none()
             || split.is_some()
-            || flags.contains('f')
+            || flags.contains(['f', 'z'])
             || split_words;
         let mut fields = match data {
             Data::Association(map) if flags.contains('k') => {
@@ -922,6 +1164,17 @@ impl Shell<'_> {
             }
             v => v.fields(),
         };
+        if flags.contains('z') {
+            let mut words = vec![];
+            for value in fields {
+                let source = zrsh_parse::decode_source(&value);
+                for r in zrsh_parse::history_tokens(&source, false).words {
+                    words.push(value[r].to_vec());
+                }
+            }
+            fields = words;
+            separate = true;
+        }
         if flags.contains('F') {
             join = Some(vec![b'\n']);
         }
@@ -959,6 +1212,13 @@ impl Shell<'_> {
             fields = fields.iter().flat_map(|v| self.split_fields(v)).collect();
         }
         for field in &mut fields {
+            if flags.contains('%') {
+                let s = String::from_utf8_lossy(field);
+                *field = s
+                    .replace("%N", self.name)
+                    .replace("%x", self.name)
+                    .into_bytes();
+            }
             if flags.contains('U') {
                 *field = String::from_utf8_lossy(field).to_uppercase().into_bytes();
             }
@@ -968,12 +1228,66 @@ impl Shell<'_> {
             if flags.contains('Q') {
                 *field = unquote(field);
             }
-            if flags.contains('q') {
+            if flags.contains('V') {
+                let mut visible = vec![];
+                for ch in params::characters(field) {
+                    if ch.len() > 1 {
+                        visible.extend(ch);
+                        continue;
+                    }
+                    let mut b = ch[0];
+                    if b >= 128 {
+                        visible.extend(b"\\M-");
+                        b -= 128;
+                    }
+                    if b < 32 || b == 127 {
+                        visible.extend([b'^', if b == 127 { b'?' } else { b + 64 }]);
+                    } else {
+                        visible.push(b);
+                    }
+                }
+                *field = visible;
+            }
+            if flags.contains("qq") || flags.contains("q-") && quote_bytes(field) != *field {
+                let mut single = vec![b'\''];
+                for &b in field.iter() {
+                    if b == b'\'' {
+                        single.extend(b"'\\''");
+                    } else {
+                        single.push(b);
+                    }
+                }
+                single.push(b'\'');
+                *field = single;
+            } else if flags.contains('q') {
                 *field = quote_bytes(field);
             }
         }
-        if flags.contains('o') {
-            fields.sort();
+        if flags.contains('u') {
+            let mut seen = HashSet::new();
+            fields.retain(|f| seen.insert(f.clone()));
+        }
+        if flags.contains(['o', 'O']) {
+            if flags.contains('n') {
+                fields.sort_by(|a, b| {
+                    match (
+                        std::str::from_utf8(a)
+                            .ok()
+                            .and_then(|v| v.parse::<i64>().ok()),
+                        std::str::from_utf8(b)
+                            .ok()
+                            .and_then(|v| v.parse::<i64>().ok()),
+                    ) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        _ => a.cmp(b),
+                    }
+                });
+            } else {
+                fields.sort();
+            }
+            if flags.contains('O') {
+                fields.reverse();
+            }
         }
         if quoted && !separate {
             let sep = self.get("IFS").map_or_else(

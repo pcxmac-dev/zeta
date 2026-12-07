@@ -61,7 +61,7 @@ fn eval(s: &mut Interactive, source: &str) {
         .shell
         .evaluate(source.as_bytes(), "test", &s.fds, None)
         .unwrap_or_else(|err| panic!("{source}: {err:?}"));
-    assert_eq!(result, 0, "{source}");
+    assert_eq!(result, 0, "{source}: {}", output(s, 2));
 }
 fn output(s: &Interactive, fd: i32) -> String {
     let mut f = platform::file(&s.fds, fd).unwrap();
@@ -103,6 +103,209 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
     }
     let e = s.shell.editor.take().unwrap();
     (e.line.text.iter().collect(), e.line.cursor)
+}
+#[test]
+fn completion_edits_commands_files_parameters_and_cycles_menu() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("two words.txt"), b"").unwrap();
+    s.shell.cwd = dir.path().into();
+    eval(
+        &mut s,
+        "bindkey -e; zmodload zsh/complist; bindkey '^G' menu-select; bindkey '^T' menu-complete; zrsh_test_cmd() { : }; zrsh_test_param=hello; zrsh_aa() { : }; zrsh_ab() { : }",
+    );
+    for (keys, expected) in [
+        (&b"zrsh_test_c\t"[..], "zrsh_test_cmd "),
+        (b"print two\t", "print two\\ words.txt "),
+        (b"print $zrsh_test_p\t", "print $zrsh_test_param "),
+        (b"zrsh_a\x14\x14", "zrsh_ab"),
+        (b"zrsh_a\x07\x1b[C\r!", "zrsh_ab!"),
+    ] {
+        let mut t = Scripted::default();
+        t.keys(keys);
+        assert_eq!(play(&mut s, &mut t, false).0, expected);
+    }
+}
+#[test]
+fn completion_function_receives_context_and_filters_its_own_matches() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"PREFIX=outer
+    _fruit() { print "$words[1]|$CURRENT|$PREFIX|$SUFFIX"; [[ -after pick && -prefix '=' ]] || return 1; compset -P '='; compadd -M 'm:{a-z}={A-Z}' -- Apple Berry; }
+    zle -C fruit .complete-word _fruit
+    bindkey '^I' fruit"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"pick =ap\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "pick =Apple ");
+    assert_eq!(output(&s, 1), "pick|2|=ap|\n");
+    assert_eq!(s.shell.get("PREFIX").unwrap().scalar(), b"outer");
+}
+#[test]
+fn plugin_entry_points_from_the_sibling_checkouts() {
+    let testdir = xtask::test_dir().canonicalize().unwrap();
+    let forks = testdir.parent().unwrap().parent().unwrap();
+    for (plugin, checks) in [
+        (
+            "zsh-autosuggestions",
+            r#"
+            _zsh_autosuggest_start &&
+            (( $+functions[_zsh_autosuggest_bound_1_self-insert] )) &&
+            print -s 'echo hello' && print -s 'echo help' &&
+            _zsh_autosuggest_strategy_history 'echo he' &&
+            [[ $suggestion == 'echo help' ]]"#,
+        ),
+        (
+            "zsh-syntax-highlighting",
+            r#"
+            (( $+functions[_zsh_highlight_highlighter_main_paint] && $+widgets[zle-line-pre-redraw] )) &&
+            [[ $preexec_functions == *_zsh_highlight_preexec_hook* ]]"#,
+        ),
+        (
+            "zsh-completions",
+            "[[ ${fpath[-1]:t} == src && -d ${fpath[-1]} ]]",
+        ),
+    ] {
+        let entry = forks.join(plugin).join(format!("{plugin}.plugin.zsh"));
+        if !entry.exists() {
+            continue;
+        }
+        let mut s = session();
+        s.shell.cwd = forks.into();
+        eval(
+            &mut s,
+            &format!(
+                "setopt zle; zmodload zsh/zle; fpath=(zsh/Functions/Misc); source {plugin}/{plugin}.plugin.zsh"
+            ),
+        );
+        eval(&mut s, checks);
+        if plugin == "zsh-autosuggestions" {
+            eval(
+                &mut s,
+                r#"unset ZSH_AUTOSUGGEST_USE_ASYNC; save_suggestion() { shown=$POSTDISPLAY }; zle -N save_suggestion; bindkey '^Xq' save_suggestion"#,
+            );
+            let mut t = Scripted::default();
+            t.keys(b"echo he\x18q");
+            let _ = play(&mut s, &mut t, false);
+            assert_eq!(
+                s.shell.get("shown").unwrap_or_default().scalar(),
+                b"lp",
+                "{}",
+                output(&s, 2)
+            );
+        }
+        if plugin == "zsh-syntax-highlighting" {
+            let mut t = Scripted::default();
+            eval(&mut s, "PS1='> '");
+            t.keys(b"print\x03\x04");
+            s.edit(&mut t).unwrap();
+            assert!(
+                t.output.windows(5).any(|s| s == b"\x1b[32m"),
+                "term={:?}, stderr={}",
+                String::from_utf8_lossy(&t.output),
+                output(&s, 2)
+            );
+        }
+        assert_eq!(output(&s, 2), "", "{plugin}");
+    }
+}
+#[test]
+fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
+    let mut s = session();
+    let root = xtask::test_dir().canonicalize().unwrap();
+    let dir = root.parent().unwrap().join("Completion");
+    let dir = dir
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .replace('\'', "'\\''");
+    let tmp = tempdir().unwrap();
+    s.shell.cwd = tmp.path().into();
+    eval(
+        &mut s,
+        &format!(
+            "ZDOTDIR=.; fpath=('{dir}' '{dir}/Base/Core' '{dir}/Base/Completer' '{dir}/Base/Utility' '{dir}/Zsh/Command' '{dir}/Zsh/Context' '{dir}/Zsh/Type' '{dir}/Unix/Type' '{dir}/Base/Type'); autoload -Uz compinit; compinit -D -C"
+        ),
+    );
+    eval(
+        &mut s,
+        "_sample() { compadd amber azure }; compdef _sample sample",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"sample am\t");
+    let line = play(&mut s, &mut t, false).0;
+    let err = output(&s, 2);
+    assert_eq!(line, "sample amber ", "{err}");
+    assert_eq!(err, "");
+    eval(
+        &mut s,
+        "_switches() { _arguments '--verbose[show details]' '--version[show version]' }; compdef _switches switches",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"switches --verb\t");
+    assert_eq!(
+        play(&mut s, &mut t, false).0,
+        "switches --verbose ",
+        "{}",
+        output(&s, 2)
+    );
+    let mut t = Scripted::default();
+    t.keys(b"command -p\t");
+    assert_eq!(
+        play(&mut s, &mut t, false).0,
+        "command -p ",
+        "{}",
+        output(&s, 2)
+    );
+    assert_eq!(output(&s, 2), "");
+    fs::write(tmp.path().join("fixture-note.txt"), b"").unwrap();
+    eval(&mut s, "zrsh_cmdprobe() { : }; zrsh_varprobe=1");
+    fs::write(tmp.path().join("two words.txt"), b"").unwrap();
+
+    for (keys, expected) in [
+        (b"zrsh_cmdp\t".as_slice(), "zrsh_cmdprobe "),
+        (b"print $zrsh_varp\t", "print $zrsh_varprobe "),
+        (b"cat fixture-no\t", "cat fixture-note.txt "),
+        (b"cat two\t", "cat two\\ words.txt "),
+    ] {
+        let mut t = Scripted::default();
+        t.keys(keys);
+        let got = play(&mut s, &mut t, false).0;
+        assert_eq!(got, expected, "{}", output(&s, 2));
+    }
+    #[cfg(windows)]
+    {
+        fs::create_dir(tmp.path().join("subdir")).unwrap();
+        fs::write(tmp.path().join("subdir/file.txt"), b"").unwrap();
+        let mut t = Scripted::default();
+        t.keys(b"cat subdir\\fil\t");
+        assert_eq!(
+            play(&mut s, &mut t, false).0,
+            "cat subdir/file.txt ",
+            "{}",
+            output(&s, 2)
+        );
+    }
+    assert_eq!(output(&s, 2), "");
+    let plugins = root
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("zsh-completions");
+    if plugins.is_dir() {
+        s.shell.cwd = plugins;
+        eval(
+            &mut s,
+            "source ./zsh-completions.plugin.zsh; autoload -Uz _hello; compdef _hello hello",
+        );
+        let mut t = Scripted::default();
+        t.keys(b"hello --trad\t");
+        assert_eq!(play(&mut s, &mut t, false).0, "hello --traditional ");
+        assert_eq!(output(&s, 2), "");
+    }
 }
 #[test]
 fn user_widget_parameters_are_live_and_scoped() {
@@ -258,7 +461,7 @@ fn startup_rereads_zdotdir_and_skips_rc_for_scripts() {
     let mut s = session();
     s.shell.cwd = d.path().to_owned();
     eval(&mut s, "ZDOTDIR=.");
-    s.shell.startup(&s.fds).unwrap();
+    s.shell.startup(&mut s.fds).unwrap();
     assert_eq!(s.shell.get("marker").unwrap().scalar(), b"envrc");
     assert!(std::ptr::eq(
         s.shell.keymaps.get("main").unwrap(),
@@ -266,10 +469,10 @@ fn startup_rereads_zdotdir_and_skips_rc_for_scripts() {
     ));
     s.shell.options.remove("interactive");
     eval(&mut s, "ZDOTDIR=.");
-    s.shell.startup(&s.fds).unwrap();
+    s.shell.startup(&mut s.fds).unwrap();
     assert_eq!(s.shell.get("marker").unwrap().scalar(), b"env");
     eval(&mut s, "marker=skip; setopt norcs");
-    s.shell.startup(&s.fds).unwrap();
+    s.shell.startup(&mut s.fds).unwrap();
     assert_eq!(s.shell.get("marker").unwrap().scalar(), b"skip");
 }
 #[test]

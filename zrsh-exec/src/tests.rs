@@ -33,6 +33,51 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
 }
 
 #[test]
+fn autoloaded_functions_share_normal_scopes_and_cache_their_source() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("greet"),
+        b"local greeting=hello; print $greeting $1",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("wrapped"),
+        b"wrapped() { print wrapper $1 }",
+    )
+    .unwrap();
+    let (s, out, err) = eval_at(
+        "FPATH=.; autoload -Uz greet; autoload -k wrapped; autoload +X greet; print bad > greet; greet world; wrapped yes; print ${+greeting}; unfunction greet; whence -w greet",
+        dir.path(),
+    );
+    assert_eq!(err, "");
+    assert_eq!(s.last, 1);
+    assert!(out.starts_with("hello world\nwrapper yes\n0\n"), "{out}");
+}
+#[test]
+fn modules_load_dependencies_and_respect_selective_features() {
+    expect(
+        "zmodload -F zsh/datetime p:EPOCHSECONDS; zmodload -lF zsh/datetime; zmodload -Fe zsh/datetime -b:strftime; print $?; zmodload zsh/computil; zmodload -e zsh/zle zsh/complete; print $?; zmodload -u zsh/complete 2>/dev/null; print $?; zmodload -u zsh/computil zsh/complete; zmodload -e zsh/complete",
+        1,
+        "-b:strftime\n+p:EPOCHSECONDS\n-p:EPOCHREALTIME\n-p:epochtime\n0\n0\n1\n",
+    );
+}
+#[test]
+fn utilities_and_math_are_callable_through_feature_dispatch() {
+    expect(
+        "zstyle ':test:*' tag base; zstyle :test:exact tag specific; zstyle -s :test:exact tag value; print $value; zmodload zsh/mathfunc; print $((int(sqrt(81)))) ; TZ=UTC strftime '%F %T' 0; f() { local -A opts; zparseopts -D -A opts - a b:; print $opts[-b] $argv; }; f -ab2 remaining",
+        0,
+        "specific\n9\n1970-01-01 00:00:00\n2 remaining\n",
+    );
+}
+#[test]
+fn emulation_restores_function_options() {
+    expect(
+        "f() { emulate -L ksh; emulate; }; f; emulate",
+        0,
+        "ksh\nzsh\n",
+    );
+}
+#[test]
 fn scripts_keep_bangs_literal_with_bang_hist_enabled() {
     expect(
         "setopt BANG_HIST\nprint !!\nprint -s 'echo first'\nfc -ln\nprint $HISTSIZE $SAVEHIST",
@@ -478,6 +523,14 @@ fn cdpath_updates_oldpwd_and_reports_the_selected_directory() {
     );
 }
 
+#[test]
+fn module_file_descriptors_share_offsets_and_persist_until_closed() {
+    expect(
+        "sysopen -w -o create -u fd data; syswrite -o $fd abc; sysopen -r -u 7 data; sysread -s 2 -i 7 first; sysread -i 7 last; exec 7<&-; print $first:$last",
+        0,
+        "ab:c\n",
+    );
+}
 #[test]
 fn pattern_delimiters_and_quoted_values_survive_nested_expansions() {
     expect(

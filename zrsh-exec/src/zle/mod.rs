@@ -1,5 +1,7 @@
 //! ZLE read loop and widgets, following Src/Zle/zle_{main,thingy,params,hist}.c.
 //! Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+mod completion;
+mod computil;
 mod defaults;
 mod display;
 mod editor;
@@ -22,6 +24,21 @@ use std::{
 };
 pub use terminal::{Console, Input, Terminal};
 
+pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
+    defaults::EMACSBIND
+        .into_iter()
+        .chain(defaults::METABIND)
+        .chain(defaults::VICMDBIND)
+        .chain(defaults::VIINSBIND)
+        .chain([
+            "complete-word",
+            "expand-or-complete-prefix",
+            "menu-complete",
+            "menu-expand-or-complete",
+            "reverse-menu-complete",
+            "list-choices",
+        ])
+}
 impl Shell<'_> {
     fn setting(&mut self, name: &str, default: &str) -> String {
         self.get(name).map_or_else(
@@ -69,7 +86,45 @@ impl Shell<'_> {
         let Some((name, args)) = args.split_first() else {
             return Ok(i32::from(self.editor.is_none()));
         };
+        let args = if matches!(name.as_slice(), b"-C" | b"-N")
+            && args.first().is_some_and(|v| v == b"--")
+        {
+            &args[1..]
+        } else {
+            args
+        };
         match name.as_slice() {
+            b"-C" => {
+                let [widget, base, func] = args else {
+                    return Err(Fault::error("zle -C requires a widget, base and function"));
+                };
+                let base = String::from_utf8_lossy(base);
+                let base = base.trim_start_matches('.');
+                if !completion::widget(base) || widget.starts_with(b".") {
+                    return Err(Fault::error("invalid completion widget"));
+                }
+                self.modules.resolve('b', "compadd");
+                let name = String::from_utf8_lossy(widget).into_owned();
+                self.widgets.remove(&name);
+                self.completion_widgets
+                    .insert(name, (base.into(), func.clone()));
+                Ok(0)
+            }
+            b"-la" | b"-al" => {
+                let mut names: std::collections::BTreeSet<String> =
+                    builtin_widgets().map(str::to_string).collect();
+                names.extend(self.widgets.keys().cloned());
+                names.extend(self.completion_widgets.keys().cloned());
+                if args.is_empty() {
+                    for n in names {
+                        writeln!(platform::file(fds, 1)?, "{n}")?;
+                    }
+                    return Ok(0);
+                }
+                Ok(i32::from(!args.iter().all(|n| {
+                    names.contains(String::from_utf8_lossy(n).as_ref())
+                })))
+            }
             b"-N" => {
                 let Some((name, rest)) = args.split_first() else {
                     return Err(Fault::error("widget name required"));
@@ -77,6 +132,8 @@ impl Shell<'_> {
                 if rest.len() > 1 || name.starts_with(b".") {
                     return Err(Fault::error("invalid widget definition"));
                 }
+                self.completion_widgets
+                    .remove(String::from_utf8_lossy(name).as_ref());
                 self.widgets.insert(
                     String::from_utf8_lossy(name).into_owned(),
                     rest.first().unwrap_or(name).clone(),
@@ -84,6 +141,19 @@ impl Shell<'_> {
                 Ok(0)
             }
             b"-l" | b"-L" => {
+                for (widget, (base, func)) in &self.completion_widgets {
+                    if name == b"-L" {
+                        writeln!(
+                            platform::file(fds, 1)?,
+                            "zle -C '{}' '.{}' '{}'",
+                            widget.replace('\'', "'\\''"),
+                            base,
+                            String::from_utf8_lossy(func).replace('\'', "'\\''")
+                        )?;
+                    } else {
+                        writeln!(platform::file(fds, 1)?, "{widget}")?;
+                    }
+                }
                 for (w, f) in &self.widgets {
                     if name == b"-L" {
                         writeln!(
@@ -121,31 +191,38 @@ impl Shell<'_> {
                     String::from_utf8_lossy(&args[0]).into_owned();
                 Ok(0)
             }
-            _ => self.invoke(
-                &String::from_utf8_lossy(name),
-                args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args),
-                fds,
-            ),
+            _ => {
+                let mut args = args;
+                while let Some((flag, tail)) = args.split_first() {
+                    match flag.as_slice() {
+                        b"--" => {
+                            args = tail;
+                            break;
+                        }
+                        b"-f" if !tail.is_empty() => args = &tail[1..],
+                        b"-N" | b"-w" | b"-Nw" => args = tail,
+                        _ => break,
+                    }
+                }
+                self.invoke(&String::from_utf8_lossy(name), args, fds)
+            }
+        }
+    }
+    fn editor_hook(&mut self, name: &str, fds: &Descriptors) {
+        if self.widgets.contains_key(name)
+            && let Err(error) = self.invoke(name, &[], fds)
+        {
+            self.report(error, fds, None);
         }
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
         let result = if let Some(f) = self.widgets.get(w).cloned() {
-            if let Some(def) = self.functions.get(&f).cloned() {
-                self.function_scope(Some(&f), args, |s| {
-                    s.evaluate(
-                        &def.definition,
-                        &String::from_utf8_lossy(&f),
-                        fds,
-                        Some(&def),
-                    )
-                })
-            } else {
-                Err(Fault::error(format!(
-                    "no such function: {}",
-                    String::from_utf8_lossy(&f)
-                )))
-            }
+            self.call_function(&f, args, fds)
+        } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
+            self.complete(&base, Some(&func), fds)
+        } else if completion::widget(w.trim_start_matches('.')) {
+            self.complete(w.trim_start_matches('.'), None, fds)
         } else if matches!(w.trim_start_matches('.'), "magic-space" | "expand-history") {
             let magic = w.ends_with("magic-space");
             let comments = self.options.contains("interactivecomments");
@@ -274,6 +351,9 @@ fn perform(
     let e = shell.editor.as_mut().unwrap();
     e.keys = keys;
     e.message.clear();
+    if e.menu_key(&w) {
+        return Ok(());
+    }
     if let Some(mut name) = e.named.take() {
         match w.as_str() {
             "accept-line" => {
@@ -453,7 +533,17 @@ impl Interactive {
         let mut initial = String::new();
         let mut memory = Memory::default();
         let mut decoder = Decoder::default();
+        self.shell.options.insert("zle".into());
+        self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
+            if pre.is_empty() {
+                let revision = self.shell.fd_revision;
+                self.shell.run_hook("precmd", &[], &self.fds);
+                self.shell.update_descriptors(revision, &mut self.fds);
+                if self.shell.jump == Some(Jump::Exit) {
+                    break;
+                }
+            }
             let timeout = self
                 .shell
                 .setting("KEYTIMEOUT", "40")
@@ -499,8 +589,10 @@ impl Interactive {
             let run = (|| {
                 term.enter()?;
                 let (left, right) = self.shell.prompts(!pre.is_empty(), term.size()?.0);
+                self.shell.editor_hook("zle-line-init", &self.fds);
                 let mut display = Display::default();
                 loop {
+                    self.shell.editor_hook("zle-line-pre-redraw", &self.fds);
                     let e = self.shell.editor.as_mut().unwrap();
                     if e.redraw {
                         term.write(b"\x1b[2J\x1b[H")?;
@@ -519,12 +611,16 @@ impl Interactive {
                     } else {
                         e.message.clone()
                     };
-                    display.draw(term, &left, &right, &e.line.text, e.line.cursor, &status)?;
+                    let mut buffer = e.line.text.clone();
+                    buffer.extend(e.postdisplay.chars());
+                    display.set_regions(&e.regions);
+                    display.draw(term, &left, &right, &buffer, e.line.cursor, &status)?;
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
                         break;
                     }
                     perform(&mut self.shell, &self.fds, term, &mut decoder, wait)?;
                 }
+                self.shell.editor_hook("zle-line-finish", &self.fds);
                 display.finish(term)
             })();
             let restore = term.restore();

@@ -52,7 +52,7 @@ impl Line {
             .take_while(|c| c.is_whitespace())
             .count()
     }
-    fn splice(&mut self, r: Range<usize>, s: &[char]) {
+    pub(super) fn splice(&mut self, r: Range<usize>, s: &[char]) {
         let adjust = |p: usize| {
             if p < r.start {
                 p
@@ -118,6 +118,11 @@ pub(crate) struct Editor {
     pub(super) visual: Option<bool>,
     pub(super) redraw: bool,
     pub(super) message: String,
+    pub(super) postdisplay: String,
+    pub(super) regions: Vec<Vec<u8>>,
+    pub(super) menu: Option<super::completion::Menu>,
+    pub(super) matches: Option<Vec<String>>,
+    pub(super) computil: super::computil::State,
     undo: Vec<Change>,
     redo: Vec<Change>,
     drafts: BTreeMap<usize, Line>,
@@ -193,6 +198,11 @@ impl Editor {
             visual: None,
             redraw: false,
             message: String::new(),
+            postdisplay: String::new(),
+            regions: vec![],
+            menu: None,
+            matches: None,
+            computil: Default::default(),
             undo: Vec::new(),
             vi_undo_start: 0,
             redo: vec![],
@@ -298,6 +308,14 @@ impl Editor {
     pub(crate) fn parameter(&self, name: &str) -> Option<Parameter> {
         let l = &self.line;
         let s: String = match name {
+            "POSTDISPLAY" => self.postdisplay.clone(),
+            "PENDING" | "KEYS_QUEUED_COUNT" => "0".into(),
+            "region_highlight" => {
+                return Some(Parameter {
+                    data: Data::Array(self.regions.clone()),
+                    ..Default::default()
+                });
+            }
             "BUFFER" => l.text.iter().collect(),
             "LBUFFER" => l.text[..l.cursor].iter().collect(),
             "RBUFFER" => l.text[l.cursor..].iter().collect(),
@@ -336,6 +354,14 @@ impl Editor {
         })
     }
     pub(crate) fn set(&mut self, name: &str, value: &Data, h: &History) -> Option<Result<()>> {
+        if name == "POSTDISPLAY" {
+            self.postdisplay = String::from_utf8_lossy(&value.clone().scalar()).into();
+            return Some(Ok(()));
+        }
+        if name == "region_highlight" {
+            self.regions = value.clone().fields();
+            return Some(Ok(()));
+        }
         if !matches!(
             name,
             "BUFFER" | "LBUFFER" | "RBUFFER" | "CURSOR" | "MARK" | "NUMERIC" | "HISTNO"

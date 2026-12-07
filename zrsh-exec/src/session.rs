@@ -21,6 +21,30 @@ static EMPTY: Script<'static> = Script {
 };
 
 impl Shell<'_> {
+    pub(super) fn run_hook(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) {
+        let status = self.last;
+        let pipeline = self.pipeline.clone();
+        let mut hooks = vec![name.as_bytes().to_vec()];
+        if let Some(Data::Array(more)) = self.get(&format!("{name}_functions")) {
+            hooks.extend(more);
+        }
+        for hook in hooks {
+            if self.functions.contains_key(&hook) {
+                match self.call_function(&hook, args, fds) {
+                    Ok(0) if self.jump.is_none() => {}
+                    Ok(_) => break,
+                    Err(error) => {
+                        self.report(error, fds, None);
+                        break;
+                    }
+                }
+            }
+        }
+        if self.jump.is_none() {
+            self.last = status;
+            self.pipeline = pipeline;
+        }
+    }
     pub(crate) fn history_settings(&mut self) -> Result<()> {
         let size = |d: Option<Data>| {
             d.and_then(|d| String::from_utf8(d.scalar()).ok()?.parse::<usize>().ok())
@@ -77,7 +101,11 @@ impl Interactive {
         if mode.windows(2).any(|v| v == b"vi") {
             s.shell.keymaps.vi();
         }
-        s.shell.startup(&s.fds)?;
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            s.shell.options.insert("zle".into());
+            s.shell.modules.resolve('b', "zle");
+        }
+        s.shell.startup(&mut s.fds)?;
         s.shell
             .history_settings()
             .map_err(|e| io::Error::other(e.message))?;
@@ -206,6 +234,16 @@ impl Interactive {
         if changed {
             display(&line)?;
         }
+        let revision = sh.fd_revision;
+        sh.run_hook(
+            "preexec",
+            &[line.clone(), line.clone(), line.clone()],
+            &self.fds,
+        );
+        sh.update_descriptors(revision, &mut self.fds);
+        if sh.jump == Some(Jump::Exit) {
+            return Ok(InputResult::Exit);
+        }
         let mut nested = Shell {
             script: &script,
             source: &source,
@@ -217,6 +255,7 @@ impl Interactive {
         nested.list(&script.list, &self.fds);
         nested.finish_history_event();
         sh.state = nested.state;
+        sh.update_descriptors(revision, &mut self.fds);
         sh.history_settings()
             .map_err(|e| io::Error::other(e.message))?;
         if sh.jump == Some(Jump::Exit) {

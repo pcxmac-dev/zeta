@@ -1,7 +1,6 @@
 use std::{
     env,
     ffi::OsString,
-    fs,
     io::{self, BufRead, IsTerminal, Read, Write},
 };
 use zrsh_parse::{decode_source, parse};
@@ -106,7 +105,7 @@ fn run(
         (true, []) => return Err(usage()),
         (false, [file, rest @ ..]) => {
             let name = file.to_string_lossy();
-            let bytes = fs::read(file)
+            let bytes = zrsh_parse::read_script(std::path::Path::new(file))
                 .map_err(|_| (127, format!("zrsh: can't open input file: {name}")))?;
             (name, bytes, rest)
         }

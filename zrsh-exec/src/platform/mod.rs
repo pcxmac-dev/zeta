@@ -22,30 +22,46 @@ mod windows;
 use windows as os;
 
 pub(crate) use os::{Child, pipe, ready};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::locale_info;
 
-#[allow(unsafe_code)]
 pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
+    let t = calendar_time(start, false)?;
+    Some((
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min,
+    ))
+}
+#[allow(unsafe_code)]
+pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
     let stamp: libc::time_t = start.try_into().ok()?;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: each reentrant CRT function initializes local on success. The timestamp
     // and destination remain valid for the duration of the call.
     unsafe {
         #[cfg(unix)]
-        if libc::localtime_r(&stamp, local.as_mut_ptr()).is_null() {
+        if (if utc {
+            libc::gmtime_r(&stamp, local.as_mut_ptr())
+        } else {
+            libc::localtime_r(&stamp, local.as_mut_ptr())
+        })
+        .is_null()
+        {
             return None;
         }
         #[cfg(windows)]
-        if libc::localtime_s(local.as_mut_ptr(), &stamp) != 0 {
+        if (if utc {
+            libc::gmtime_s(local.as_mut_ptr(), &stamp)
+        } else {
+            libc::localtime_s(local.as_mut_ptr(), &stamp)
+        }) != 0
+        {
             return None;
         }
-        let t = local.assume_init();
-        Some((
-            t.tm_year + 1900,
-            t.tm_mon + 1,
-            t.tm_mday,
-            t.tm_hour,
-            t.tm_min,
-        ))
+        Some(local.assume_init())
     }
 }
 pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
@@ -55,6 +71,9 @@ pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 #[derive(Clone)]
 pub(crate) struct Environment(Arc<BTreeMap<OsString, OsString>>);
 impl Environment {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().filter_map(|k| k.to_str())
+    }
     pub fn inherited() -> Self {
         Self(Arc::new(env::vars_os().collect()))
     }
@@ -251,6 +270,9 @@ pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn physical_directory(path: &Path) -> io::Result<PathBuf> {
+    directory(&physical_path(path)?)
+}
+pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {
     let path = path.canonicalize()?;
     #[cfg(windows)]
     let path = if let Some(s) = path.to_str() {
@@ -262,5 +284,5 @@ pub fn physical_directory(path: &Path) -> io::Result<PathBuf> {
     } else {
         path
     };
-    directory(&path)
+    Ok(path)
 }

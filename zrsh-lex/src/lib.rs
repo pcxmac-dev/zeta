@@ -342,6 +342,20 @@ pub enum SourceEncoding {
     SingleByte,
 }
 
+/// Read shell source using native text line endings on Windows.
+pub fn read_script(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    #[cfg(windows)]
+    if bytes.windows(2).any(|p| p == b"\r\n") {
+        return Ok(bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (!(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'))).then_some(b))
+            .collect());
+    }
+    Ok(bytes)
+}
+
 pub struct DecodedSource<'a>(std::borrow::Cow<'a, str>);
 
 impl std::ops::Deref for DecodedSource<'_> {

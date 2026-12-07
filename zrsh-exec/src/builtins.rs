@@ -7,7 +7,7 @@ use std::io::Read;
 const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
 ];
-const BUILTINS: &[&str] = &[
+pub(super) const BUILTINS: &[&str] = &[
     ":",
     "true",
     "false",
@@ -30,8 +30,7 @@ const BUILTINS: &[&str] = &[
     "whence",
     "pwd",
     "fc",
-    "bindkey",
-    "zle",
+    "zmodload",
     "history",
     "r",
     "cd",
@@ -39,7 +38,16 @@ const BUILTINS: &[&str] = &[
     "return",
     "unset",
     "break",
+    "continue",
+    "getopts",
+    "trap",
+    "enable",
     "unfunction",
+    "autoload",
+    "functions",
+    "emulate",
+    "alias",
+    "unalias",
 ];
 enum Initializer {
     Value(Data),
@@ -59,9 +67,11 @@ enum Operand<T = Vec<u8>> {
     Assign(Assignment),
 }
 pub(super) struct Prepared {
-    words: Vec<Vec<u8>>,
+    pub(super) words: Vec<Vec<u8>>,
     declaration: Vec<Operand>,
     nullcmd: bool,
+    alias: Option<Vec<u8>>,
+    pub(super) precommand: Option<&'static str>,
 }
 
 fn option_key(name: &str) -> (&str, bool) {
@@ -227,15 +237,29 @@ impl Shell<'_> {
         let mut words = vec![];
         let mut operands = vec![];
         let mut declaring = false;
+        let mut alias = None;
+        let mut precommand = None;
         let mut pending = Vec::new();
         let mut group = glob::Group::default();
         let mut generate = self.options.contains("glob");
         for part in parts {
             match part {
                 Part::Precommand("noglob") => generate = false,
+                Part::Precommand("exec") => precommand = Some("exec"),
+                Part::Precommand("builtin") => precommand = Some("builtin"),
+                Part::Precommand("command") => precommand = Some("command"),
                 Part::Precommand("nocorrect") => {}
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {
+                    if pending.is_empty()
+                        && precommand.is_none()
+                        && !self.no_alias
+                        && self.options.contains("aliases")
+                        && self.aliases.contains_key(w.as_bytes())
+                        && !self.active_aliases.contains(w.as_bytes())
+                    {
+                        alias = Some(w.as_bytes().to_vec());
+                    }
                     let fields = self.fields(w, fds, expansion::Mode::Argument)?;
                     if declaring {
                         operands.extend(fields.into_iter().map(Operand::Word));
@@ -300,6 +324,8 @@ impl Shell<'_> {
             words,
             declaration,
             nullcmd: parts.is_empty(),
+            precommand,
+            alias,
         })
     }
     pub(super) fn execute_simple(&mut self, cmd: Prepared, fds: &Descriptors) -> Result<Stage> {
@@ -313,7 +339,21 @@ impl Shell<'_> {
                 .declarations(name, cmd.declaration, fds)
                 .map(Stage::Finished);
         }
-        let result = self.simple(&cmd.words, fds);
+        let result = if let Some(alias) = cmd.alias {
+            let mut source = self.aliases[&alias].clone();
+            for arg in cmd.words.iter().skip(1) {
+                source.push(b' ');
+                source.extend(expansion::quote_bytes(arg));
+            }
+            self.active_aliases.insert(alias.clone());
+            let result = self
+                .evaluate(&source, self.name, fds, None)
+                .map(Stage::Finished);
+            self.active_aliases.remove(&alias);
+            result
+        } else {
+            self.simple(&cmd.words, fds, cmd.precommand)
+        };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();
         }
@@ -338,7 +378,7 @@ impl Shell<'_> {
                             .min(1000);
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpf-".contains(f) {
+                        if !"aAixrFgEulpfhHUT-".contains(f) {
                             return Err(Fault::error(format!("{kind}: bad option: {f}")));
                         }
                     }
@@ -386,6 +426,19 @@ impl Shell<'_> {
                 }
             }
         }
+        let tie = if flags.contains('T') {
+            if !(2..=3).contains(&keys.len()) {
+                return Err(Fault::error("typeset -T requires a scalar and an array"));
+            }
+            let sep = if keys.len() == 3 {
+                keys.pop().unwrap().0.bytes().next().unwrap_or(0)
+            } else {
+                b':'
+            };
+            Some((keys[0].0.clone(), keys[1].0.clone(), sep))
+        } else {
+            None
+        };
         for (target, value) in keys {
             let name = target.split('[').next().unwrap();
             if !params::identifier(name) {
@@ -410,6 +463,17 @@ impl Shell<'_> {
             if p.readonly && (value.is_some() || remove.contains('r')) {
                 return Err(Fault::error(format!("read-only variable: {name}")));
             }
+            if let Some((scalar, array, sep)) = &tie {
+                if name == array {
+                    let val = self.current(scalar).data.scalar();
+                    p.data = Data::Array(val.split(|c| c == sep).map(<[u8]>::to_vec).collect());
+                    p.tied_to = Some((scalar.clone(), *sep));
+                } else {
+                    p.tied_to = Some((array.clone(), *sep));
+                }
+            }
+            p.hide_special = (p.hide_special || flags.contains('h')) && !remove.contains('h');
+            p.unique |= flags.contains('U');
             if flags.contains('A') {
                 if !matches!(p.data, Data::Association(_)) {
                     p.data = Data::Association(BTreeMap::new());
@@ -464,7 +528,8 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Option<Result<i32>> {
         let name = std::str::from_utf8(name).ok()?;
-        if !BUILTINS.contains(&name)
+        let module = self.modules.resolve('b', name);
+        if !module && !BUILTINS.contains(&name)
             || matches!(
                 name,
                 ":" | "true" | "false" | "exit" | "return" | "cd" | "echo"
@@ -478,6 +543,10 @@ impl Shell<'_> {
             (name, args)
         };
         Some((|| match name {
+            "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
+                builtin: Some("zmodload"),
+                ..e
+            }),
             "bindkey" => self
                 .keymaps
                 .command(args, platform::file(fds, 1)?)
@@ -493,8 +562,35 @@ impl Shell<'_> {
                 builtin: Some("fc"),
                 ..e
             }),
-            "break" => {
-                self.jump = Some(Jump::Break);
+            "functions" | "autoload" => self.function_builtin(name, args, fds),
+            "emulate" => self.emulate(args, fds),
+            "trap" if args.first().is_some_and(|v| v == b"-") => {
+                for sig in &args[1..] {
+                    self.functions.remove(&[&b"TRAP"[..], sig].concat());
+                }
+                Ok(0)
+            }
+            "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
+            "trap" | "enable" => Err(Fault::error("unsupported arguments")),
+            "alias" | "unalias" => self.alias_command(name, args, fds),
+            "getopts" => self.getopts(args, fds),
+            "continue" | "break" => {
+                let n = match args {
+                    [] => 1,
+                    [n] => self
+                        .math(&String::from_utf8_lossy(n))?
+                        .integer()
+                        .try_into()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| Fault::error("positive loop count required"))?,
+                    _ => return Err(Fault::error("too many arguments")),
+                };
+                self.jump = Some(if name == "continue" {
+                    Jump::Continue(n)
+                } else {
+                    Jump::Break(n)
+                });
                 Ok(0)
             }
             "unfunction" => {
@@ -598,8 +694,8 @@ impl Shell<'_> {
                         .find(|p| p.is_file())
                         .unwrap_or(direct)
                 };
-                let code =
-                    std::fs::read(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                let code = zrsh_lex::read_script(&path)
+                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
                 let old = if argv.is_empty() {
                     None
                 } else {
@@ -634,7 +730,10 @@ impl Shell<'_> {
                     }
                     let (category, path) = if !external && self.functions.contains_key(arg) {
                         ("function", None)
-                    } else if !external && (BUILTINS.contains(&&*n) || DECLARATIONS.contains(&&*n))
+                    } else if !external
+                        && (BUILTINS.contains(&&*n)
+                            || DECLARATIONS.contains(&&*n)
+                            || self.modules.available('b', &n))
                     {
                         ("builtin", None)
                     } else if let Some(p) = self.find_command(word::native(arg)?) {
@@ -658,7 +757,7 @@ impl Shell<'_> {
                     } else if verbose || name == "which" && category == "builtin" {
                         writeln!(out, "{n} is a shell {category}")?;
                     } else if name == "which" && category == "function" {
-                        out.write_all(&self.functions[arg].definition)?;
+                        out.write_all(&self.functions[arg].listing())?;
                         writeln!(out)?;
                     } else {
                         writeln!(out, "{n}")?;
@@ -666,8 +765,145 @@ impl Shell<'_> {
                 }
                 Ok(status)
             }
-            _ => unreachable!(),
+            _ => self.module_builtin(name, args, fds),
         })())
+    }
+    fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut flags = String::new();
+        while let Some((flag, tail)) = args.split_first() {
+            if !flag.starts_with(b"-") {
+                break;
+            }
+            args = tail;
+            if flag == b"--" {
+                break;
+            }
+            if flag[1..].iter().any(|b| !b"Lm".contains(b)) {
+                return Err(Fault::error("invalid alias option"));
+            }
+            flags.push_str(&String::from_utf8_lossy(&flag[1..]));
+        }
+        let mut status = 0;
+        let mut names = vec![];
+        if args.is_empty() && cmd == "alias" {
+            names.extend(self.aliases.keys().cloned());
+        }
+        for a in args {
+            if cmd == "alias"
+                && !flags.contains('m')
+                && let Some(i) = a.iter().position(|&b| b == b'=')
+            {
+                self.aliases.insert(a[..i].into(), a[i + 1..].into());
+                continue;
+            }
+            if flags.contains('m') {
+                let p = self.compile_pattern(a)?;
+                names.extend(self.aliases.keys().filter(|k| p.matches(k)).cloned());
+            } else {
+                names.push(a.clone());
+            }
+        }
+        for n in names {
+            if cmd == "unalias" {
+                status |= i32::from(self.aliases.remove(&n).is_none());
+            } else if let Some(v) = self.aliases.get(&n) {
+                let mut out = platform::file(fds, 1)?;
+                if flags.contains('L') {
+                    out.write_all(b"alias ")?;
+                }
+                out.write_all(&expansion::quote_bytes(&n))?;
+                out.write_all(b"=")?;
+                out.write_all(&expansion::quote_bytes(v))?;
+                writeln!(out)?;
+            } else {
+                status = 1;
+            }
+        }
+        Ok(status)
+    }
+    fn getopts(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let [spec, target, explicit @ ..] = args else {
+            return Err(Fault::error(
+                "getopts: option string and parameter required",
+            ));
+        };
+        let argv = if explicit.is_empty() {
+            self.positional.as_slice()
+        } else {
+            explicit
+        };
+        let i = String::from_utf8_lossy(&self.current("OPTIND").data.scalar())
+            .parse::<usize>()
+            .unwrap_or(1)
+            .max(1)
+            - 1;
+        let Some(word) = argv.get(i) else {
+            return Ok(1);
+        };
+        if word == b"--" {
+            self.assign(
+                "OPTIND",
+                Data::Scalar((i + 2).to_string().into_bytes()),
+                false,
+                fds,
+            )?;
+            self.optchar = 0;
+            return Ok(1);
+        }
+        if word.len() < 2 || !word.starts_with(b"-") {
+            return Ok(1);
+        }
+        let at = 1 + self.optchar.min(word.len() - 2);
+        let flag = word[at];
+        let mut next = i + 1;
+        let mut offset = at;
+        let mut value = flag;
+        let mut optarg = vec![];
+        match spec.iter().position(|&c| c == flag && c != b':') {
+            None => {
+                value = b'?';
+                if spec.starts_with(b":") {
+                    optarg.push(flag);
+                }
+            }
+            Some(n) if spec.get(n + 1) == Some(&b':') => {
+                if at + 1 < word.len() {
+                    optarg.extend_from_slice(&word[at + 1..]);
+                } else if let Some(v) = argv.get(i + 1) {
+                    optarg = v.clone();
+                    next += 1;
+                } else {
+                    value = if spec.starts_with(b":") {
+                        optarg.push(flag);
+                        b':'
+                    } else {
+                        b'?'
+                    };
+                }
+                offset = 0;
+                next += 1;
+            }
+            _ => {}
+        }
+        if offset != 0 && at + 1 == word.len() {
+            offset = 0;
+            next += 1;
+        }
+        self.assign(
+            "OPTIND",
+            Data::Scalar(next.to_string().into_bytes()),
+            false,
+            fds,
+        )?;
+        self.optchar = offset;
+        self.assign("OPTARG", Data::Scalar(optarg), false, fds)?;
+        self.assign(
+            &String::from_utf8_lossy(target),
+            Data::Scalar(vec![value]),
+            false,
+            fds,
+        )?;
+        Ok(0)
     }
     fn shift(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let from_end = args.first().is_some_and(|s| s == b"-p");
@@ -833,6 +1069,30 @@ impl Shell<'_> {
                 | "sharehistory"
                 | "appendhistory"
                 | "interactivecomments"
+                | "localtraps"
+                | "localpatterns"
+                | "multibyte"
+                | "multifuncdef"
+                | "rcexpandparam"
+                | "aliases"
+                | "autonamedirs"
+                | "cshjunkiequotes"
+                | "errexit"
+                | "errreturn"
+                | "globassign"
+                | "histsubstpattern"
+                | "ignoreclosebraces"
+                | "kshglob"
+                | "kshtypeset"
+                | "markdirs"
+                | "posixbuiltins"
+                | "posixidentifiers"
+                | "shglob"
+                | "typesettounset"
+                | "warnnestedvar"
+                | "warncreateglobal"
+                | "bashrematch"
+                | "zle"
                 | "overstrike"
         ) {
             return Err(Fault::error(format!("no such option: {name}")));
@@ -868,6 +1128,11 @@ impl Shell<'_> {
                 operator,
                 arguments,
             } => {
+                if let Some(name) = operator.strip_prefix('-')
+                    && self.modules.resolve('c', name)
+                {
+                    return self.completion_condition(name, arguments, fds);
+                }
                 let mut args = vec![operator.as_bytes().into()];
                 for w in arguments {
                     args.push(self.scalar(w, fds)?);
@@ -1071,6 +1336,11 @@ impl Shell<'_> {
             }
             let c = b[0];
             if count.is_none() && !escaped && c == delim {
+                #[cfg(windows)]
+                if delim == b'\n' && bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                    protected.pop();
+                }
                 break;
             }
             if !raw && count.is_none() && !escaped && c == b'\\' {

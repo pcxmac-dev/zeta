@@ -352,6 +352,29 @@ impl<'a> Parser<'a, '_, '_> {
                 Operand::Number(Float(f64::INFINITY))
             } else if text[..end].eq_ignore_ascii_case("nan") {
                 Operand::Number(Float(f64::NAN))
+            } else if variable && self.rest.starts_with('(') {
+                self.rest = &self.rest[1..];
+                let mut args = vec![];
+                if !self.rest.trim_start().starts_with(')') {
+                    loop {
+                        let arg = self.expr(2, active, depth + 1)?;
+                        args.push(self.value(&arg, active)?);
+                        let Some(tail) = self.rest.trim_start().strip_prefix(',') else {
+                            break;
+                        };
+                        self.rest = tail;
+                    }
+                }
+                self.rest = self
+                    .rest
+                    .trim_start()
+                    .strip_prefix(')')
+                    .ok_or_else(|| bad("')' expected"))?;
+                Operand::Number(if active {
+                    self.shell.math_function(&text[..end], &args)?
+                } else {
+                    Int(0)
+                })
             } else if variable {
                 let name = &text[..end];
                 if active

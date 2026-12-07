@@ -4,7 +4,10 @@ mod arithmetic;
 mod builtins;
 mod expansion;
 mod fc;
+mod functions;
+mod modules;
 mod session;
+mod zutil;
 pub use session::{InputResult, Interactive};
 mod glob;
 pub mod history;
@@ -42,7 +45,8 @@ pub struct Status {
 enum Jump {
     Exit,
     Return,
-    Break,
+    Break(usize),
+    Continue(usize),
     Unsupported,
 }
 enum Stage {
@@ -106,20 +110,32 @@ struct Shell<'a> {
 }
 
 #[derive(Clone)]
-struct Function {
+struct Definition {
+    no_alias: bool,
     definition: Arc<[u8]>,
     documents: Vec<zrsh_lex::heredoc::HereDoc>,
 }
 
 #[derive(Clone)]
 struct Runtime {
+    modules: modules::Modules,
+    permanent_fds: BTreeMap<i32, (u64, Option<Arc<std::fs::File>>)>,
+    fd_revision: u64,
+    styles: Vec<zutil::Style>,
     keymaps: zle::Keymaps,
     widgets: BTreeMap<String, Vec<u8>>,
+    completion_widgets: BTreeMap<String, (String, Vec<u8>)>,
     editor: Option<Box<zle::Editor>>,
     buffer_stack: Vec<(String, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
-    functions: HashMap<Vec<u8>, Function>,
+    functions: HashMap<Vec<u8>, functions::Function>,
+    callstack: Vec<Vec<u8>>,
+    aliases: BTreeMap<Vec<u8>, Vec<u8>>,
+    active_aliases: HashSet<Vec<u8>>,
+    no_alias: bool,
+    optchar: usize,
+    emulation: String,
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
@@ -190,7 +206,7 @@ pub fn execute_cli(
     rcs: bool,
     interactive: bool,
 ) -> io::Result<Status> {
-    let fds = platform::inherited()?;
+    let mut fds = platform::inherited()?;
     let (src, encoding) = source.source();
     let mut shell = Shell {
         script,
@@ -205,7 +221,7 @@ pub fn execute_cli(
     if interactive {
         shell.options.insert("interactive".into());
     }
-    shell.startup(&fds)?;
+    shell.startup(&mut fds)?;
     Ok(run(script, source, name, shell.state, &fds))
 }
 fn run(
@@ -251,8 +267,13 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     }
     environment.set("PWD", cwd.as_os_str());
     Runtime {
+        modules: Default::default(),
+        permanent_fds: BTreeMap::new(),
+        fd_revision: 0,
+        styles: vec![],
         keymaps: zle::Keymaps::default(),
         widgets: BTreeMap::new(),
+        completion_widgets: BTreeMap::new(),
         editor: None,
         buffer_stack: vec![],
         history: history::History::default(),
@@ -261,6 +282,12 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         cwd,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
         functions: HashMap::new(),
+        callstack: vec![],
+        aliases: BTreeMap::new(),
+        active_aliases: HashSet::new(),
+        no_alias: false,
+        optchar: 0,
+        emulation: "zsh".into(),
         variables: BTreeMap::new(),
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
@@ -268,6 +295,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         previous_arg: vec![],
         line: 1,
         options: [
+            "aliases",
             "functionargzero",
             "banghist",
             "appendhistory",
@@ -299,7 +327,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
 }
 
 impl<'a> Shell<'a> {
-    fn startup(&mut self, fds: &Descriptors) -> io::Result<()> {
+    fn startup(&mut self, fds: &mut Descriptors) -> io::Result<()> {
         for file in [".zshenv", ".zshrc"] {
             if self.options.contains("norcs")
                 || self.jump == Some(Jump::Exit)
@@ -315,14 +343,16 @@ impl<'a> Shell<'a> {
                 .cwd
                 .join(word::native(&dir).map_err(|e| io::Error::other(e.message))?)
                 .join(file);
-            let source = match std::fs::read(&path) {
+            let source = match zrsh_lex::read_script(&path) {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            let revision = self.fd_revision;
             if let Err(f) = self.evaluate(&source, &path.to_string_lossy(), fds, None) {
                 self.report(f, fds, None);
             }
+            self.update_descriptors(revision, fds);
             if self.jump != Some(Jump::Exit) {
                 self.jump = None;
             }
@@ -334,7 +364,7 @@ impl<'a> Shell<'a> {
         bytes: &[u8],
         name: &str,
         fds: &Descriptors,
-        function: Option<&Function>,
+        function: Option<&Definition>,
     ) -> Result<i32> {
         let source = zrsh_parse::decode_source(bytes);
         let mut script = zrsh_parse::parse(&source).map_err(|e| Fault::error(e.message))?;
@@ -417,21 +447,56 @@ impl<'a> Shell<'a> {
         status
     }
 
-    fn list_items(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
+    fn persist_descriptor(&mut self, fd: i32, file: Option<Arc<std::fs::File>>) {
+        self.fd_revision += 1;
+        let revision = self.fd_revision;
+        self.permanent_fds.insert(fd, (revision, file));
+    }
+    fn leave_loop(&mut self) -> bool {
+        self.jump = match self.jump {
+            None => return false,
+            Some(Jump::Continue(1)) => {
+                self.jump = None;
+                return false;
+            }
+            Some(Jump::Break(1)) => None,
+            Some(Jump::Break(n)) => Some(Jump::Break(n - 1)),
+            Some(Jump::Continue(n)) => Some(Jump::Continue(n - 1)),
+            jump => jump,
+        };
+        true
+    }
+    fn update_descriptors(&self, revision: u64, effective: &mut Descriptors) {
+        for (&fd, (change, file)) in &self.permanent_fds {
+            if *change > revision {
+                effective.insert(fd, file.clone());
+            }
+        }
+    }
+    fn list_items(&mut self, list: &'a List<'a>, inherited: &Descriptors) -> i32 {
+        let mut effective = inherited.clone();
+        let mut revision = self.fd_revision;
+        let mut pipeline = |shell: &mut Self, pipe: &'a Pipeline<'a>| {
+            shell.eval_pipeline(pipe, &effective);
+            if revision != shell.fd_revision {
+                shell.update_descriptors(revision, &mut effective);
+                revision = shell.fd_revision;
+            }
+        };
         if list.is_empty() {
             return 0;
         }
         for item in list {
             if item.end != Terminator::Sync {
-                return self.report(Fault::unsupported("background jobs"), fds, None);
+                return self.report(Fault::unsupported("background jobs"), inherited, None);
             }
-            self.eval_pipeline(&item.first, fds);
+            pipeline(self, &item.first);
             for (op, pipe) in &item.rest {
                 if self.jump.is_some() {
                     break;
                 }
                 if (self.last == 0) == (*op == Logic::And) {
-                    self.eval_pipeline(pipe, fds);
+                    pipeline(self, pipe);
                 }
             }
             if self.jump.is_some() {
@@ -555,11 +620,28 @@ impl<'a> Shell<'a> {
                 ),
                 _ => None,
             };
+            if let Some(p) = &words
+                && p.precommand == Some("exec")
+                && !p.words.is_empty()
+            {
+                return Err(Fault::unsupported("exec with command"));
+            }
             if !defining {
                 io.apply(self, &cmd.redirections)?;
             }
             if pipe_err {
                 io.pipe_stderr()?;
+            }
+            if let Some(prepared) = &words
+                && prepared.precommand == Some("exec")
+            {
+                if io.has_relays() {
+                    return Err(Fault::unsupported("persistent multio redirection"));
+                }
+                for &fd in &io.changed {
+                    self.persist_descriptor(fd, io.fds.get(&fd).cloned().flatten());
+                }
+                return Ok(Stage::Finished(0));
             }
             match words {
                 Some(prepared) => self.execute_simple(prepared, &io.fds),
@@ -619,12 +701,9 @@ impl<'a> Shell<'a> {
                         break;
                     }
                     result = self.list(body, fds);
-                    if self.jump.is_some() {
+                    if self.leave_loop() {
                         break;
                     }
-                }
-                if self.jump == Some(Jump::Break) {
-                    self.jump = None;
                 }
                 Ok(result)
             }
@@ -644,12 +723,9 @@ impl<'a> Shell<'a> {
                         self.assign(name, Data::Scalar(value), false, fds)?;
                     }
                     code = self.list(body, fds);
-                    if self.jump.is_some() {
+                    if self.leave_loop() {
                         break;
                     }
-                }
-                if self.jump == Some(Jump::Break) {
-                    self.jump = None;
                 }
                 Ok(code)
             }
@@ -661,13 +737,10 @@ impl<'a> Shell<'a> {
                 let mut status = 0;
                 while test.trim().is_empty() || self.math_word(test, fds)?.truth() {
                     status = self.list(body, fds);
-                    if self.jump.is_some() {
+                    if self.leave_loop() {
                         break;
                     }
                     self.math_word(step, fds)?;
-                }
-                if self.jump == Some(Jump::Break) {
-                    self.jump = None;
                 }
                 Ok(status)
             }
@@ -712,13 +785,14 @@ impl<'a> Shell<'a> {
                     self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
-                for name in names {
-                    let key = self.scalar(name, fds)?;
-                    let saved = Function {
+                for key in self.expand_words(names, fds)? {
+                    let saved = Definition {
+                        no_alias: self.no_alias,
                         definition: word::bytes(definition, self.encoding).into(),
                         documents: self.script.documents[documents.clone()].to_vec(),
                     };
-                    self.functions.insert(key, saved);
+                    self.functions
+                        .insert(key, functions::Function::Defined(saved));
                 }
                 Ok(0)
             }
@@ -731,19 +805,25 @@ impl<'a> Shell<'a> {
                 let mut status = 0;
                 for _ in 0..n {
                     status = self.list(body, fds);
-                    if self.jump.is_some() {
+                    if self.leave_loop() {
                         break;
                     }
-                }
-                if self.jump == Some(Jump::Break) {
-                    self.jump = None;
                 }
                 Ok(status)
             }
             Form::Test(cond) => Ok(i32::from(!self.condition(cond, fds)?)),
+            Form::Always { body, cleanup } => {
+                let code = self.list(body, fds);
+                let jump = self.jump.take();
+                self.list(cleanup, fds);
+                if self.jump.is_none() {
+                    self.jump = jump;
+                }
+                Ok(code)
+            }
             other => Err(Fault::unsupported(match other {
                 Form::Select { .. } => "select",
-                Form::Always { .. } => "always",
+
                 Form::Time(_) => "time",
                 _ => unreachable!(),
             })),
@@ -769,9 +849,18 @@ impl<'a> Shell<'a> {
         }
         self.scopes.push(HashMap::new());
         let opts = self.options.clone();
+        let emulation = self.emulation.clone();
+        self.callstack.push(name.unwrap_or(b"(anon)").into());
+        let optind = self.snapshot("OPTIND");
+        let optchar = std::mem::take(&mut self.optchar);
+        self.variables.remove("OPTIND");
         let status = work(self);
+        self.restore(HashMap::from([("OPTIND".into(), optind)]));
+        self.optchar = optchar;
+        self.callstack.pop();
         if self.options.contains("localoptions") {
             self.options = opts;
+            self.emulation = emulation;
         }
         let scope = self.scopes.pop().unwrap();
         self.restore(scope);
@@ -784,21 +873,19 @@ impl<'a> Shell<'a> {
         status
     }
 
-    fn simple(&mut self, words: &[Vec<u8>], fds: &Descriptors) -> Result<Stage> {
+    fn simple(
+        &mut self,
+        words: &[Vec<u8>],
+        fds: &Descriptors,
+        precommand: Option<&str>,
+    ) -> Result<Stage> {
         let Some((name, args)) = words.split_first() else {
             // The default non-interactive NULLCMD copies the redirected stream.
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
             return Ok(Stage::Finished(0));
         };
-        if let Some(def) = self.functions.get(name).cloned() {
-            let result = self.function_scope(Some(name), args, |sh| {
-                sh.evaluate(
-                    &def.definition,
-                    &String::from_utf8_lossy(name),
-                    fds,
-                    Some(&def),
-                )
-            })?;
+        if precommand.is_none() && self.functions.contains_key(name) {
+            let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
         if let Some(result) = self.builtin(name, args, fds) {
@@ -839,6 +926,10 @@ impl<'a> Shell<'a> {
                 ..e
             }),
             b"jobs" | b"fg" | b"bg" => Err(Fault::unsupported(String::from_utf8_lossy(name))),
+            _ if precommand == Some("builtin") => Err(Fault::error(format!(
+                "no such builtin: {}",
+                String::from_utf8_lossy(name)
+            ))),
             _ => return self.external(name, args, fds).map(Stage::Running),
         }?;
         Ok(Stage::Finished(status))

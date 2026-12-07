@@ -194,6 +194,22 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
     // ztst evaluates each test chunk. Recreate only its shell prerequisites
     // in the fresh directory, keeping line numbers relative to the test body.
     let mut setup = String::from(match suite {
+        "V04features.ztst"
+            if case.title == "Module unloaded"
+                || case.title.starts_with("Successfully unloaded") =>
+        {
+            "zmodload zsh/datetime;"
+        }
+        "V04features.ztst" if case.title.starts_with("Testing ") => {
+            "zmodload -F zsh/datetime p:EPOCHSECONDS;"
+        }
+        "V03mathfunc.ztst" => "zmodload zsh/mathfunc;",
+        "V13zformat.ztst" => {
+            r#"zmodload zsh/zutil; zformat_and_print_s() { zformat -f REPLY "$1" "s:$2"; print -r - ${(qq)REPLY}; };"#
+        }
+        "V02zregexparse.ztst" => "zmodload zsh/zutil;",
+        "V05styles.ztst" => "zmodload zsh/zutil;",
+        "V09datetime.ztst" => "zmodload zsh/datetime; TZ=UTC+0; LC_TIME=C;",
         "X03zlebindkey.ztst" if case.title == "deleting keymaps" => "bindkey -N testmap emacs;",
         "X03zlebindkey.ztst" => "ZSH_TEST_LANG=C.UTF-8;",
         "D02glob.ztst" => "setopt extendedglob;",
