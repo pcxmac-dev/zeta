@@ -182,6 +182,7 @@ impl Shell<'_> {
                     .collect(),
             ),
             "funcstack" => Data::Array(self.callstack.iter().rev().cloned().collect()),
+            "jobstates" | "jobtexts" => self.jobs.parameter(name),
             "sysparams" => Data::Association(BTreeMap::from([(
                 b"pid".into(),
                 std::process::id().to_string().into_bytes(),
@@ -325,6 +326,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         match name {
+            "zpty" => self.zpty(args, fds),
             "compdescribe" | "compgroups" | "comptags" | "comptry" | "compvalues"
             | "comparguments" | "compfiles" | "compquote" => self.computil(name, args, fds),
             "compadd" | "compset" => self.completion_builtin(name, args, fds),

@@ -21,7 +21,59 @@ mod windows;
 #[cfg(windows)]
 use windows as os;
 
-pub(crate) use os::{Child, pipe, ready};
+pub(crate) use os::Pty;
+pub(crate) use os::cpu_times;
+pub(crate) use os::{Child, pipe, read_event};
+pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
+    Ok(read_event(file, timeout)?.is_some())
+}
+pub(crate) enum ReadEvent {
+    Data,
+    Hangup,
+    #[cfg(unix)]
+    Error,
+}
+pub(crate) use os::{file_access, identity, identity_name};
+#[cfg(unix)]
+pub(crate) use unix::{release_worker_descriptors, start_monitor};
+#[cfg(windows)]
+pub(crate) use windows::pty_stdio;
+#[derive(Clone, Copy)]
+pub(crate) enum Launch<'a> {
+    Inherited,
+    Group,
+    Join(u32),
+    Pty(&'a Pty),
+}
+pub(crate) use os::{Foreground, SignalHandlers, TerminalModes, send_signal, set_title};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobState {
+    Running,
+    #[cfg_attr(windows, allow(dead_code))] // Windows cannot report Unix stops.
+    Stopped(i32),
+    Done(i32),
+}
+
+/// Native process ownership and events; a future Liminal Net job can implement
+/// the same interface without changing the shell's job spec or wait logic.
+pub(crate) trait JobBackend: Send + Sync {
+    fn pid(&self) -> u32;
+    fn last_pid(&self) -> u32 {
+        self.pid()
+    }
+    fn event(&self, block: bool) -> io::Result<Option<JobState>>;
+    fn signal(&self, sig: i32) -> io::Result<()>;
+    fn stages(&self) -> Vec<JobStage> {
+        vec![]
+    }
+}
+#[derive(Clone)]
+pub(crate) struct JobStage {
+    pub pid: u32,
+    pub text: String,
+    pub state: JobState,
+}
 #[cfg(target_os = "linux")]
 pub(crate) use unix::locale_info;
 
@@ -183,6 +235,7 @@ pub(crate) fn spawn(
     cwd: &Path,
     fds: &Descriptors,
     environment: &Environment,
+    launch: Launch<'_>,
 ) -> io::Result<Child> {
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -207,7 +260,15 @@ pub(crate) fn spawn(
             }
             Ok(_) => {}
         }
-        match os::spawn(&candidate, argzero, args, cwd, fds, &child_environment) {
+        match os::spawn(
+            &candidate,
+            argzero,
+            args,
+            cwd,
+            fds,
+            &child_environment,
+            launch,
+        ) {
             Ok(child) => return Ok(child),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
             Err(e) => return Err(e),

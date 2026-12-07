@@ -4,7 +4,7 @@ use super::*;
 use params::Numeric;
 use std::io::Read;
 
-const DECLARATIONS: &[&str] = &[
+pub(super) const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
 ];
 pub(super) const BUILTINS: &[&str] = &[
@@ -41,6 +41,13 @@ pub(super) const BUILTINS: &[&str] = &[
     "continue",
     "getopts",
     "trap",
+    "jobs",
+    "wait",
+    "fg",
+    "bg",
+    "disown",
+    "kill",
+    "suspend",
     "enable",
     "unfunction",
     "autoload",
@@ -77,7 +84,7 @@ pub(super) struct Prepared {
 fn option_key(name: &str) -> (&str, bool) {
     match name {
         "rcs" => ("norcs", true),
-        "nounset" | "nomatch" | "norcs" => (name, false),
+        "nounset" | "nomatch" | "norcs" | "notify" => (name, false),
         "unset" => ("nounset", true),
         s if s.starts_with("no") => (&s[2..], true),
         s => (s, false),
@@ -290,7 +297,15 @@ impl Shell<'_> {
             }
         }
         for field in pending {
-            field.filenames(self, generate, &mut group, &mut words)?;
+            let jobspec = field.bytes.starts_with(b"%")
+                && words.first().is_none_or(|first: &Vec<u8>| {
+                    first.starts_with(b"%")
+                        || matches!(
+                            first.as_slice(),
+                            b"jobs" | b"wait" | b"fg" | b"bg" | b"disown" | b"kill"
+                        )
+                });
+            field.filenames(self, generate && !jobspec, &mut group, &mut words)?;
         }
         let mut declaration = vec![];
         for operand in operands {
@@ -378,7 +393,7 @@ impl Shell<'_> {
                             .min(1000);
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfhHUT-".contains(f) {
+                        if !"aAixrFgEulpfmhHUT-".contains(f) {
                             return Err(Fault::error(format!("{kind}: bad option: {f}")));
                         }
                     }
@@ -412,6 +427,37 @@ impl Shell<'_> {
                 }
                 Operand::Assign(a) => keys.push((a.name, Some((a.data, a.append)))),
             }
+        }
+        if remove.contains('f') || flags.contains('f') {
+            let mut selected = std::collections::BTreeSet::new();
+            if keys.is_empty() {
+                selected.extend(self.functions.keys().cloned());
+            }
+            for (spec, _) in keys {
+                let pattern = self.compile_pattern(spec.as_bytes())?;
+                selected.extend(
+                    self.functions
+                        .keys()
+                        .filter(|k| {
+                            if flags.contains('m') || remove.contains('m') {
+                                pattern.matches(k)
+                            } else {
+                                k.as_slice() == spec.as_bytes()
+                            }
+                        })
+                        .cloned(),
+                );
+            }
+            let mut out = platform::file(fds, 1)?;
+            for name in selected {
+                if remove.contains('f') {
+                    out.write_all(&name)?;
+                } else {
+                    out.write_all(&self.functions[&name].listing())?;
+                }
+                out.write_all(b"\n")?;
+            }
+            return Ok(0);
         }
         if keys.is_empty() {
             for (name, p) in &self.variables {
@@ -564,14 +610,12 @@ impl Shell<'_> {
             }),
             "functions" | "autoload" => self.function_builtin(name, args, fds),
             "emulate" => self.emulate(args, fds),
-            "trap" if args.first().is_some_and(|v| v == b"-") => {
-                for sig in &args[1..] {
-                    self.functions.remove(&[&b"TRAP"[..], sig].concat());
-                }
-                Ok(0)
+            "jobs" | "wait" | "fg" | "bg" | "disown" | "kill" | "suspend" => {
+                self.job_builtin(name, args, fds)
             }
+            "trap" => self.trap_builtin(args, fds),
             "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
-            "trap" | "enable" => Err(Fault::error("unsupported arguments")),
+            "enable" => Err(Fault::error("unsupported arguments")),
             "alias" | "unalias" => self.alias_command(name, args, fds),
             "getopts" => self.getopts(args, fds),
             "continue" | "break" => {
@@ -593,11 +637,22 @@ impl Shell<'_> {
                 });
                 Ok(0)
             }
-            "unfunction" => {
+            "unfunction" | "unset"
+                if name == "unfunction" || args.first().is_some_and(|a| a == b"-f") =>
+            {
                 let mut status = 0;
-                for name in args.iter().skip_while(|name| *name == b"--") {
+                for name in args
+                    .iter()
+                    .skip_while(|name| *name == b"--" || *name == b"-f")
+                {
                     if self.functions.remove(name).is_none() {
                         status = 1;
+                    }
+                    if let Some(sig) = name
+                        .strip_prefix(b"TRAP")
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                    {
+                        self.sync_trap(sig)?;
                     }
                 }
                 Ok(status)
@@ -1006,6 +1061,8 @@ impl Shell<'_> {
                         self.option(
                             match f {
                                 'u' => "nounset",
+                                'e' => "errexit",
+                                'm' => "monitor",
                                 'F' => "noglob",
                                 'I' => "ignorebraces",
                                 'y' => "shwordsplit",
@@ -1094,6 +1151,14 @@ impl Shell<'_> {
                 | "bashrematch"
                 | "zle"
                 | "overstrike"
+                | "notify"
+                | "monitor"
+                | "hup"
+                | "checkjobs"
+                | "checkrunningjobs"
+                | "longlistjobs"
+                | "autocontinue"
+                | "debugbeforecmd"
         ) {
             return Err(Fault::error(format!("no such option: {name}")));
         }
@@ -1318,6 +1383,13 @@ impl Shell<'_> {
                 }
             }
         }
+        if let Some(prompt) = args
+            .first()
+            .and_then(|a| a.iter().position(|&b| b == b'?').map(|i| &a[i + 1..]))
+            && self.options.contains("interactive")
+        {
+            platform::file(fds, 2)?.write_all(prompt)?;
+        }
         let mut input = platform::file(fds, fd)?;
         if let Some(timeout) = timeout
             && !platform::ready(input, timeout)?
@@ -1363,7 +1435,14 @@ impl Shell<'_> {
             vec![default.into()]
         } else {
             args.iter()
-                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .map(|a| {
+                    let text = String::from_utf8_lossy(a);
+                    match text.split_once('?') {
+                        Some(("", _)) => default.into(),
+                        Some((name, _)) => name.into(),
+                        None => text.into_owned(),
+                    }
+                })
                 .collect()
         };
         let ifs = self.ifs();

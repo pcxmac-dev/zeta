@@ -40,6 +40,59 @@ struct Case {
     expected: Streams,
     stdin: Vec<u8>,
     any_stderr: bool,
+    stderr_patterns: BTreeMap<usize, Vec<u8>>,
+}
+
+// Some upstream timing records mix stable text with measured values. Only
+// accept the simple '*' syntax here. Reject other zsh pattern operators.
+fn stars_match(pattern: &[u8], line: &[u8]) -> bool {
+    let mut parts = pattern.split(|&b| b == b'*');
+    let first = parts.next().unwrap_or_default();
+    let Some(last) = parts.next_back() else {
+        return line == first;
+    };
+    let Some(mut remaining) = line.strip_prefix(first).and_then(|v| v.strip_suffix(last)) else {
+        return false;
+    };
+    for part in parts.filter(|p| !p.is_empty()) {
+        let Some(at) = remaining.windows(part.len()).position(|p| p == part) else {
+            return false;
+        };
+        remaining = &remaining[at + part.len()..];
+    }
+    true
+}
+impl Case {
+    fn matches_stderr(&self, output: &[u8]) -> bool {
+        if self.any_stderr {
+            return true;
+        }
+        if self.stderr_patterns.is_empty() {
+            return self.expected.stderr == output;
+        }
+        let mut actual = output.split_inclusive(|&b| b == b'\n');
+        for (n, expected) in self
+            .expected
+            .stderr
+            .split_inclusive(|&b| b == b'\n')
+            .enumerate()
+        {
+            let Some(line) = actual.next() else {
+                return false;
+            };
+            if let Some(pattern) = self.stderr_patterns.get(&n) {
+                if !line
+                    .strip_suffix(b"\n")
+                    .is_some_and(|s| stars_match(pattern, s))
+                {
+                    return false;
+                }
+            } else if line != expected {
+                return false;
+            }
+        }
+        actual.next().is_none()
+    }
 }
 
 fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
@@ -86,6 +139,7 @@ fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
                 },
                 stdin: vec![],
                 any_stderr: false,
+                stderr_patterns: BTreeMap::new(),
             };
             while let Some((_, record)) = lines.peek().copied() {
                 let target = match record.first() {
@@ -100,6 +154,20 @@ fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
                     }
                     Some(b'*') if record == b"*?*" => {
                         case.any_stderr = true;
+                        lines.next();
+                        continue;
+                    }
+                    Some(b'*')
+                        if record.starts_with(b"*?")
+                            && record[2..]
+                                .iter()
+                                .all(|b| b.is_ascii_alphanumeric() || b"* /:.-".contains(b)) =>
+                    {
+                        let pattern = &record[2..];
+                        let n = case.expected.stderr.iter().filter(|&&b| b == b'\n').count();
+                        case.stderr_patterns.insert(n, pattern.into());
+                        case.expected.stderr.extend_from_slice(pattern);
+                        case.expected.stderr.push(b'\n');
                         lines.next();
                         continue;
                     }
@@ -194,6 +262,7 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
     // ztst evaluates each test chunk. Recreate only its shell prerequisites
     // in the fresh directory, keeping line numbers relative to the test body.
     let mut setup = String::from(match suite {
+        "C03traps.ztst" => "setopt localtraps;",
         "V04features.ztst"
             if case.title == "Module unloaded"
                 || case.title.starts_with("Successfully unloaded") =>
@@ -242,6 +311,16 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
             _ => {}
         }
     }
+    if suite == "X06termquery.ztst" {
+        let source = fs::read_to_string(test_dir().join(suite))?;
+        let prep = source
+            .split_once("%prep")
+            .and_then(|(_, s)| s.split_once("%test"))
+            .ok_or_else(|| io::Error::other("missing terminal test setup"))?
+            .0;
+        setup.push_str(&prep.replace("\r\n", "\n"));
+        setup.push('\n');
+    }
     if case.title == "Basic ksharray substitution" {
         setup.push_str("array1=(the first array); array2=(the second array);");
     }
@@ -272,6 +351,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
                     expected: Streams::default(),
                     stdin: vec![],
                     any_stderr: false,
+                    stderr_patterns: BTreeMap::new(),
                 })
             })
             .collect::<io::Result<_>>()?
@@ -308,7 +388,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
         port.arg("-f");
         port.env("PATH", &path)
             .env("LC_ALL", "C")
-            .env("ZTST_zsh", &zrsh);
+            .env("ZTST_zsh", zrsh.to_string_lossy().replace('\\', "/"));
         if case.title == "./prog execution" {
             fixture(&helper, "tstcmd", working.path())?;
         }
@@ -339,7 +419,13 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
         count.1 += 1;
         if result.status == expected.status
             && result.stdout == expected.stdout
-            && (case.any_stderr || result.stderr == expected.stderr)
+            && (case.any_stderr
+                || if case.stderr_patterns.is_empty() {
+                    result.stderr == expected.stderr
+                } else {
+                    case.matches_stderr(&result.stderr)
+                        && (!compare || case.matches_stderr(&expected.stderr))
+                })
         {
             count.0 += 1;
             passed += 1;
@@ -367,6 +453,25 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timing_patterns_require_every_record_in_order() {
+        let case = suite(
+            "file",
+            b"%test\n  time x=1\n0:timing\n*?shell*user*\n*?children*\n",
+            &["timing"],
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert!(case.matches_stderr(b"shell 0.01s user\nchildren 0.00s\n"));
+        for wrong in [
+            b"shell x\nchildren\n".as_slice(),
+            b"shell user\n",
+            b"shell user\nchildren\nextra\n",
+        ] {
+            assert!(!case.matches_stderr(wrong));
+        }
+    }
     #[test]
     fn extracts_only_selected_complete_tests_and_their_exact_streams() {
         let input = b"%prep\n  ignored\n%test\n  first\n  second\n#comment\n7: selected \n<in\n>out\n>\n?err\n\n  skipped\xff\n0:other\n%clean\n  clean\n";

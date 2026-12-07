@@ -87,8 +87,50 @@ impl Interactive {
     pub fn new(ignore_space: bool) -> io::Result<Self> {
         Self::start(ignore_space, true)
     }
+    /// Read complete commands incrementally on a tty opened with explicit +i.
+    pub fn start_script(rcs: bool) -> io::Result<Self> {
+        let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
+        s.shell.options.remove("interactive");
+        s.shell.worker = Some(env::current_exe()?);
+        s.shell.host = Some(Default::default());
+        if !rcs {
+            s.shell.options.insert("norcs".into());
+        }
+        s.shell.startup(&mut s.fds)?;
+        Ok(s)
+    }
+    pub fn submit_script(&mut self, bytes: &[u8], eof: bool) -> io::Result<InputResult> {
+        let source = zrsh_parse::decode_source(bytes);
+        match zrsh_parse::parse(&source) {
+            Ok(ast) if !eof && ast.documents.iter().any(|doc| !doc.terminated) => {
+                return Ok(InputResult::Continue);
+            }
+            Err(e)
+                if !eof
+                    && (e.offset >= source.trim_end().len()
+                        || e.message.starts_with("unmatched")
+                        || e.message.starts_with("closing")) =>
+            {
+                return Ok(InputResult::Continue);
+            }
+            _ => {}
+        }
+        let revision = self.shell.fd_revision;
+        if let Err(e) = self.shell.evaluate(bytes, "zsh", &self.fds, None) {
+            self.shell.last = self.shell.report(e, &self.fds, None);
+            return Ok(InputResult::Exit);
+        }
+        self.shell.update_descriptors(revision, &mut self.fds);
+        Ok(if self.exited() {
+            InputResult::Exit
+        } else {
+            InputResult::Complete
+        })
+    }
     pub fn start(ignore_space: bool, rcs: bool) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
+        s.shell.worker = Some(env::current_exe()?);
+        s.shell.host = Some(Default::default());
         if !rcs {
             s.shell.options.insert("norcs".into());
         }
@@ -102,9 +144,18 @@ impl Interactive {
             s.shell.keymaps.vi();
         }
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            #[cfg(unix)]
+            let monitor = platform::start_monitor()?;
+            #[cfg(windows)]
+            let monitor = true;
+            if monitor {
+                s.shell.options.insert("monitor".into());
+                s.shell.options.insert("notify".into());
+            }
             s.shell.options.insert("zle".into());
             s.shell.modules.resolve('b', "zle");
         }
+        s.shell.initialize_signals()?;
         s.shell.startup(&mut s.fds)?;
         s.shell
             .history_settings()
@@ -140,6 +191,25 @@ impl Interactive {
     }
     pub fn exited(&self) -> bool {
         self.shell.jump == Some(Jump::Exit)
+    }
+    pub fn disable_editor(&mut self) {
+        self.shell.options.remove("zle");
+    }
+    pub fn editor_enabled(&self) -> bool {
+        self.shell.options.contains("zle")
+    }
+    pub fn cooked_prompt(&mut self, continuation: bool) -> io::Result<()> {
+        self.shell.notify_jobs(&self.fds);
+        let prompt = self.shell.prompts(continuation, 80).0;
+        let mut err = platform::file(&self.fds, 2)?;
+        err.write_all(prompt.as_bytes())?;
+        err.flush()
+    }
+    pub fn confirm_eof(&mut self) -> io::Result<bool> {
+        self.shell
+            .warn_jobs(&self.fds)
+            .map(|warned| !warned)
+            .map_err(|e| io::Error::other(e.message))
     }
     /// Submit the accumulated input, including physical newlines. On Continue,
     /// append the next physical line and resubmit. Recall returns editable bytes.
@@ -265,6 +335,8 @@ impl Interactive {
         Ok(InputResult::Complete)
     }
     pub fn close(mut self) -> io::Result<i32> {
+        self.shell.dispatch_trap("EXIT", &self.fds);
+        self.shell.hangup_jobs(&self.fds);
         while !self.shell.history_stack.is_empty() {
             self.shell
                 .pop_history()

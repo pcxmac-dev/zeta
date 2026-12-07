@@ -101,12 +101,14 @@ impl Decoder {
         base: &Map,
         local: Option<&Map>,
         wait: Option<Duration>,
+        poll: bool,
     ) -> io::Result<Key> {
         let b = loop {
-            match self.read(t, None)? {
+            match self.read(t, poll.then_some(Duration::from_millis(25)))? {
                 Input::Byte(b) => break b,
                 Input::Eof => return Ok(Key::Eof),
                 Input::Resize => return Ok(Key::Resize),
+                Input::Timeout if poll => return Ok(Key::Resize),
                 Input::Timeout => {}
             }
         };

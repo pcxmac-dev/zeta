@@ -28,6 +28,7 @@ impl Group {
 
 #[derive(Default)]
 struct Qualifiers {
+    access: Vec<(u8, u32, bool)>,
     types: Vec<u8>,
     null: bool,
     dots: bool,
@@ -81,6 +82,7 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool) -> Option<usize> {
 impl Qualifiers {
     fn parse(mut s: &[u8]) -> Result<Self> {
         let mut q = Self::default();
+        let mut negate = false;
         if s.contains(&b',') {
             for group in s.split(|c| *c == b',') {
                 let group = Self::parse(group)?;
@@ -102,6 +104,63 @@ impl Qualifiers {
                     s = &s[1..];
                 }
                 b'N' => q.null = true,
+                b'^' => negate = !negate,
+                b'o' if s.starts_with(b"N") => s = &s[1..],
+                b'u' | b'g' => {
+                    let id = if s.starts_with(b":") {
+                        let end = s[1..]
+                            .iter()
+                            .position(|&c| c == b':')
+                            .ok_or_else(|| Fault::error("unterminated owner qualifier"))?
+                            + 1;
+                        let id = super::platform::identity_name(&s[1..end], b == b'g');
+                        s = &s[end + 1..];
+                        id.unwrap_or(u32::MAX)
+                    } else {
+                        let len = s.iter().take_while(|c| c.is_ascii_digit()).count();
+                        let id = std::str::from_utf8(&s[..len])
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .ok_or_else(|| Fault::error("invalid owner qualifier"))?;
+                        s = &s[len..];
+                        id
+                    };
+                    q.access.push((b, id, negate));
+                }
+                b'f' if s.starts_with(b":") => {
+                    let end = s[1..]
+                        .iter()
+                        .position(|&c| c == b':')
+                        .ok_or_else(|| Fault::error("unterminated mode qualifier"))?
+                        + 1;
+                    let mode = &s[1..end];
+                    let sep = mode
+                        .iter()
+                        .position(|&c| c == b'+')
+                        .ok_or_else(|| Fault::error("invalid mode qualifier"))?;
+                    let (class, bits) = (&mode[..sep], &mode[sep + 1..]);
+                    let mut mask = 0;
+                    for c in class {
+                        let shift = match c {
+                            b'u' => 6,
+                            b'g' => 3,
+                            b'o' => 0,
+                            _ => return Err(Fault::error("invalid permission class")),
+                        };
+                        for p in bits {
+                            mask |= match p {
+                                b'r' => 4 << shift,
+                                b'w' => 2 << shift,
+                                b'x' => 1 << shift,
+                                b's' if *c == b'g' => 0o2000,
+                                b's' if *c == b'u' => 0o4000,
+                                _ => return Err(Fault::error("invalid permission")),
+                            };
+                        }
+                    }
+                    q.access.push((b, mask, negate));
+                    s = &s[end + 1..];
+                }
                 b'D' => q.dots = true,
                 b'o' if s.starts_with(b"n") || s.starts_with(b"m") => {
                     q.by_time = s[0] == b'm';
@@ -144,24 +203,39 @@ impl Qualifiers {
         }
         Ok(q)
     }
-    fn accepts(&self, path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> bool {
+    fn accepts(&self, path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> Result<bool> {
         if !self.alternatives.is_empty() {
-            return self
-                .alternatives
-                .iter()
-                .any(|q| q.accepts(path, meta, _shell));
+            for alternative in &self.alternatives {
+                if alternative.accepts(path, meta, _shell)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         let followed;
         let meta = if self.follow_links && meta.is_symlink() {
             let Ok(target) = fs::metadata(path) else {
-                return false;
+                return Ok(false);
             };
             followed = target;
             &followed
         } else {
             meta
         };
-        self.larger.is_none_or(|n| meta.len() > n)
+        if !self.access.is_empty() {
+            let (uid, gid, mode) = super::platform::file_access(path, meta, self.follow_links)?;
+            for &(kind, value, negate) in &self.access {
+                if (match kind {
+                    b'u' => uid == value,
+                    b'g' => gid == value,
+                    _ => mode & value == value,
+                }) == negate
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(self.larger.is_none_or(|n| meta.len() > n)
             && self.types.iter().all(|b| match b {
                 b'.' => meta.is_file(),
                 b'/' => meta.is_dir(),
@@ -178,7 +252,7 @@ impl Qualifiers {
                     }
                 }
                 _ => false,
-            })
+            }))
     }
 }
 fn modify(mut name: Vec<u8>, mods: &[u8]) -> Vec<u8> {
@@ -429,7 +503,7 @@ impl Shell<'_> {
                 let Ok(meta) = fs::symlink_metadata(&here.path) else {
                     continue;
                 };
-                if trailing && !here.path.is_dir() || !q.accepts(&here.path, &meta, self) {
+                if trailing && !here.path.is_dir() || !q.accepts(&here.path, &meta, self)? {
                     continue;
                 }
                 if (trailing || q.mark_dirs && here.path.is_dir()) && !here.name.ends_with(b"/") {

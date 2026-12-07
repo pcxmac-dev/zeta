@@ -309,8 +309,10 @@ impl Shell<'_> {
         let file = Arc::new(tempfile::tempfile()?);
         let mut cloned = fds.clone();
         cloned.insert(1, Some(file.clone()));
-        let mut child = self.clone();
-        let status = child.evaluate(code, self.name, &cloned, None)?;
+        let mut child = self.subshell();
+        child.last = child.evaluate(code, self.name, &cloned, None)?;
+        child.dispatch_trap("EXIT", &cloned);
+        let status = child.last;
         self.substitution_status = Some(status);
         let mut f = &*file;
         f.rewind()?;
@@ -366,6 +368,7 @@ impl Shell<'_> {
                     && prefix.ends_with(':')
                     && prefix.as_bytes()[0].is_ascii_alphabetic()
                     || !prefix.is_empty()
+                        && prefix != "."
                         && !prefix.contains(|c: char| c.is_whitespace() || "'\"`$".contains(c))
                         && tail.contains(['*', '?', '['])
                         && (prefix.contains(['*', '?', '[']) || self.cwd.join(prefix).is_dir())
@@ -507,7 +510,7 @@ impl Shell<'_> {
                 if expr.starts_with('(')
                     && expr
                         .split_once(')')
-                        .is_some_and(|(_, tail)| tail.starts_with('~'))
+                        .is_some_and(|(flags, tail)| flags.contains('~') || tail.starts_with('~'))
                 {
                     glob_subst = quote.is_none();
                 }
@@ -703,12 +706,19 @@ impl Shell<'_> {
                         }
                         sep.push(ch);
                     }
-                    if c == 'j' {
-                        join = Some(sep.into_bytes());
+                    let sep = if flags.contains('p') {
+                        let mut bytes = vec![];
+                        output::escapes(sep.as_bytes(), &mut bytes, false);
+                        bytes
                     } else {
-                        split = Some(sep.into_bytes());
+                        sep.into_bytes()
+                    };
+                    if c == 'j' {
+                        join = Some(sep);
+                    } else {
+                        split = Some(sep);
                     }
-                } else if "AULfFkv@qQPoit%OnMzVu".contains(c)
+                } else if "AULfFkv@qQPoit%OnMzVu~pa".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1033,6 +1043,12 @@ impl Shell<'_> {
             let op = rest.as_bytes()[0];
             let longest = rest.as_bytes().get(1) == Some(&op);
             let pat = &rest[1 + usize::from(longest)..];
+            let anchor = if op == b'/' && pat.starts_with(['#', '%']) {
+                Some(pat.as_bytes()[0])
+            } else {
+                None
+            };
+            let pat = &pat[usize::from(anchor.is_some())..];
             let (pat, repl) = self.parameter_pattern(
                 pat,
                 fds,
@@ -1048,7 +1064,32 @@ impl Shell<'_> {
             for value in &mut values {
                 let subject = pattern::Subject::new(value);
                 let count = subject.len();
-                if op == b'/' {
+                if let Some(anchor) = anchor {
+                    let range = if anchor == b'#' {
+                        self.match_at(&pat, &subject, 0, pattern::End::Longest, fds)?
+                            .map(|end| 0..end)
+                    } else {
+                        let mut found = None;
+                        for start in 0..=count {
+                            if self
+                                .match_at(&pat, &subject, start, pattern::End::Full, fds)?
+                                .is_some()
+                            {
+                                found = Some(start..count);
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(range) = range {
+                        *value = [
+                            subject.slice(0..range.start),
+                            &self.scalar(repl, fds)?,
+                            subject.slice(range.end..count),
+                        ]
+                        .concat();
+                    }
+                } else if op == b'/' {
                     let mut out = vec![];
                     let mut i = 0;
                     loop {
@@ -1282,7 +1323,7 @@ impl Shell<'_> {
                         _ => a.cmp(b),
                     }
                 });
-            } else {
+            } else if !flags.contains('a') {
                 fields.sort();
             }
             if flags.contains('O') {

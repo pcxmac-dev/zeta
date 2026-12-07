@@ -134,8 +134,9 @@ impl Shell<'_> {
             "#" | "ARGC" => self.positional.len().to_string(),
             "@" | "*" | "argv" => return Some(Data::Array(self.positional.clone())),
             "0" => return Some(Data::Scalar(self.argzero.clone())),
-            "$" => std::process::id().to_string(),
-            "!" => "0".into(),
+            "$" => self.shell_pid.to_string(),
+            "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
+            "!" => self.last_pid.to_string(),
             "-" => {
                 let mut flags = String::from("569F");
                 if self.options.contains("ignorebraces") {
@@ -602,11 +603,23 @@ impl Shell<'_> {
         if matches!(sub, "@" | "*") {
             return Ok(Some(data));
         }
+        let mut exact = false;
         let (flag, sub) = if let Some(flags) = sub.strip_prefix('(') {
             let (flag, sub) = flags
                 .split_once(')')
                 .ok_or_else(|| Fault::error("invalid subscript flags"))?;
-            let flag = if flag == "e" { "" } else { flag };
+            let flag = match flag {
+                "e" => "",
+                "re" | "er" => {
+                    exact = true;
+                    "r"
+                }
+                "Re" | "eR" => {
+                    exact = true;
+                    "R"
+                }
+                s => s,
+            };
             if !flag.is_empty()
                 && !flag.starts_with("ib:")
                 && !matches!(flag, "r" | "i" | "R" | "I" | "k" | "K")
@@ -668,7 +681,14 @@ impl Shell<'_> {
                 fds,
             );
         }
-        let key = if flag.is_empty() {
+        let key = if exact {
+            let mut key = Vec::new();
+            for c in self.scalar(sub, fds)? {
+                key.push(b'\\');
+                key.push(c);
+            }
+            key
+        } else if flag.is_empty() {
             self.scalar(sub, fds)?
         } else {
             self.parameter_pattern(sub, fds, expansion::PatternUse::Subscript)?

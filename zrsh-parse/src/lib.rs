@@ -322,6 +322,8 @@ impl<'a> Parser<'a> {
         Ok(list)
     }
     fn sublist(&mut self) -> Result<Option<ListItem<'a>>> {
+        let start = self.peek(Command)?.start;
+        let first_doc = self.documents.len();
         let Some(first) = self.pipeline()? else {
             return Ok(None);
         };
@@ -343,6 +345,13 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(Some(ListItem {
+            source: &self.lex.source[start..self.lex.pos],
+            pending_documents: self
+                .pending
+                .iter()
+                .copied()
+                .filter(|i| *i >= first_doc)
+                .collect(),
             first,
             rest,
             end: Terminator::Sync,
@@ -365,6 +374,7 @@ impl<'a> Parser<'a> {
         }
     }
     fn pipeline(&mut self) -> Result<Option<Pipeline<'a>>> {
+        let start = self.peek(Command)?.start;
         let prefix = match self.peek(Command)?.syntax() {
             "!" => Some(Prefix::Not),
             "coproc" => Some(Prefix::Coproc),
@@ -396,6 +406,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         Ok(Some(Pipeline {
+            source: &self.lex.source[start..self.lex.pos],
             prefix,
             commands,
             pipes,
@@ -491,7 +502,11 @@ impl<'a> Parser<'a> {
             *definition = &self.lex.source[start..self.lex.pos];
             *documents = first_document..self.documents.len();
         }
-        Ok(Some(ast::Command { form, redirections }))
+        Ok(Some(ast::Command {
+            source: self.lex.source[start..self.lex.pos].trim_end(),
+            form,
+            redirections,
+        }))
     }
     fn braces(&mut self) -> Result<List<'a>> {
         self.expect(Command, "{")?;
@@ -573,11 +588,15 @@ impl<'a> Parser<'a> {
         let body = if self.peek(Command)?.raw == "{" {
             self.braces()?
         } else if parens_form {
+            let start = self.peek(Command)?.start;
             let Some(command) = self.command()? else {
                 return Err(unexpected(self.peek(Command)?));
             };
             vec![ListItem {
+                source: &self.lex.source[start..self.lex.pos],
+                pending_documents: vec![],
                 first: Pipeline {
+                    source: &self.lex.source[start..self.lex.pos],
                     prefix: None,
                     commands: vec![command],
                     pipes: vec![],

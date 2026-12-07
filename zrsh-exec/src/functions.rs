@@ -119,7 +119,9 @@ impl Shell<'_> {
         };
         let previous = std::mem::replace(&mut self.no_alias, no_alias);
         let result = self.with_completion_parameters(|sh| {
-            sh.function_scope(Some(name), args, |sh| sh.run_function(name, loaded, fds))
+            sh.function_scope(Some(name), args, fds, |sh| {
+                sh.run_function(name, loaded, fds)
+            })
         });
         self.no_alias = previous;
         result

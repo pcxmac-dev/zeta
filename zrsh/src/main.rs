@@ -14,19 +14,28 @@ fn run(
     let mut command = false;
     let mut dump = false;
     let mut interactive = false;
+    let mut script_input = false;
     let mut rcs = true;
+    let mut edit = true;
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
             Some("-n") => check = true,
             Some("--dump-ast") => dump = true,
-            Some("+Z") => {}
+            Some("+Z") => edit = false,
+            Some("+i") => {
+                interactive = false;
+                script_input = true;
+            }
             Some(s)
                 if s.starts_with('-')
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"cfgins".contains(&b)) =>
+                    && s[1..].bytes().all(|b| b"cfginsV".contains(&b)) =>
             {
                 interactive |= s.contains('i');
+                if s.contains('i') {
+                    script_input = false;
+                }
                 rcs &= !s.contains('f');
                 ignore_space |= s.contains('g');
                 check |= s.contains('n');
@@ -48,23 +57,49 @@ fn run(
     let io_error = |e: io::Error| (1, e.to_string());
     if !command && args.is_empty() && (interactive || io::stdin().is_terminal()) && !(check || dump)
     {
-        let mut session = zrsh_exec::Interactive::start(ignore_space, rcs).map_err(io_error)?;
-        if io::stdin().is_terminal() {
-            let edited = session.edit(&mut zrsh_exec::zle::Console::default());
-            let closed = session.close();
-            return edited.and(closed).map_err(io_error);
+        let mut session = if script_input {
+            zrsh_exec::Interactive::start_script(rcs)
+        } else {
+            zrsh_exec::Interactive::start(ignore_space, rcs)
+        }
+        .map_err(io_error)?;
+        if !edit {
+            session.disable_editor();
         }
         // Reading ahead here would steal data from a following shell read or child.
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
         while !session.exited() {
+            if !script_input && io::stdin().is_terminal() {
+                if session.editor_enabled() && buffer.is_empty() {
+                    let edited = session.edit(&mut zrsh_exec::zle::Console::default());
+                    return edited.and(session.close()).map_err(io_error);
+                }
+                session
+                    .cooked_prompt(!buffer.is_empty())
+                    .map_err(io_error)?;
+            }
             let count = reader.read_until(b'\n', &mut buffer).map_err(io_error)?;
             if count == 0 && buffer.is_empty() {
+                if io::stdin().is_terminal() && !session.confirm_eof().map_err(io_error)? {
+                    continue;
+                }
                 break;
             }
             if buffer.ends_with(b"\r\n") {
                 buffer.truncate(buffer.len() - 2);
                 buffer.push(b'\n');
+            }
+            if script_input {
+                match session
+                    .submit_script(&buffer, count == 0)
+                    .map_err(io_error)?
+                {
+                    zrsh_exec::InputResult::Continue => continue,
+                    zrsh_exec::InputResult::Exit => break,
+                    _ => buffer.clear(),
+                }
+                continue;
             }
             match session
                 .submit_with(&buffer, count == 0, |line| {
@@ -136,6 +171,22 @@ fn run(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [flag, fd] = args.as_slice()
+        && flag == "--zrsh-worker"
+    {
+        let status = fd
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| io::Error::other("invalid worker descriptor"))
+            .and_then(zrsh_exec::execute_worker);
+        match status {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("zrsh: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     match run(&args, io::stdin(), io::stdout()) {
         Ok(status) => std::process::exit(status),
         Err((code, msg)) => {

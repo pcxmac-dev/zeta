@@ -104,6 +104,16 @@ fn duplicate(fd: i32, min: i32) -> io::Result<OwnedFd> {
     }
 }
 
+// Only the private CLI worker owns these raw, inherited descriptor numbers.
+// The table already holds independent CLOEXEC duplicates of all of them.
+pub(crate) fn release_worker_descriptors(table: &Descriptors) {
+    for (&fd, _) in table.range(3..) {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 pub(crate) fn pipe() -> io::Result<(File, File)> {
     let (r, w) = io::pipe()?;
     Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
@@ -155,6 +165,7 @@ pub(super) fn spawn(
     cwd: &Path,
     fds: &Descriptors,
     environment: &Environment,
+    launch: Launch<'_>,
 ) -> io::Result<Child> {
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
@@ -205,17 +216,51 @@ pub(super) fn spawn(
                 check(libc::posix_spawn_file_actions_addclose(&mut actions.0, fd))?;
             }
         }
+        if let Launch::Pty(pty) = launch {
+            check(libc::posix_spawn_file_actions_addopen(
+                &mut actions.0,
+                0,
+                pty.0.as_ptr(),
+                libc::O_RDWR,
+                0,
+            ))?;
+            for fd in [1, 2] {
+                check(libc::posix_spawn_file_actions_adddup2(
+                    &mut actions.0,
+                    0,
+                    fd,
+                ))?;
+            }
+        }
         let mut raw = MaybeUninit::uninit();
         check(libc::posix_spawnattr_init(raw.as_mut_ptr()))?;
         let mut attrs = Attributes(raw.assume_init());
+        if let Launch::Join(pid) = launch {
+            check(libc::posix_spawnattr_setpgroup(&mut attrs.0, pid as _))?;
+        }
         let mut signals = MaybeUninit::uninit();
         libc::sigemptyset(signals.as_mut_ptr());
         let mut signals = signals.assume_init();
-        libc::sigaddset(&mut signals, libc::SIGPIPE);
+        for sig in [
+            libc::SIGPIPE,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGTSTP,
+            libc::SIGTTIN,
+            libc::SIGTTOU,
+        ] {
+            libc::sigaddset(&mut signals, sig);
+        }
         check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &signals))?;
         check(libc::posix_spawnattr_setflags(
             &mut attrs.0,
-            libc::POSIX_SPAWN_SETSIGDEF as _,
+            (libc::POSIX_SPAWN_SETSIGDEF
+                | match launch {
+                    Launch::Inherited => 0,
+                    Launch::Group | Launch::Join(_) => libc::POSIX_SPAWN_SETPGROUP,
+                    Launch::Pty(_) => i32::from(libc::POSIX_SPAWN_SETSID),
+                }) as _,
         ))?;
         let mut pid = 0;
         check(libc::posix_spawn(
@@ -231,6 +276,315 @@ pub(super) fn spawn(
 }
 
 pub(crate) struct Child(libc::pid_t);
+pub(crate) fn identity(name: &str) -> u32 {
+    unsafe {
+        match name {
+            "UID" => libc::getuid(),
+            "EUID" => libc::geteuid(),
+            "GID" => libc::getgid(),
+            _ => libc::getegid(),
+        }
+    }
+}
+pub(crate) fn file_access(
+    _: &Path,
+    meta: &std::fs::Metadata,
+    _: bool,
+) -> io::Result<(u32, u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.uid(), meta.gid(), meta.mode()))
+}
+pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    let mut buf = vec![0; 8192];
+    unsafe {
+        if group {
+            let mut entry = MaybeUninit::uninit();
+            let mut p = ptr::null_mut();
+            let rc = libc::getgrnam_r(
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut p,
+            );
+            (rc == 0 && !p.is_null()).then(|| entry.assume_init().gr_gid)
+        } else {
+            let mut entry = MaybeUninit::uninit();
+            let mut p = ptr::null_mut();
+            let rc = libc::getpwnam_r(
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut p,
+            );
+            (rc == 0 && !p.is_null()).then(|| entry.assume_init().pw_uid)
+        }
+    }
+}
+pub(crate) fn cpu_times() -> io::Result<[f64; 4]> {
+    let mut values = [0.; 4];
+    for (i, who) in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN]
+        .into_iter()
+        .enumerate()
+    {
+        let mut r = MaybeUninit::uninit();
+        if unsafe { libc::getrusage(who, r.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { r.assume_init() };
+        for (v, t) in values[2 * i..].iter_mut().zip([r.ru_utime, r.ru_stime]) {
+            *v = t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        }
+    }
+    Ok(values)
+}
+pub(crate) struct Pty(CString, bool);
+impl Pty {
+    pub(crate) fn echo(&self) -> bool {
+        self.1
+    }
+    pub(crate) fn open(echo: bool) -> io::Result<(Self, File, File)> {
+        // Open the slave in the new session via spawn file actions. Opening it
+        // in the parent would not make it the child's controlling terminal.
+        unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let master = File::from_raw_fd(fd);
+            if libc::grantpt(fd) < 0 || libc::unlockpt(fd) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut path = [0; 256];
+            check(libc::ptsname_r(fd, path.as_mut_ptr(), path.len()))?;
+            let mut attr = MaybeUninit::uninit();
+            if libc::tcgetattr(fd, attr.as_mut_ptr()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut attr = attr.assume_init();
+            if !echo {
+                attr.c_lflag &= !libc::ECHO;
+            }
+            if libc::tcsetattr(fd, libc::TCSANOW, &attr) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let size = libc::winsize {
+                ws_col: 80,
+                ws_row: 24,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            if libc::ioctl(fd, libc::TIOCSWINSZ, &size) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((
+                Self(std::ffi::CStr::from_ptr(path.as_ptr()).to_owned(), echo),
+                master.try_clone()?,
+                master,
+            ))
+        }
+    }
+}
+pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
+    if unsafe { libc::kill(pid, sig) } == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+impl JobBackend for Child {
+    fn pid(&self) -> u32 {
+        self.0 as u32
+    }
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        send_signal(-self.0, sig)
+    }
+    fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+        let mut status = 0;
+        let flags = libc::WUNTRACED | libc::WCONTINUED | if block { 0 } else { libc::WNOHANG };
+        loop {
+            let rc = unsafe { libc::waitpid(self.0, &mut status, flags) };
+            if rc == 0 {
+                return Ok(None);
+            }
+            if rc > 0 {
+                break;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        Ok(Some(if libc::WIFSTOPPED(status) {
+            JobState::Stopped(libc::WSTOPSIG(status))
+        } else if libc::WIFCONTINUED(status) {
+            JobState::Running
+        } else if libc::WIFSIGNALED(status) {
+            JobState::Done(128 + libc::WTERMSIG(status))
+        } else {
+            JobState::Done(libc::WEXITSTATUS(status))
+        }))
+    }
+}
+
+pub(crate) struct Foreground(File, libc::pid_t, libc::termios);
+pub(crate) type TerminalModes = libc::termios;
+struct BlockTtou(libc::sigset_t);
+impl BlockTtou {
+    fn new() -> io::Result<Self> {
+        unsafe {
+            let mut mask = MaybeUninit::uninit();
+            libc::sigemptyset(mask.as_mut_ptr());
+            let mut mask = mask.assume_init();
+            libc::sigaddset(&mut mask, libc::SIGTTOU);
+            let mut saved = MaybeUninit::uninit();
+            check(libc::pthread_sigmask(
+                libc::SIG_BLOCK,
+                &mask,
+                saved.as_mut_ptr(),
+            ))?;
+            Ok(Self(saved.assume_init()))
+        }
+    }
+}
+impl Drop for BlockTtou {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, ptr::null_mut());
+        }
+    }
+}
+pub(crate) fn start_monitor() -> io::Result<bool> {
+    let Ok(tty) = File::open("/dev/tty") else {
+        return Ok(false);
+    };
+    let fd = tty.as_raw_fd();
+    unsafe {
+        let group = libc::getpgrp();
+        if libc::tcgetpgrp(fd) != group {
+            return Ok(false);
+        }
+        let _mask = BlockTtou::new()?;
+        let pid = libc::getpid();
+        if (group != pid && libc::setpgid(0, 0) < 0) || libc::tcsetpgrp(fd, pid) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(true)
+}
+#[derive(Default)]
+pub(crate) struct SignalHandlers(BTreeMap<i32, (libc::sigaction, usize)>);
+extern "C" fn record(sig: i32) {
+    crate::signals::queue(sig);
+}
+impl SignalHandlers {
+    pub(crate) fn unwatch(&mut self, sig: i32) {
+        if let Some((old, _)) = self.0.remove(&sig) {
+            unsafe {
+                libc::sigaction(sig, &old, ptr::null_mut());
+            }
+        }
+    }
+    pub(crate) fn watch(&mut self, sig: i32) -> io::Result<()> {
+        if matches!(
+            sig,
+            libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synchronous fault signal",
+            ));
+        }
+        self.set(sig, record as *const () as usize)
+    }
+    pub(crate) fn ignore(&mut self, sig: i32) -> io::Result<()> {
+        self.set(sig, libc::SIG_IGN)
+    }
+    fn set(&mut self, sig: i32, disposition: usize) -> io::Result<()> {
+        if self
+            .0
+            .get(&sig)
+            .is_some_and(|(_, current)| *current == disposition)
+        {
+            return Ok(());
+        }
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_sigaction = disposition;
+            action.sa_flags = libc::SA_RESTART;
+            let mut old = MaybeUninit::uninit();
+            if libc::sigaction(sig, &action, old.as_mut_ptr()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.0
+                .entry(sig)
+                .or_insert((old.assume_init(), disposition))
+                .1 = disposition;
+        }
+        Ok(())
+    }
+}
+impl Drop for SignalHandlers {
+    fn drop(&mut self) {
+        for (&sig, (action, _)) in &self.0 {
+            unsafe {
+                libc::sigaction(sig, action, ptr::null_mut());
+            }
+        }
+    }
+}
+pub(crate) fn set_title(title: &str) -> io::Result<()> {
+    let title = CString::new(title)?;
+    if unsafe { libc::prctl(libc::PR_SET_NAME, title.as_ptr(), 0, 0, 0) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+impl Foreground {
+    pub(crate) fn modes(&self) -> io::Result<TerminalModes> {
+        let mut m = MaybeUninit::uninit();
+        if unsafe { libc::tcgetattr(self.0.as_raw_fd(), m.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { m.assume_init() })
+    }
+    pub(crate) fn restore(&self, m: &TerminalModes) -> io::Result<()> {
+        let _mask = BlockTtou::new()?;
+        if unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, m) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    pub(crate) fn take(pid: u32) -> io::Result<Option<Self>> {
+        let tty = File::options().read(true).write(true).open("/dev/tty")?;
+        let fd = tty.as_raw_fd();
+        let mut modes = MaybeUninit::uninit();
+        let _mask = BlockTtou::new()?;
+        unsafe {
+            let shell = libc::tcgetpgrp(fd);
+            if shell < 0
+                || libc::tcgetattr(fd, modes.as_mut_ptr()) < 0
+                || libc::tcsetpgrp(fd, pid as _) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(Self(tty, shell, modes.assume_init())))
+        }
+    }
+}
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let Ok(_mask) = BlockTtou::new() else { return };
+        unsafe {
+            libc::tcsetpgrp(self.0.as_raw_fd(), self.1);
+            libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, &self.2);
+        }
+    }
+}
 impl Child {
     pub(crate) fn wait(self) -> io::Result<i32> {
         let mut status = 0;
@@ -284,7 +638,10 @@ pub(super) fn user_home(name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
+pub(crate) fn read_event(
+    file: &File,
+    timeout: std::time::Duration,
+) -> io::Result<Option<ReadEvent>> {
     let mut fd = libc::pollfd {
         fd: file.as_raw_fd(),
         events: libc::POLLIN,
@@ -295,7 +652,15 @@ pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<boo
         unsafe { libc::poll(&mut fd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
     if result < 0 {
         Err(io::Error::last_os_error())
+    } else if fd.revents & libc::POLLNVAL != 0 {
+        Err(io::Error::from_raw_os_error(libc::EBADF))
+    } else if fd.revents & libc::POLLIN != 0 {
+        Ok(Some(ReadEvent::Data))
+    } else if fd.revents & libc::POLLHUP != 0 {
+        Ok(Some(ReadEvent::Hangup))
+    } else if fd.revents & libc::POLLERR != 0 {
+        Ok(Some(ReadEvent::Error))
     } else {
-        Ok(result > 0)
+        Ok(None)
     }
 }

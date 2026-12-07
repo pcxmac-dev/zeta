@@ -105,6 +105,38 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
     (e.line.text.iter().collect(), e.line.cursor)
 }
 #[test]
+fn readable_fd_dispatches_without_typing_and_can_unregister_itself() {
+    let mut s = session();
+    let (read, mut write) = platform::pipe().unwrap();
+    write.write_all(b"hello\n").unwrap();
+    s.fds.insert(11, Some(Arc::new(read)));
+    eval(
+        &mut s,
+        "got_data() { read -u $1 result; zle -F $1; }; zle -F 11 got_data",
+    );
+    let mut term = Scripted::default();
+    term.events.push_back(Input::Timeout);
+    play(&mut s, &mut term, false);
+    assert_eq!(s.shell.get("result").unwrap().scalar(), b"hello");
+    assert!(s.shell.fd_handlers.is_empty());
+    assert_eq!(output(&s, 2), "");
+}
+#[test]
+fn fd_registration_listing_preserves_a_handler_until_hangup() {
+    let mut s = session();
+    let (read, write) = platform::pipe().unwrap();
+    s.fds.insert(12, Some(Arc::new(read)));
+    drop(write);
+    eval(
+        &mut s,
+        "ended() { reason=$2; zle -F $1; }; zle -F 12 ended; zle -FL 12",
+    );
+    assert!(output(&s, 1).contains("12"));
+    play(&mut s, &mut Scripted::default(), false);
+    assert_eq!(s.shell.get("reason").unwrap().scalar(), b"hup");
+    assert!(s.shell.fd_handlers.is_empty());
+}
+#[test]
 fn completion_edits_commands_files_parameters_and_cycles_menu() {
     let mut s = session();
     let dir = tempdir().unwrap();
@@ -181,6 +213,17 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
         );
         eval(&mut s, checks);
         if plugin == "zsh-autosuggestions" {
+            let (read, mut write) = platform::pipe().unwrap();
+            write.write_all(b"echo hello").unwrap();
+            drop(write);
+            s.fds.insert(12, Some(Arc::new(read)));
+            eval(
+                &mut s,
+                r#"receive_offer() { BUFFER='echo he'; _zsh_autosuggest_async_response "$@"; shown=$POSTDISPLAY; }; zle -F 12 receive_offer"#,
+            );
+            play(&mut s, &mut Scripted::default(), false);
+            assert_eq!(s.shell.get("shown").unwrap().scalar(), b"llo");
+            assert!(s.shell.fd_handlers.is_empty());
             eval(
                 &mut s,
                 r#"unset ZSH_AUTOSUGGEST_USE_ASYNC; save_suggestion() { shown=$POSTDISPLAY }; zle -N save_suggestion; bindkey '^Xq' save_suggestion"#,

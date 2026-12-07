@@ -11,6 +11,9 @@ pub struct Script<'a> {
 pub type List<'a> = Vec<ListItem<'a>>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct ListItem<'a> {
+    pub source: &'a str,
+    /// Here-documents following the terminator, omitted from the source slice.
+    pub pending_documents: Vec<usize>,
     pub first: Pipeline<'a>,
     pub rest: Vec<(Logic, Pipeline<'a>)>,
     pub end: Terminator,
@@ -28,6 +31,7 @@ pub enum Terminator {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pipeline<'a> {
+    pub source: &'a str,
     pub prefix: Option<Prefix>,
     pub commands: Vec<Command<'a>>,
     pub pipes: Vec<Pipe>,
@@ -44,6 +48,7 @@ pub enum Pipe {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command<'a> {
+    pub source: &'a str,
     pub form: Form<'a>,
     pub redirections: Vec<Redirect<'a>>,
 }

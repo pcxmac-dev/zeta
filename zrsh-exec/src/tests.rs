@@ -31,6 +31,58 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     };
     (status, read(1), read(2))
 }
+#[test]
+fn named_fds_and_dump_substitutions() {
+    expect(
+        r#"a=(suggest accept); b=(.\* _\* ${a/#/autosuggest-}); w=(autosuggest-suggest self-insert _helper .builtin); print -l -- ${w:#${(j:|:)~b}}; print ${a/%/!}"#,
+        0,
+        "self-insert\nsuggest! accept!\n",
+    );
+    expect(
+        "exec {fd}>dump; print hello >&$fd; exec {fd}>&-; read value < dump; print $value; f=(/t/_a /t/_b /t/skip); a=(_a _b); print ${${(M)f:#*/(${(~j.|.)a})}:t}; print ${(Oa)a}",
+        0,
+        "hello\n_a _b\n_b _a\n",
+    );
+}
+#[test]
+fn glob_owner_and_permission_tests_use_file_metadata() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, b"").unwrap();
+    let (uid, _, mode) = platform::file_access(&path, &path.metadata().unwrap(), true).unwrap();
+    let (status, out, err) = eval_at(
+        &format!(
+            "setopt extendedglob; a=(file(N-u{uid})); b=(file(N-^u{uid})); c=(file(N-f:o+w:)); print ${{#a}} ${{#b}} ${{#c}}"
+        ),
+        dir.path(),
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(err, "");
+    assert_eq!(out, format!("1 0 {}\n", usize::from(mode & 0o002 != 0)));
+}
+#[test]
+fn trap_scopes_preserve_status_and_suppress_test_failures() {
+    expect(
+        "trap 'print end:$?' EXIT; f() { trap 'print local:$?' EXIT; return 7 }; f; print status:$?; false",
+        1,
+        "local:7\nstatus:7\nend:1\n",
+    );
+    expect(
+        "trap 'print err:$?' ZERR; if false; then print bad; fi; false && print bad; ! true; false; print done",
+        0,
+        "err:1\ndone\n",
+    );
+    expect(
+        "TRAPINT() { print sig:$1 }; kill -s INT $$; kill -l 143; trap - INT",
+        0,
+        "sig:2\nTERM\n",
+    );
+    expect(
+        "f() { setopt errreturn; false; print bad }; f; print status:$?",
+        0,
+        "status:1\n",
+    );
+}
 
 #[test]
 fn autoloaded_functions_share_normal_scopes_and_cache_their_source() {

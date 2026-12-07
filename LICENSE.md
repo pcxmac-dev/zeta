@@ -54,7 +54,7 @@ zsh files under the GPL (some shell functions; their headers say so) are never f
 
 ### Individual source notice
 
-The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c, Src/math.c, Src/hist.c, Src/glob.c and the ZLE files named in docs/T65.md.
+The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/signals.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c, Src/math.c, Src/hist.c, Src/glob.c and the ZLE files named in docs/T65.md.
 
 ~~~
 Copyright (c) 1992-1997 Paul Falstad
@@ -198,10 +198,11 @@ Zsh Development Group have no obligation to provide maintenance,
 support, updates, enhancements, or modifications.
 ~~~
 
-### Src/Zle/complete.c
+### Src/Zle/complete.c, Src/Modules/parameter.c and Src/Modules/zpty.c
 
 ~~~
 Copyright (c) 1999 Sven Wischnowsky
+Copyright (c) 2000 Sven Wischnowsky (Src/Modules/zpty.c)
 All rights reserved.
 
 Permission is hereby granted, without written agreement and without

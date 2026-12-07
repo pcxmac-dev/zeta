@@ -54,7 +54,7 @@ pub(crate) fn output(echo: bool, mut args: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
+pub(super) fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
     decode_escapes(arg, out, echo, false)
 }
 fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -> bool {

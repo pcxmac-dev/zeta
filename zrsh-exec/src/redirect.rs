@@ -41,6 +41,27 @@ impl Redirections {
         for redir in redirects {
             let input = redir.operator.starts_with('<');
             let fd = match redir.fd {
+                Some(s) if s.starts_with('{') && s.ends_with('}') => {
+                    let key = &s[1..s.len() - 1];
+                    if matches!(redir.operator, "<&" | ">&") && redir.target == "-" {
+                        shell
+                            .get(key)
+                            .and_then(|v| String::from_utf8(v.scalar()).ok()?.parse::<i32>().ok())
+                            .filter(|n| *n >= 0)
+                            .ok_or_else(|| Fault::error("invalid descriptor parameter"))?
+                    } else {
+                        let fd = (10..)
+                            .find(|i| self.fds.get(i).is_none_or(Option::is_none))
+                            .unwrap();
+                        shell.assign(
+                            key,
+                            super::Data::Scalar(fd.to_string().into_bytes()),
+                            false,
+                            &self.fds,
+                        )?;
+                        fd
+                    }
+                }
                 Some(s) => s
                     .parse::<i32>()
                     .ok()
@@ -50,7 +71,23 @@ impl Redirections {
             };
             self.changed.insert(fd);
             let mut both = matches!(redir.operator, "&>" | "&>>");
-            let file = if let Some(i) = redir.document {
+            let file = if redir.operator == "<"
+                && let Some(code) = redir
+                    .target
+                    .strip_prefix("<(")
+                    .and_then(|s| s.strip_suffix(')'))
+            {
+                let (read, write) = platform::pipe()?;
+                let mut fds = self.fds.clone();
+                fds.insert(1, Some(Arc::new(write)));
+                let child = shell.spawn_worker(
+                    &word::bytes(code, shell.encoding),
+                    fds,
+                    platform::Launch::Group,
+                )?;
+                shell.substitution_child(child);
+                Arc::new(read)
+            } else if let Some(i) = redir.document {
                 let doc = &shell.script.documents[i];
                 let body = if doc.quoted {
                     word::bytes(&doc.text, shell.encoding)

@@ -11,7 +11,9 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod undo;
-use crate::{Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, platform};
+use crate::{
+    Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
+};
 use display::{Display, Prompt};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
@@ -46,7 +48,7 @@ impl Shell<'_> {
             |d| String::from_utf8_lossy(&d.scalar()).into_owned(),
         )
     }
-    fn prompts(&mut self, continuation: bool, columns: usize) -> (String, String) {
+    pub(super) fn prompts(&mut self, continuation: bool, columns: usize) -> (String, String) {
         let left = if continuation {
             self.setting("PS2", "> ")
         } else {
@@ -94,6 +96,51 @@ impl Shell<'_> {
             args
         };
         match name.as_slice() {
+            b"-F" | b"-Fw" | b"-wF" | b"-FL" | b"-LF" => {
+                if args.is_empty() || name.contains(&b'L') {
+                    let selected = match args {
+                        [] => None,
+                        [s] => Some(
+                            std::str::from_utf8(s)
+                                .ok()
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .ok_or_else(|| Fault::error("invalid file descriptor"))?,
+                        ),
+                        _ => return Err(Fault::error("zle -FL expects at most one descriptor")),
+                    };
+                    for (fd, (handler, widget)) in &self.fd_handlers {
+                        if selected.is_some_and(|n| n != *fd) {
+                            continue;
+                        }
+                        writeln!(
+                            platform::file(fds, 1)?,
+                            "zle -F{} {fd} {}",
+                            if *widget { "w" } else { "" },
+                            String::from_utf8_lossy(&expansion::quote_bytes(handler))
+                        )?;
+                    }
+                } else {
+                    let fd = std::str::from_utf8(&args[0])
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .filter(|n| *n >= 0)
+                        .ok_or_else(|| Fault::error("invalid file descriptor"))?;
+                    match &args[1..] {
+                        [] => return Ok(i32::from(self.fd_handlers.remove(&fd).is_none())),
+                        [handler] => {
+                            platform::file(fds, fd)?;
+                            self.fd_handlers
+                                .insert(fd, (handler.clone(), name.contains(&b'w')));
+                        }
+                        _ => {
+                            return Err(Fault::error(
+                                "zle -F expects a descriptor and optional handler",
+                            ));
+                        }
+                    }
+                }
+                Ok(0)
+            }
             b"-C" => {
                 let [widget, base, func] = args else {
                     return Err(Fault::error("zle -C requires a widget, base and function"));
@@ -140,9 +187,9 @@ impl Shell<'_> {
                 );
                 Ok(0)
             }
-            b"-l" | b"-L" => {
+            b"-l" | b"-L" | b"-lL" | b"-Ll" => {
                 for (widget, (base, func)) in &self.completion_widgets {
-                    if name == b"-L" {
+                    if name.contains(&b'L') {
                         writeln!(
                             platform::file(fds, 1)?,
                             "zle -C '{}' '.{}' '{}'",
@@ -155,7 +202,7 @@ impl Shell<'_> {
                     }
                 }
                 for (w, f) in &self.widgets {
-                    if name == b"-L" {
+                    if name.contains(&b'L') {
                         writeln!(
                             platform::file(fds, 1)?,
                             "zle -N '{}' '{}'",
@@ -286,6 +333,46 @@ fn perform(
     decoder: &mut Decoder,
     wait: Option<Duration>,
 ) -> io::Result<()> {
+    shell.pending_signals(fds);
+    if shell.jump == Some(Jump::Return) {
+        shell.jump = None;
+        shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
+        return Ok(());
+    }
+    if shell.jump == Some(Jump::Exit) {
+        return Ok(());
+    }
+    if shell.options.contains("notify") {
+        shell.notify_jobs(fds);
+    }
+    let mut dispatched = false;
+    for (fd, (func, widget)) in shell.fd_handlers.clone() {
+        if !shell.fd_handlers.contains_key(&fd) {
+            continue;
+        }
+        let mut args = vec![fd.to_string().into_bytes()];
+        match platform::file(fds, fd).and_then(|f| platform::read_event(f, Duration::ZERO)) {
+            Ok(None) => continue,
+            Ok(Some(platform::ReadEvent::Data)) => {}
+            Ok(Some(platform::ReadEvent::Hangup)) => args.push(b"hup".to_vec()),
+            #[cfg(unix)]
+            Ok(Some(platform::ReadEvent::Error)) => args.push(b"err".to_vec()),
+            Err(_) => {
+                args.push(b"nval".to_vec());
+                shell.fd_handlers.remove(&fd);
+            }
+        }
+        dispatched = true;
+        let result = if widget {
+            shell.invoke(&String::from_utf8_lossy(&func), &args, fds)
+        } else {
+            shell.call_function(&func, &args, fds)
+        };
+        if let Err(e) = result {
+            shell.report(e, fds, None);
+            shell.fd_handlers.remove(&fd);
+        }
+    }
     let e = shell.editor.as_ref().unwrap();
     if let Some(w) = e.pending.clone() {
         if let Input::Byte(b) = decoder.raw(t, None)? {
@@ -330,7 +417,13 @@ fn perform(
         })
         .or_else(|| maps.get(".safe"))
         .unwrap();
-    let key = decoder.key(t, base, local.and_then(|s| maps.get(s)), wait)?;
+    let key = decoder.key(
+        t,
+        base,
+        local.and_then(|s| maps.get(s)),
+        wait,
+        dispatched || !shell.fd_handlers.is_empty() || shell.host.is_some(),
+    )?;
     let (keys, binding) = match key {
         Key::Resize => return Ok(()),
         Key::Eof => {
@@ -537,6 +630,7 @@ impl Interactive {
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
+                self.shell.notify_jobs(&self.fds);
                 let revision = self.shell.fd_revision;
                 self.shell.run_hook("precmd", &[], &self.fds);
                 self.shell.update_descriptors(revision, &mut self.fds);
@@ -618,6 +712,7 @@ impl Interactive {
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
                         break;
                     }
+                    self.shell.update_descriptors(0, &mut self.fds);
                     perform(&mut self.shell, &self.fds, term, &mut decoder, wait)?;
                 }
                 self.shell.editor_hook("zle-line-finish", &self.fds);
@@ -637,7 +732,12 @@ impl Interactive {
                     pre.clear();
                     continue;
                 }
-                Outcome::Eof if pre.is_empty() => break,
+                Outcome::Eof if pre.is_empty() => {
+                    if self.confirm_eof()? {
+                        break;
+                    }
+                    continue;
+                }
                 Outcome::Accept => {
                     pre.extend(e.line.text);
                     pre.push('\n');

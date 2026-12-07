@@ -10,14 +10,19 @@ mod session;
 mod zutil;
 pub use session::{InputResult, Interactive};
 mod glob;
+mod jobs;
+mod zpty;
+pub use jobs::execute_worker;
 pub mod history;
 mod output;
 mod params;
 mod pattern;
 mod platform;
 mod redirect;
+mod signals;
 #[cfg(test)]
 mod tests;
+mod timing;
 mod word;
 pub mod zle;
 
@@ -118,6 +123,20 @@ struct Definition {
 
 #[derive(Clone)]
 struct Runtime {
+    ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
+    in_pipeline: bool,
+    inherited_jobs: bool,
+    fd_handlers: BTreeMap<i32, (Vec<u8>, bool)>,
+    host: Option<signals::Host>,
+    traps: BTreeMap<String, Vec<u8>>,
+    in_trap: bool,
+    suppress_error: bool,
+    error_handled: bool,
+    jobs: jobs::Table,
+    substitutions: jobs::Table,
+    last_pid: u32,
+    worker: Option<PathBuf>,
+    checked_jobs: bool,
     modules: modules::Modules,
     permanent_fds: BTreeMap<i32, (u64, Option<Arc<std::fs::File>>)>,
     fd_revision: u64,
@@ -143,6 +162,7 @@ struct Runtime {
     scopes: Vec<HashMap<String, Saved>>,
     positional: Vec<Vec<u8>>,
     argzero: Vec<u8>,
+    shell_pid: u32,
     previous_arg: Vec<u8>,
     line: usize,
     options: HashSet<String>,
@@ -186,15 +206,23 @@ pub fn execute_with_args(
     name: &str,
     args: &[std::ffi::OsString],
 ) -> io::Result<Status> {
+    execute_with_worker(script, source, name, args, None)
+}
+
+/// Supply the zrsh executable when an embedded shell needs to run shell code
+/// in a background process, a process substitution, or a pseudoterminal.
+pub fn execute_with_worker(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+    args: &[std::ffi::OsString],
+    worker: Option<&std::path::Path>,
+) -> io::Result<Status> {
     let cwd = env::current_dir()?;
     let fds = platform::inherited()?;
-    Ok(run(
-        script,
-        source,
-        name,
-        new_runtime(name, cwd, args),
-        &fds,
-    ))
+    let mut state = new_runtime(name, cwd, args);
+    state.worker = worker.map(std::path::Path::to_path_buf);
+    Ok(run(script, source, name, state, &fds))
 }
 
 /// CLI startup shares the same state as the command or script it precedes.
@@ -221,6 +249,11 @@ pub fn execute_cli(
     if interactive {
         shell.options.insert("interactive".into());
     }
+    shell.worker = Some(env::current_exe()?);
+    shell.host = Some(Default::default());
+    if interactive {
+        shell.initialize_signals()?;
+    }
     shell.startup(&mut fds)?;
     Ok(run(script, source, name, shell.state, &fds))
 }
@@ -239,11 +272,12 @@ fn run(
         name,
         state,
     };
-    let last = if shell.jump == Some(Jump::Exit) {
-        shell.last
-    } else {
-        shell.list(&script.list, fds)
-    };
+    if shell.jump != Some(Jump::Exit) {
+        shell.list(&script.list, fds);
+    }
+    shell.dispatch_trap("EXIT", fds);
+    let last = shell.last;
+    shell.hangup_jobs(fds);
     Status {
         last,
         pipeline: shell.state.pipeline,
@@ -267,6 +301,20 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     }
     environment.set("PWD", cwd.as_os_str());
     Runtime {
+        ptys: Default::default(),
+        in_pipeline: false,
+        inherited_jobs: false,
+        fd_handlers: Default::default(),
+        host: None,
+        traps: Default::default(),
+        in_trap: false,
+        suppress_error: false,
+        error_handled: false,
+        jobs: jobs::Table::default(),
+        substitutions: jobs::Table::default(),
+        last_pid: 0,
+        worker: None,
+        checked_jobs: false,
         modules: Default::default(),
         permanent_fds: BTreeMap::new(),
         fd_revision: 0,
@@ -292,6 +340,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
         argzero: name.as_bytes().to_vec(),
+        shell_pid: std::process::id(),
         previous_arg: vec![],
         line: 1,
         options: [
@@ -303,6 +352,10 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "glob",
             "nomatch",
             "bareglobqual",
+            "hup",
+            "checkjobs",
+            "checkrunningjobs",
+            "debugbeforecmd",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -327,6 +380,15 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
 }
 
 impl<'a> Shell<'a> {
+    fn subshell(&self) -> Self {
+        let mut child = self.clone();
+        child.host = None;
+        child.inherited_jobs = true;
+        child.traps.remove("EXIT");
+        child.functions.remove(b"TRAPEXIT".as_slice());
+        child.options.remove("monitor");
+        child
+    }
     fn startup(&mut self, fds: &mut Descriptors) -> io::Result<()> {
         for file in [".zshenv", ".zshrc"] {
             if self.options.contains("norcs")
@@ -476,27 +538,63 @@ impl<'a> Shell<'a> {
     fn list_items(&mut self, list: &'a List<'a>, inherited: &Descriptors) -> i32 {
         let mut effective = inherited.clone();
         let mut revision = self.fd_revision;
-        let mut pipeline = |shell: &mut Self, pipe: &'a Pipeline<'a>| {
-            shell.eval_pipeline(pipe, &effective);
-            if revision != shell.fd_revision {
-                shell.update_descriptors(revision, &mut effective);
-                revision = shell.fd_revision;
-            }
-        };
         if list.is_empty() {
             return 0;
         }
         for item in list {
             if item.end != Terminator::Sync {
-                return self.report(Fault::unsupported("background jobs"), inherited, None);
+                self.last = match self.background(item, &effective) {
+                    Ok(()) => 0,
+                    Err(e) => self.report(e, &effective, None),
+                };
+                self.pipeline = vec![self.last];
+                continue;
             }
-            pipeline(self, &item.first);
-            for (op, pipe) in &item.rest {
+            for (i, (op, pipe)) in std::iter::once((None, &item.first))
+                .chain(item.rest.iter().map(|(op, p)| (Some(op), p)))
+                .enumerate()
+            {
                 if self.jump.is_some() {
                     break;
                 }
-                if (self.last == 0) == (*op == Logic::And) {
-                    pipeline(self, pipe);
+                if op.is_none_or(|op| (self.last == 0) == (*op == Logic::And)) {
+                    let suppress = self.suppress_error;
+                    self.suppress_error |= i < item.rest.len() || pipe.prefix == Some(Prefix::Not);
+                    let before = self.options.contains("debugbeforecmd");
+                    if before {
+                        self.dispatch_trap("DEBUG", &effective);
+                    }
+                    self.error_handled = false;
+                    self.eval_pipeline(pipe, &effective);
+                    if !before {
+                        self.dispatch_trap("DEBUG", &effective);
+                    }
+                    self.pending_signals(&effective);
+                    if self.last != 0
+                        && !self.suppress_error
+                        && !self.in_trap
+                        && !self.error_handled
+                        && self.jump.is_none()
+                    {
+                        self.dispatch_trap("ZERR", &effective);
+                        self.error_handled = true;
+                        if self.jump.is_none() {
+                            if self.options.contains("errexit") {
+                                self.jump = Some(Jump::Exit);
+                            } else if self.options.contains("errreturn") {
+                                self.jump = Some(if self.calls > 0 {
+                                    Jump::Return
+                                } else {
+                                    Jump::Exit
+                                });
+                            }
+                        }
+                    }
+                    self.suppress_error = suppress;
+                    if revision != self.fd_revision {
+                        self.update_descriptors(revision, &mut effective);
+                        revision = self.fd_revision;
+                    }
                 }
             }
             if self.jump.is_some() {
@@ -516,7 +614,21 @@ impl<'a> Shell<'a> {
                 Connected::new(),
                 false,
             )]),
-            _ => self.stages(pipe, fds),
+            _ if self.monitor_foreground()
+                && self.script.documents.is_empty()
+                && pipe
+                    .commands
+                    .last()
+                    .is_some_and(|cmd| self.native_command(cmd)) =>
+            {
+                self.foreground_pipeline(pipe, fds)
+            }
+            _ => {
+                let nested = std::mem::replace(&mut self.in_pipeline, true);
+                let result = self.stages(pipe, fds);
+                self.in_pipeline = nested;
+                result
+            }
         };
         self.pipeline = match result {
             Ok(statuses) => statuses,
@@ -558,7 +670,7 @@ impl<'a> Shell<'a> {
                     input = Some(Arc::new(reader));
                     fds.insert(1, Some(Arc::new(writer)));
                     connected.insert(1, Direction::Output);
-                    let mut child = self.clone();
+                    let mut child = self.subshell();
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let code = child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
                         (platform::process_status(code), child.jump)
@@ -609,7 +721,7 @@ impl<'a> Shell<'a> {
         }
         let mut temporary = HashMap::new();
         let result = (|| {
-            let words = match &cmd.form {
+            let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
@@ -620,6 +732,13 @@ impl<'a> Shell<'a> {
                 ),
                 _ => None,
             };
+            if let Some(p) = &mut words
+                && p.precommand == Some("builtin")
+                && p.words.first().is_some_and(|w| w == b"exec")
+            {
+                p.words.remove(0);
+                p.precommand = Some("exec");
+            }
             if let Some(p) = &words
                 && p.precommand == Some("exec")
                 && !p.words.is_empty()
@@ -652,20 +771,29 @@ impl<'a> Shell<'a> {
         let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
-        let finish = io.finish();
+        io.fds.clear();
         let status = match stage {
-            Stage::Running(child) => child.wait().unwrap_or(1),
+            Stage::Running(child) => {
+                if self.monitor_foreground() && io.has_relays() {
+                    // A stopped foreground process can retain a pipe until a later fg.
+                    thread::spawn(move || io.finish());
+                    return self.foreground_child(child, cmd.source).unwrap_or(1);
+                }
+                self.foreground_child(child, cmd.source).unwrap_or(1)
+            }
             Stage::Finished(code) => code,
         };
-        if finish.is_ok() { status } else { 1 }
+        if io.finish().is_ok() { status } else { 1 }
     }
 
     fn form(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> Result<i32> {
         match &cmd.form {
             Form::Group(body) => Ok(self.list(body, fds)),
             Form::Subshell(body) => {
-                let mut child = self.clone();
-                let code = child.list(body, fds);
+                let mut child = self.subshell();
+                child.list(body, fds);
+                child.dispatch_trap("EXIT", fds);
+                let code = child.last;
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;
                 }
@@ -676,7 +804,7 @@ impl<'a> Shell<'a> {
                 otherwise,
             } => {
                 for (test, body) in branches {
-                    let code = self.list(test, fds);
+                    let code = self.condition_list(test, fds);
                     if self.jump.is_some() {
                         return Ok(code);
                     }
@@ -693,7 +821,7 @@ impl<'a> Shell<'a> {
             } => {
                 let mut result = 0;
                 loop {
-                    let code = self.list(condition, fds);
+                    let code = self.condition_list(condition, fds);
                     if self.jump.is_some() {
                         return Ok(code);
                     }
@@ -781,11 +909,18 @@ impl<'a> Shell<'a> {
                 }
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
-                    let status = self.function_scope(None, &args, |sh| Ok(sh.list(body, fds)));
+                    let status = self.function_scope(None, &args, fds, |sh| Ok(sh.list(body, fds)));
                     self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
                 for key in self.expand_words(names, fds)? {
+                    if let Some(sig) = key
+                        .strip_prefix(b"TRAP")
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                    {
+                        self.install_trap(sig)?;
+                        self.traps.remove(sig);
+                    }
                     let saved = Definition {
                         no_alias: self.no_alias,
                         definition: word::bytes(definition, self.encoding).into(),
@@ -821,19 +956,23 @@ impl<'a> Shell<'a> {
                 }
                 Ok(code)
             }
-            other => Err(Fault::unsupported(match other {
-                Form::Select { .. } => "select",
-
-                Form::Time(_) => "time",
-                _ => unreachable!(),
-            })),
+            Form::Time(pipe) => self.timed(pipe.as_deref(), fds),
+            Form::Select { .. } => Err(Fault::unsupported("select")),
+            Form::Simple(_) => unreachable!("simple command already prepared"),
         }
     }
 
+    fn condition_list(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
+        let saved = std::mem::replace(&mut self.suppress_error, true);
+        let code = self.list(list, fds);
+        self.suppress_error = saved;
+        code
+    }
     fn function_scope(
         &mut self,
         name: Option<&[u8]>,
         args: &[Vec<u8>],
+        fds: &Descriptors,
         work: impl FnOnce(&mut Self) -> Result<i32>,
     ) -> Result<i32> {
         if self.calls >= 500 {
@@ -854,7 +993,38 @@ impl<'a> Shell<'a> {
         let optind = self.snapshot("OPTIND");
         let optchar = std::mem::take(&mut self.optchar);
         self.variables.remove("OPTIND");
-        let status = work(self);
+        let saved_traps = self.traps.clone();
+        let saved_funcs = self
+            .functions
+            .iter()
+            .filter(|(k, _)| k.starts_with(b"TRAP"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>();
+        let exit = self.traps.remove("EXIT");
+        let exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
+        let mut status = work(self);
+        let local_exit = self.traps.remove("EXIT");
+        let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
+        if self.options.contains("localtraps") {
+            self.traps = saved_traps;
+            self.functions.retain(|k, _| !k.starts_with(b"TRAP"));
+            self.functions.extend(saved_funcs);
+            if self.host.is_some() {
+                for &sig in signals::NAMES {
+                    if let Err(e) = self.sync_trap(sig) {
+                        status = Err(e);
+                        break;
+                    }
+                }
+            }
+        } else {
+            if let Some(body) = exit {
+                self.traps.insert("EXIT".into(), body);
+            }
+            if let Some(func) = exit_func {
+                self.functions.insert(b"TRAPEXIT".to_vec(), func);
+            }
+        }
         self.restore(HashMap::from([("OPTIND".into(), optind)]));
         self.optchar = optchar;
         self.callstack.pop();
@@ -867,6 +1037,23 @@ impl<'a> Shell<'a> {
         self.positional = argv;
         self.argzero = zero;
         self.calls -= 1;
+        if (local_exit.is_some() || local_exit_func.is_some())
+            && let Ok(code) = status
+        {
+            let outer = self.traps.remove("EXIT");
+            let outer_func = self.functions.remove(b"TRAPEXIT".as_slice());
+            self.traps.extend(local_exit.map(|v| ("EXIT".into(), v)));
+            self.functions
+                .extend(local_exit_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
+            self.last = code;
+            self.dispatch_trap("EXIT", fds);
+            status = Ok(self.last);
+            self.traps.remove("EXIT");
+            self.functions.remove(b"TRAPEXIT".as_slice());
+            self.traps.extend(outer.map(|v| ("EXIT".into(), v)));
+            self.functions
+                .extend(outer_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
+        }
         if self.jump == Some(Jump::Return) {
             self.jump = None;
         }
@@ -888,6 +1075,9 @@ impl<'a> Shell<'a> {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
+        if precommand.is_none() && name.starts_with(b"%") {
+            return self.job_builtin("fg", words, fds).map(Stage::Finished);
+        }
         if let Some(result) = self.builtin(name, args, fds) {
             return result.map(Stage::Finished);
         }
@@ -908,6 +1098,9 @@ impl<'a> Shell<'a> {
                 Ok(0)
             }
             b"exit" | b"return" => {
+                if name == b"exit" && self.warn_jobs(fds)? {
+                    return Ok(Stage::Finished(1));
+                }
                 let name = String::from_utf8_lossy(name);
                 let code = match args {
                     [] => self.last,
@@ -925,7 +1118,6 @@ impl<'a> Shell<'a> {
                 builtin: Some("cd"),
                 ..e
             }),
-            b"jobs" | b"fg" | b"bg" => Err(Fault::unsupported(String::from_utf8_lossy(name))),
             _ if precommand == Some("builtin") => Err(Fault::error(format!(
                 "no such builtin: {}",
                 String::from_utf8_lossy(name)
@@ -1035,13 +1227,31 @@ impl<'a> Shell<'a> {
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<platform::Child> {
+        self.launch_external(
+            name,
+            args,
+            fds,
+            if self.monitor_foreground() {
+                platform::Launch::Group
+            } else {
+                platform::Launch::Inherited
+            },
+        )
+    }
+    fn launch_external(
+        &self,
+        name: &[u8],
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        launch: platform::Launch<'_>,
+    ) -> Result<platform::Child> {
         let native = word::native(name)?;
         let argv = args
             .iter()
             .map(|arg| word::native(arg))
             .collect::<Result<Vec<_>>>()?;
-        let child =
-            platform::spawn(native, &argv, &self.cwd, fds, &self.environment).map_err(|e| {
+        let child = platform::spawn(native, &argv, &self.cwd, fds, &self.environment, launch)
+            .map_err(|e| {
                 let name = native.to_string_lossy();
                 let (code, message) = if e.kind() == io::ErrorKind::NotFound {
                     let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {

@@ -12,13 +12,14 @@ const CATALOG: &[(&str, &str)] = &[
         "b:compadd b:compset c:prefix c:suffix c:between c:after",
     ),
     ("zsh/complist", ""),
+    ("zsh/zpty", "b:zpty"),
     (
         "zsh/computil",
         "b:compdescribe b:comparguments b:compvalues b:compquote b:comptags b:comptry b:compfiles b:compgroups",
     ),
     (
         "zsh/parameter",
-        "p:parameters p:commands p:functions p:funcstack p:builtins p:options p:modules p:history p:aliases",
+        "p:parameters p:commands p:functions p:funcstack p:builtins p:options p:modules p:history p:aliases p:jobstates p:jobtexts",
     ),
     ("zsh/zutil", "b:zformat b:zstyle b:zregexparse b:zparseopts"),
     (

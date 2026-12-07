@@ -1,0 +1,218 @@
+// Trap dispatch follows Src/signals.c. Copyright (c) 1992-1997 Paul Falstad.
+// See LICENSE.md. Windows uses the Linux signal vocabulary at the shell boundary.
+use super::*;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+static PENDING: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn queue(sig: i32) {
+    if (1..32).contains(&sig) {
+        PENDING.fetch_or(1 << sig, Ordering::Relaxed);
+    }
+}
+pub(super) type Host = Arc<Mutex<platform::SignalHandlers>>;
+pub(super) const NAMES: &[&str] = &[
+    "EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+    "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
+    "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+pub(super) fn number(s: &str) -> Result<i32> {
+    let upper = s.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let name = match name {
+        "IOT" => "ABRT",
+        "CLD" => "CHLD",
+        "POLL" => "IO",
+        s => s,
+    };
+    name.parse::<usize>()
+        .ok()
+        .filter(|&v| v < NAMES.len())
+        .or_else(|| NAMES.iter().position(|&v| v == name))
+        .map(|v| v as i32)
+        .ok_or_else(|| Fault::error(format!("unknown signal: {s}")))
+}
+fn canonical(s: &[u8]) -> Result<&'static str> {
+    let s = String::from_utf8_lossy(s);
+    match s.as_ref() {
+        "DEBUG" => Ok("DEBUG"),
+        "ZERR" | "ERR" => Ok("ZERR"),
+        _ => Ok(NAMES[number(&s)? as usize]),
+    }
+}
+impl Shell<'_> {
+    pub(super) fn initialize_signals(&self) -> io::Result<()> {
+        for sig in [
+            "QUIT", "INT", "TERM", "TSTP", "TTIN", "TTOU", "CHLD", "WINCH",
+        ] {
+            self.sync_trap(sig)
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        Ok(())
+    }
+    pub(super) fn sync_trap(&self, sig: &str) -> Result<()> {
+        if let Some(host) = &self.host
+            && let Some(n) = NAMES.iter().position(|&s| s == sig)
+            && n != 0
+        {
+            let interactive = self.options.contains("interactive");
+            let installed = self.traps.contains_key(sig)
+                || self.functions.contains_key(format!("TRAP{sig}").as_bytes());
+            let mut host = host.lock().unwrap();
+            if installed {
+                host.watch(n as i32)?;
+            } else if sig == "QUIT"
+                || interactive && sig == "TERM"
+                || self.options.contains("monitor") && matches!(sig, "TSTP" | "TTIN" | "TTOU")
+            {
+                host.ignore(n as i32)?;
+            } else if interactive && matches!(sig, "INT" | "CHLD" | "WINCH") {
+                host.watch(n as i32)?;
+            } else {
+                host.unwatch(n as i32);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn install_trap(&mut self, name: &str) -> Result<()> {
+        if matches!(name, "KILL" | "STOP") {
+            return Err(Fault::error(format!("cannot trap SIG{name}")));
+        }
+        if self.options.contains("monitor") && matches!(name, "TSTP" | "TTIN" | "TTOU") {
+            return Err(Fault::error(format!(
+                "can't trap SIG{name} in interactive shells"
+            )));
+        }
+        if let Some(host) = &self.host
+            && let Some(sig) = NAMES.iter().position(|&s| s == name)
+            && sig != 0
+        {
+            host.lock().unwrap().watch(sig as i32)?;
+        }
+        Ok(())
+    }
+    pub(super) fn trap_builtin(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
+        let Some((action, rest)) = args.split_first() else {
+            for &sig in NAMES.iter().chain(["ZERR", "DEBUG"].iter()) {
+                if let Some(body) = self.traps.get(sig) {
+                    let quoted = if !body.is_empty()
+                        && body
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
+                    {
+                        String::from_utf8_lossy(body).into_owned()
+                    } else {
+                        format!("'{}'", String::from_utf8_lossy(body).replace('\'', "'\\''"))
+                    };
+                    writeln!(platform::file(fds, 1)?, "trap -- {quoted} {sig}")?;
+                } else if let Some(f) = self.functions.get(format!("TRAP{sig}").as_bytes()) {
+                    writeln!(
+                        platform::file(fds, 1)?,
+                        "{}",
+                        String::from_utf8_lossy(&f.listing())
+                    )?;
+                }
+            }
+            return Ok(0);
+        };
+        let reset = action == b"-" || action.iter().all(u8::is_ascii_digit) && !action.is_empty();
+        let selected = if reset && action != b"-" { args } else { rest };
+        let names = if selected.is_empty() && reset {
+            NAMES.iter().copied().chain(["ZERR", "DEBUG"]).collect()
+        } else {
+            selected
+                .iter()
+                .map(|v| canonical(v))
+                .collect::<Result<Vec<_>>>()?
+        };
+        if names.is_empty() {
+            return Err(Fault::error("signal required"));
+        }
+        for sig in names {
+            if !reset {
+                self.install_trap(sig)?;
+            }
+            self.functions.remove(format!("TRAP{sig}").as_bytes());
+            if reset {
+                self.traps.remove(sig);
+                self.sync_trap(sig)?;
+            } else {
+                self.traps.insert(sig.into(), action.clone());
+            }
+        }
+        Ok(0)
+    }
+    pub(super) fn dispatch_trap(&mut self, sig: &str, fds: &Descriptors) -> bool {
+        if self.in_trap {
+            return false;
+        }
+        let func = format!("TRAP{sig}").into_bytes();
+        let body = self.traps.get(sig).cloned();
+        if body.is_none() && !self.functions.contains_key(&func) {
+            return false;
+        }
+        let status = self.last;
+        let pipeline = self.pipeline.clone();
+        let jump = self.jump.take();
+        self.in_trap = true;
+        let result = if let Some(body) = body {
+            self.evaluate(&body, self.name, fds, None)
+        } else {
+            let n = NAMES
+                .iter()
+                .position(|&s| s == sig)
+                .unwrap_or(if sig == "ZERR" { 32 } else { 33 });
+            let r = self.call_function(&func, &[n.to_string().into_bytes()], fds);
+            if matches!(r,Ok(n) if n!=0) && sig != "EXIT" {
+                self.jump = Some(Jump::Return);
+            }
+            r
+        };
+        self.in_trap = false;
+        let code = result.unwrap_or_else(|e| self.report(e, fds, None));
+        if self.jump.is_none() {
+            self.last = status;
+            self.pipeline = pipeline;
+            self.jump = jump;
+        } else {
+            self.last = code;
+        }
+        true
+    }
+    #[cfg(windows)]
+    pub(super) fn child_trap(&mut self, fds: &Descriptors) {
+        if !self.in_trap && self.jobs.completed_children() {
+            self.dispatch_trap("CHLD", fds);
+        }
+    }
+    pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
+        if self.host.is_none() || self.in_trap {
+            return None;
+        }
+        #[cfg(windows)]
+        self.child_trap(fds);
+        let bits = PENDING.swap(0, Ordering::Relaxed);
+        let mut caught = None;
+        for (n, &sig) in NAMES.iter().enumerate().skip(1) {
+            if bits & (1 << n) == 0 {
+                continue;
+            }
+            if self.dispatch_trap(sig, fds) {
+                caught = Some(n as i32);
+            } else if !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
+                && !(self.options.contains("interactive")
+                    && matches!(sig, "TERM" | "TSTP" | "TTIN" | "TTOU"))
+            {
+                self.last = 128 + n as i32;
+                self.jump = Some(if sig == "INT" && self.options.contains("interactive") {
+                    Jump::Return
+                } else {
+                    Jump::Exit
+                });
+            }
+        }
+        caught
+    }
+}

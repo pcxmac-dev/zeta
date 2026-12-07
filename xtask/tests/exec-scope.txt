@@ -42,6 +42,46 @@ Redirections in both function definition and command line
 return (1)
 return (2)
 "return" in "if" or "while" conditional
+EXIT trap environment
+TRAPEXIT
+TRAPZERR
+trap ZERR
+The status of recently exited background jobs is recorded
+
+[A06assign.ztst]
+Assign $? to array (true)
+Assign $? to array (false)
+Assign $? to array with typeset (true)
+Assign $? to array with typeset (false)
+Append $? to array (true+false)
+append scalar to unset scalar
+append to scalar
+add to integer
+add array to existing array
+
+[A08time.ztst]
+`time' keyword (status only)
+`time' simple assignment
+`time' for-loop with arithmetic condition
+`time' of failed builtin with errexit
+
+[C03traps.ztst]
+Nested `trap ... EXIT'
+Nested TRAPEXIT
+Nested `trap - EXIT' on `trap ... EXIT'
+Nested `trap - EXIT' on `TRAPEXIT'
+EXIT traps on functions when exiting from function
+EXIT traps on a script
+Outputting traps correctly
+Nested `trap ... INT', not triggered
+Nested `trap - INT' on untriggered `trap ... INT'
+basic localtraps handling
+more sophisticated error trapping
+ksh-style EXIT traps preserve return value
+Force return of containing function from TRAPZERR.
+Return with non-zero status triggered from within trap '...' ZERR.
+Normal return from TRAPZERR.
+Return with zero status triggered from within trap '...' ZERR.
 
 [B01cd.ztst]
 Implicit cd with unset HOME.
@@ -508,3 +548,5 @@ spec quoting indicators, -Q vs -q
 -q: min-width specifier ignores extra %s
 -q: max-width specifier ignores extra %s
 -q: ternary width test ignores extra %s
+[X06termquery.ztst]
+Noninteractive shells do not emit OSC 133 markers after loading ZLE

@@ -1,4 +1,6 @@
 use super::*;
+mod permissions;
+pub(crate) use permissions::{file_access, identity, identity_name};
 use std::{
     mem::{size_of, size_of_val},
     os::windows::{
@@ -14,6 +16,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType},
     System::{
         Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
         SystemInformation::GetSystemDirectoryW,
         Threading::*,
     },
@@ -135,30 +138,46 @@ fn quote(s: &str) -> String {
 
 struct Attributes(Vec<usize>);
 impl Attributes {
-    fn new(handles: &[HANDLE]) -> io::Result<Self> {
+    fn new(handles: &[HANDLE], pty: Option<&Pty>) -> io::Result<Self> {
         let mut bytes = 0;
+        let count = u32::from(!handles.is_empty()) + u32::from(pty.is_some());
         // SAFETY: the first call queries the buffer size. Vec<usize> gives the
         // requested alignment and keeps the backing memory stable through spawn.
         unsafe {
-            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes);
+            InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut bytes);
             if bytes == 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-            if InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut bytes) == 0
+            if InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
+                == 0
             {
                 return Err(io::Error::last_os_error());
             }
             let mut attrs = Self(storage);
-            if UpdateProcThreadAttribute(
-                attrs.ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null(),
-            ) == 0
+            if !handles.is_empty()
+                && UpdateProcThreadAttribute(
+                    attrs.ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(handles),
+                    ptr::null_mut(),
+                    ptr::null(),
+                ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(pty) = pty
+                && UpdateProcThreadAttribute(
+                    attrs.ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    pty.0 as *const _,
+                    size_of::<isize>(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                ) == 0
             {
                 return Err(io::Error::last_os_error());
             }
@@ -263,7 +282,20 @@ pub(super) fn spawn(
     cwd: &Path,
     fds: &Descriptors,
     environment: &Environment,
+    launch: Launch<'_>,
 ) -> io::Result<Child> {
+    // Each direct stage needs its own console group. The pipeline backend
+    // broadcasts to those groups since CreateProcess cannot join an existing one.
+    let grouped = match launch {
+        Launch::Inherited => false,
+        Launch::Join(leader) => leader != 0,
+        _ => true,
+    };
+    let pty = if let Launch::Pty(pty) = launch {
+        Some(pty)
+    } else {
+        None
+    };
     let (path, line) = command_line(path, name, args)?;
     let path = wide(path.as_os_str())?;
     let cwd = wide(cwd.as_os_str())?;
@@ -326,14 +358,18 @@ pub(super) fn spawn(
         let at = 4 + count + fd * size_of::<HANDLE>();
         block[at..at + size_of::<HANDLE>()].copy_from_slice(&(raw as usize).to_ne_bytes());
     }
-    let mut attrs = if handles.is_empty() {
+    let mut attrs = if handles.is_empty() && pty.is_none() {
         None
     } else {
-        Some(Attributes::new(&handles)?)
+        Some(Attributes::new(&handles, pty)?)
     };
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.dwFlags = if pty.is_none() {
+        STARTF_USESTDHANDLES
+    } else {
+        0
+    };
     [
         startup.StartupInfo.hStdInput,
         startup.StartupInfo.hStdOutput,
@@ -346,13 +382,28 @@ pub(super) fn spawn(
     // SAFETY: all pointers refer to live NUL-terminated buffers or the
     // initialized startup structures above. Returned handles are newly owned.
     unsafe {
+        let job = if grouped {
+            let raw = CreateJobObjectW(ptr::null(), ptr::null());
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Some(OwnedHandle::from_raw_handle(raw))
+        } else {
+            None
+        };
         if CreateProcessW(
             path.as_ptr(),
             line.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
             i32::from(!handles.is_empty()),
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+                | if grouped {
+                    CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+                } else {
+                    0
+                },
             env_block.as_ptr().cast(),
             cwd.as_ptr(),
             &startup.StartupInfo,
@@ -361,30 +412,280 @@ pub(super) fn spawn(
         {
             return Err(io::Error::last_os_error());
         }
-        drop(OwnedHandle::from_raw_handle(process.hThread));
-        Ok(Child(OwnedHandle::from_raw_handle(process.hProcess)))
+        let thread = OwnedHandle::from_raw_handle(process.hThread);
+        let handle = OwnedHandle::from_raw_handle(process.hProcess);
+        if let Some(group) = &job
+            && (AssignProcessToJobObject(group.as_raw_handle(), handle.as_raw_handle()) == 0
+                || ResumeThread(thread.as_raw_handle()) == u32::MAX)
+        {
+            let error = io::Error::last_os_error();
+            TerminateProcess(handle.as_raw_handle(), 1);
+            return Err(error);
+        }
+        Ok(Child {
+            handle,
+            job,
+            pid: process.dwProcessId,
+        })
     }
 }
 
-pub(crate) struct Child(OwnedHandle);
+pub(crate) struct Child {
+    handle: OwnedHandle,
+    job: Option<OwnedHandle>,
+    pid: u32,
+}
 impl Child {
     pub(crate) fn wait(self) -> io::Result<i32> {
-        let Self(handle) = self;
+        match self.event(true)? {
+            Some(JobState::Done(code)) => Ok(code),
+            _ => Err(io::Error::other("invalid process wait result")),
+        }
+    }
+}
+impl JobBackend for Child {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        if let Some(group) = &self.job
+            && matches!(sig, 9 | 15)
+        {
+            return if unsafe { TerminateJobObject(group.as_raw_handle(), (128 + sig) as u32) } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+        }
+        if matches!(sig, 2 | 3) {
+            // CTRL_C_EVENT cannot target a group. CTRL_BREAK_EVENT can.
+            use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+            return if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid) } == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+        }
+        send_signal(self.pid as i32, sig)
+    }
+    fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+        let handle = &self.handle;
         let mut code = 0;
         // SAFETY: the process handle remains owned until the wait completes.
         unsafe {
-            if WaitForSingleObject(handle.as_raw_handle(), INFINITE) != WAIT_OBJECT_0
-                || GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0
+            let result =
+                WaitForSingleObject(handle.as_raw_handle(), if block { INFINITE } else { 0 });
+            if result == windows_sys::Win32::Foundation::WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            if result != WAIT_OBJECT_0 || GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0
             {
                 return Err(io::Error::last_os_error());
             }
         }
+        if let Ok([user, kernel]) = process_times(handle.as_raw_handle()) {
+            CHILD_USER.fetch_add(user, std::sync::atomic::Ordering::Relaxed);
+            CHILD_KERNEL.fetch_add(kernel, std::sync::atomic::Ordering::Relaxed);
+        }
         // STATUS_CONTROL_C_EXIT is the Windows console interrupt termination.
-        Ok(if code == 0xc000013a { 130 } else { code as i32 })
+        Ok(Some(JobState::Done(if code == 0xc000013a {
+            130
+        } else {
+            code as i32
+        })))
+    }
+}
+pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
+    if pid <= 0 || !matches!(sig, 0 | 9 | 15) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "signal unavailable for this Windows process",
+        ));
+    }
+    unsafe {
+        let raw = OpenProcess(
+            if sig == 0 {
+                PROCESS_QUERY_LIMITED_INFORMATION
+            } else {
+                PROCESS_TERMINATE
+            },
+            0,
+            pid as u32,
+        );
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = OwnedHandle::from_raw_handle(raw);
+        if sig != 0 && TerminateProcess(handle.as_raw_handle(), (128 + sig) as u32) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+pub(crate) struct Foreground;
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalModes;
+use std::sync::atomic::AtomicU64;
+static CHILD_USER: AtomicU64 = AtomicU64::new(0);
+static CHILD_KERNEL: AtomicU64 = AtomicU64::new(0);
+fn process_times(handle: HANDLE) -> io::Result<[u64; 2]> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let [mut create, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    if unsafe { GetProcessTimes(handle, &mut create, &mut end, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok([user, kernel].map(|v| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime)))
+}
+pub(crate) fn cpu_times() -> io::Result<[f64; 4]> {
+    let [user, kernel] = process_times(unsafe { GetCurrentProcess() })?;
+    Ok([
+        user,
+        kernel,
+        CHILD_USER.load(std::sync::atomic::Ordering::Relaxed),
+        CHILD_KERNEL.load(std::sync::atomic::Ordering::Relaxed),
+    ]
+    .map(|v| v as f64 / 1e7))
+}
+pub(crate) struct Pty(isize, bool);
+pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, SetConsoleMode,
+    };
+    let input = File::options().read(true).write(true).open("CONIN$")?;
+    let output = Arc::new(File::options().read(true).write(true).open("CONOUT$")?);
+    let mut mode = 0;
+    unsafe {
+        if GetConsoleMode(input.as_raw_handle(), &mut mode) == 0
+            || SetConsoleMode(
+                input.as_raw_handle(),
+                if echo {
+                    mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+                } else {
+                    mode & !ENABLE_ECHO_INPUT
+                },
+            ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    fds.insert(0, Some(Arc::new(input)));
+    fds.insert(1, Some(output.clone()));
+    fds.insert(2, Some(output));
+    Ok(())
+}
+impl Pty {
+    pub(crate) fn echo(&self) -> bool {
+        self.1
+    }
+    pub(crate) fn open(echo: bool) -> io::Result<(Self, File, File)> {
+        use windows_sys::Win32::System::Console::{COORD, CreatePseudoConsole};
+        let (input, write) = pipe()?;
+        let (read, output) = pipe()?;
+        let mut console = 0;
+        let result = unsafe {
+            CreatePseudoConsole(
+                COORD { X: 80, Y: 24 },
+                input.as_raw_handle(),
+                output.as_raw_handle(),
+                0,
+                &mut console,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(result & 0xffff));
+        }
+        Ok((Self(console, echo), read, write))
+    }
+}
+impl Drop for Pty {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Console::ClosePseudoConsole(self.0);
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct SignalHandlers(u32);
+static CONSOLE_SIGNALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+unsafe extern "system" fn record(event: u32) -> i32 {
+    let sig = match event {
+        0 => 2,
+        1 => 3,
+        _ => return 0,
+    };
+    if CONSOLE_SIGNALS.load(std::sync::atomic::Ordering::Relaxed) & (1 << sig) == 0 {
+        return 0;
+    }
+    crate::signals::queue(sig);
+    1
+}
+impl SignalHandlers {
+    pub(crate) fn ignore(&mut self, sig: i32) -> io::Result<()> {
+        self.watch(sig)
+    }
+    pub(crate) fn unwatch(&mut self, sig: i32) {
+        if self.0 & (1 << sig) == 0 {
+            return;
+        }
+        self.0 &= !(1 << sig);
+        CONSOLE_SIGNALS.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        if self.0 == 0 {
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(record), 0);
+            }
+        }
+    }
+    pub(crate) fn watch(&mut self, sig: i32) -> io::Result<()> {
+        if !matches!(sig, 2 | 3) {
+            return Ok(());
+        }
+        if self.0 == 0
+            && unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(record), 1)
+            } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.0 |= 1 << sig;
+        CONSOLE_SIGNALS.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+impl Drop for SignalHandlers {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(record), 0);
+            }
+            CONSOLE_SIGNALS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+pub(crate) fn set_title(title: &str) -> io::Result<()> {
+    let value = wide(OsStr::new(title))?;
+    if unsafe { windows_sys::Win32::System::Console::SetConsoleTitleW(value.as_ptr()) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+impl Foreground {
+    pub(crate) fn modes(&self) -> io::Result<TerminalModes> {
+        Ok(TerminalModes)
+    }
+    pub(crate) fn restore(&self, _: &TerminalModes) -> io::Result<()> {
+        Ok(())
+    }
+    pub(crate) fn take(_: u32) -> io::Result<Option<Self>> {
+        Ok(None)
     }
 }
 
-pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
+pub(crate) fn read_event(
+    file: &File,
+    timeout: std::time::Duration,
+) -> io::Result<Option<ReadEvent>> {
     use windows_sys::Win32::{
         Foundation::{ERROR_BROKEN_PIPE, WAIT_TIMEOUT},
         System::Pipes::PeekNamedPipe,
@@ -395,8 +696,8 @@ pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<boo
         return match unsafe {
             WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
         } {
-            WAIT_OBJECT_0 => Ok(true),
-            WAIT_TIMEOUT => Ok(false),
+            WAIT_OBJECT_0 => Ok(Some(ReadEvent::Data)),
+            WAIT_TIMEOUT => Ok(None),
             _ => Err(io::Error::last_os_error()),
         };
     }
@@ -416,16 +717,16 @@ pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<boo
         {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                return Ok(true);
+                return Ok(Some(ReadEvent::Hangup));
             }
             return Err(err);
         }
         if available > 0 {
-            return Ok(true);
+            return Ok(Some(ReadEvent::Data));
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return Ok(false);
+            return Ok(None);
         }
         std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
     }
