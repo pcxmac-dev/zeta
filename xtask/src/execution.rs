@@ -39,6 +39,7 @@ struct Case {
     code: String,
     expected: Streams,
     stdin: Vec<u8>,
+    any_stderr: bool,
 }
 
 fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
@@ -84,6 +85,7 @@ fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
                     ..Streams::default()
                 },
                 stdin: vec![],
+                any_stderr: false,
             };
             while let Some((_, record)) = lines.peek().copied() {
                 let target = match record.first() {
@@ -93,6 +95,11 @@ fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
                     Some(b'#') | Some(b'F')
                         if record.starts_with(b"#") || record.starts_with(b"F:") =>
                     {
+                        lines.next();
+                        continue;
+                    }
+                    Some(b'*') if record == b"*?*" => {
+                        case.any_stderr = true;
                         lines.next();
                         continue;
                     }
@@ -160,6 +167,9 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
         fs::write(cwd.join("out2"), b"This is out2\n")?;
     }
     let suite = case.id.split(':').next().unwrap_or_default();
+    if suite == "B06fc.ztst" {
+        fs::write(cwd.join("fcl"), b"fc -l foo\n")?;
+    }
     if suite == "E01options.ztst" {
         fs::create_dir(cwd.join("tmpcd"))?;
         fs::create_dir(cwd.join("homedir"))?;
@@ -243,6 +253,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
                     code: String::from_utf8(chunk.code).map_err(io::Error::other)?,
                     expected: Streams::default(),
                     stdin: vec![],
+                    any_stderr: false,
                 })
             })
             .collect::<io::Result<_>>()?
@@ -307,7 +318,10 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
             .entry(case.id.split(':').next().unwrap_or_default())
             .or_insert((0, 0));
         count.1 += 1;
-        if result == *expected {
+        if result.status == expected.status
+            && result.stdout == expected.stdout
+            && (case.any_stderr || result.stderr == expected.stderr)
+        {
             count.0 += 1;
             passed += 1;
         } else {

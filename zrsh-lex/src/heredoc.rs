@@ -8,6 +8,7 @@ pub struct HereDoc {
     encoding: SourceEncoding,
     pub quoted: bool,
     pub strip_tabs: bool,
+    pub terminated: bool,
     pub text: String,
 }
 
@@ -73,6 +74,7 @@ impl HereDoc {
             encoding,
             quoted,
             strip_tabs,
+            terminated: false,
             text: String::new(),
         }
     }
@@ -108,6 +110,7 @@ impl HereDoc {
                     .eq(self.delimiter_bytes.iter().copied()),
             };
             if matches {
+                self.terminated = true;
                 return pos;
             }
             self.text.push_str(&line);

@@ -64,6 +64,91 @@ fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
     })
 }
 
+/// Original byte ranges for interactive history. Quoted words and nested substitutions
+/// retain their spelling. Here-document bodies and comments bypass bang expansion.
+#[derive(Default)]
+pub struct HistoryTokens {
+    pub words: Vec<std::ops::Range<usize>>,
+    pub literal: Vec<std::ops::Range<usize>>,
+}
+
+pub fn history_tokens(source: &DecodedSource<'_>, comments: bool) -> HistoryTokens {
+    let mut lex = Lexer {
+        source,
+        encoding: source.encoding(),
+        pos: 0,
+        options: Options {
+            interactive: true,
+            interactive_comments: comments,
+            ..Default::default()
+        },
+        depth: 0,
+        depth_limit: 16,
+        substitution,
+    };
+    let len = |s: &str| match source.encoding() {
+        SourceEncoding::Utf8 => s.len(),
+        SourceEncoding::SingleByte => s.chars().count(),
+    };
+    let mut result = HistoryTokens::default();
+    let mut context = Command;
+    let mut byte = 0;
+    let mut delimiter = None;
+    let mut pending = Vec::<HereDoc>::new();
+    while lex.pos < source.len() {
+        let previous = lex.pos;
+        let token = match lex.next(context) {
+            Ok(token) => token,
+            Err(_) => {
+                // !# and explicitly injected history can end in a partial word.
+                let rest = &source[previous..];
+                let raw = rest.trim_start_matches([' ', '\t']);
+                if !raw.is_empty() {
+                    let end = byte + len(rest);
+                    result.words.push(end - len(raw)..end);
+                }
+                break;
+            }
+        };
+        let gap = &source[previous..token.start];
+        let start = byte + len(gap);
+        if comments && let Some(i) = gap.find('#') {
+            result.literal.push(byte + len(&gap[..i])..start);
+        }
+        byte = start + len(token.raw);
+        if token.kind == Kind::End {
+            break;
+        }
+        if token.kind == Kind::Newline {
+            for mut doc in pending.drain(..) {
+                let end = doc.read(source, lex.pos);
+                let stop = byte + len(&source[lex.pos..end]);
+                result.literal.push(byte..stop);
+                byte = stop;
+                lex.pos = end;
+            }
+        } else {
+            result.words.push(start..byte);
+            if let Some(tabs) = delimiter.take() {
+                pending.push(HereDoc::with_encoding(token.raw, tabs, false, lex.encoding));
+            }
+            if token.kind == Kind::Redirection {
+                delimiter = match token.raw.trim_start_matches(|c: char| c.is_ascii_digit()) {
+                    "<<" => Some(false),
+                    "<<-" => Some(true),
+                    _ => None,
+                };
+            }
+        }
+        context = if matches!(token.kind, Kind::Operator | Kind::Newline) {
+            Command
+        } else {
+            Argument
+        };
+    }
+    result
+}
+
 /// Return the byte offset immediately after a command substitution's closing parenthesis.
 pub fn command_sub_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
     word_boundary(source, encoding, substitution)

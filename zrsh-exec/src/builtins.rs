@@ -29,6 +29,9 @@ const BUILTINS: &[&str] = &[
     "which",
     "whence",
     "pwd",
+    "fc",
+    "history",
+    "r",
     "cd",
     "exit",
     "return",
@@ -472,6 +475,10 @@ impl Shell<'_> {
             (name, args)
         };
         Some((|| match name {
+            "fc" | "history" | "r" => self.fc(name, args, fds).map_err(|e| Fault {
+                builtin: Some("fc"),
+                ..e
+            }),
             "break" => {
                 self.jump = Some(Jump::Break);
                 Ok(0)
@@ -798,6 +805,20 @@ impl Shell<'_> {
                 | "ksharrays"
                 | "kshzerosubscript"
                 | "cdsilent"
+                | "banghist"
+                | "histverify"
+                | "histignoredups"
+                | "histignorealldups"
+                | "histignorespace"
+                | "histreduceblanks"
+                | "histnostore"
+                | "histexpiredupsfirst"
+                | "histfindnodups"
+                | "extendedhistory"
+                | "incappendhistory"
+                | "sharehistory"
+                | "appendhistory"
+                | "interactivecomments"
         ) {
             return Err(Fault::error(format!("no such option: {name}")));
         }

@@ -202,6 +202,7 @@ impl Shell<'_> {
         let mut abbreviate = false;
         let mut pattern = None;
         let mut destination = None;
+        let mut history = false;
         if name == "printf" {
             if let [flag, key, rest @ ..] = args
                 && flag == b"-v"
@@ -235,6 +236,7 @@ impl Shell<'_> {
                         b'n' | b'l' | b'r' => mode.push(flag),
                         b'R' => mode.push(b'r'),
                         b'N' => nul = true,
+                        b's' => history = true,
                         b'o' => sort = true,
                         b'O' => {
                             sort = true;
@@ -313,6 +315,21 @@ impl Shell<'_> {
                 }
             }
         }
+        if history && fmt.is_none() {
+            if !mode.contains(&b'r') {
+                for v in &mut values {
+                    let mut decoded = vec![];
+                    escapes(v, &mut decoded, false);
+                    *v = decoded;
+                }
+            }
+            self.history_settings()?;
+            let event = self.history.inject_words(&values);
+            if event == self.active_event {
+                self.active_event = None;
+            }
+            return Ok(0);
+        }
         let mode_no_newline = mode.contains(&b'n');
         let bytes = if let Some(fmt) = fmt {
             let mut bytes = vec![];
@@ -348,7 +365,13 @@ impl Shell<'_> {
             argv.extend(values);
             output(false, &argv)?
         };
-        if let Some(key) = destination {
+        if history {
+            self.history_settings()?;
+            let event = self.history.inject(&bytes);
+            if event == self.active_event {
+                self.active_event = None;
+            }
+        } else if let Some(key) = destination {
             let mut v = bytes;
             if fmt.is_none() && !mode_no_newline && v.last() == Some(&b'\n') {
                 v.pop();

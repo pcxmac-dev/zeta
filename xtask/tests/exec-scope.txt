@@ -340,3 +340,18 @@ Regression test for exclusion after branches: full length first alternative
 Regression test for exclusion after branches: failure case 1
 Regression test for exclusion after branches: failure case 2
 Regression test for exclusion after branches: failure case 3
+
+[B06fc.ztst]
+Checking that fc -l foo doesn't core dump when history is empty
+Checking that fc -p doesn't core dump when history size is zero
+Checking that fc -p rejects non-integer history size
+Checking that fc -p rejects non-integer history save size
+[W01history.ztst]
+History word references
+Numeric word references without a colon
+History line numbering
+History substitution
+Regression test for history references in command substitution
+Modifiers :h and :t with arguments
+Modifier :P
+Lines ending in backslash saved and restored to history

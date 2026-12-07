@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
 };
 use zrsh_parse::{decode_source, parse};
 
@@ -13,10 +13,21 @@ fn run(
 ) -> Result<i32, (u8, String)> {
     let mut check = false;
     let mut dump = false;
+    let mut interactive = false;
+    let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
             Some("-n") => check = true,
             Some("--dump-ast") => dump = true,
+            Some("+Z") => {}
+            Some(s)
+                if s.starts_with('-')
+                    && s.len() > 1
+                    && s[1..].bytes().all(|b| b"fisg".contains(&b)) =>
+            {
+                interactive |= s.contains('i');
+                ignore_space |= s.contains('g');
+            }
             _ => break,
         }
         args = tail;
@@ -24,10 +35,48 @@ fn run(
     let usage = || {
         (
             2,
-            "usage: zrsh [-n] [--dump-ast] [FILE | -c STRING]".to_owned(),
+            "usage: zrsh [-i] [-n] [--dump-ast] [FILE | -c STRING]".to_owned(),
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
+    if args.is_empty() && (interactive || io::stdin().is_terminal()) && !(check || dump) {
+        let mut session = zrsh_exec::Interactive::new(ignore_space).map_err(io_error)?;
+        // Reading ahead here would steal data from a following shell read or child.
+        let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
+        let mut buffer = vec![];
+        loop {
+            let count = reader.read_until(b'\n', &mut buffer).map_err(io_error)?;
+            if count == 0 && buffer.is_empty() {
+                break;
+            }
+            if buffer.ends_with(b"\r\n") {
+                buffer.truncate(buffer.len() - 2);
+                buffer.push(b'\n');
+            }
+            match session
+                .submit_with(&buffer, count == 0, |line| {
+                    let mut err = io::stderr().lock();
+                    if err.is_terminal() {
+                        err.write_all(line)?;
+                        writeln!(err)?;
+                    }
+                    Ok(())
+                })
+                .map_err(io_error)?
+            {
+                zrsh_exec::InputResult::Continue => continue,
+                zrsh_exec::InputResult::Exit => break,
+                zrsh_exec::InputResult::Recall(s) | zrsh_exec::InputResult::Print(s) => {
+                    let mut err = io::stderr().lock();
+                    err.write_all(&s).map_err(io_error)?;
+                    writeln!(err).map_err(io_error)?;
+                }
+                zrsh_exec::InputResult::Complete => {}
+            }
+            buffer.clear();
+        }
+        return session.close().map_err(io_error);
+    }
     let (name, bytes, positional) = match args {
         [flag, source, rest @ ..] if flag == "-c" => (
             rest.first()

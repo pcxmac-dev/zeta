@@ -27,6 +27,15 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
 }
 
 #[test]
+fn scripts_keep_bangs_literal_with_bang_hist_enabled() {
+    expect(
+        "setopt BANG_HIST\nprint !!\nprint -s 'echo first'\nfc -ln\nprint $HISTSIZE $SAVEHIST",
+        0,
+        "!!\necho first\n30 0\n",
+    );
+}
+
+#[test]
 fn extended_patterns_share_captures_and_character_boundaries() {
     expect(
         r#"setopt extendedglob

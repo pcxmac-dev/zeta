@@ -47,6 +47,11 @@ fn main() -> io::Result<()> {
                 }
             }
         }
+        Some("rm") => {
+            for name in args {
+                fs::remove_file(name)?;
+            }
+        }
         Some("sed") if args.len() == 1 => {
             let fields: Vec<_> = args[0].split('/').collect();
             let ["s", from, to, flags] = fields[..] else {

@@ -141,6 +141,15 @@ impl Shell<'_> {
                         .collect(),
                 ));
             }
+            "HISTCMD" => self
+                .active_event
+                .unwrap_or(self.history.number + 1)
+                .to_string(),
+            "HISTSIZE" | "SAVEHIST"
+                if !self.variables.contains_key(name) && self.environment.get(name).is_none() =>
+            {
+                (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
+            }
             "LINENO" => self.line.to_string(),
             "SECONDS" => self
                 .seconds_offset
@@ -278,6 +287,15 @@ impl Shell<'_> {
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
         let mut param = self.current(name);
+        if matches!(name, "HISTSIZE" | "SAVEHIST") {
+            param.number = Numeric::Integer(10);
+            if append && param.numeric_value.is_none() {
+                let previous = self.get(name).map(Data::scalar).unwrap_or_default();
+                param.numeric_value = Some(arithmetic::Number::Int(
+                    String::from_utf8_lossy(&previous).parse().unwrap_or(0),
+                ));
+            }
+        }
         param.exported |= self.options.contains("allexport");
         if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
             return Err(Fault::error(format!("read-only variable: {name}")));
@@ -402,6 +420,19 @@ impl Shell<'_> {
                 .into_bytes();
             }
             match name {
+                "HISTSIZE" | "SAVEHIST" => {
+                    let n = param
+                        .numeric_value
+                        .unwrap_or(arithmetic::Number::Int(0))
+                        .integer()
+                        .max(i64::from(name == "HISTSIZE"));
+                    param.numeric_value = Some(arithmetic::Number::Int(n));
+                    data = Data::Scalar(n.to_string().into_bytes());
+                    if name == "HISTSIZE" {
+                        self.history.settings.size = n as usize;
+                        self.history.resize();
+                    }
+                }
                 "SECONDS" => {
                     self.seconds_offset = self
                         .math(&String::from_utf8_lossy(&data.scalar()))?

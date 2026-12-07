@@ -3,7 +3,11 @@
 mod arithmetic;
 mod builtins;
 mod expansion;
+mod fc;
+mod session;
+pub use session::{InputResult, Interactive};
 mod glob;
+pub mod history;
 mod output;
 mod params;
 mod pattern;
@@ -111,6 +115,9 @@ struct Runtime {
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
     functions: HashMap<Vec<u8>, Function>,
+    history: history::History,
+    history_stack: Vec<fc::Context>,
+    active_event: Option<usize>,
     variables: BTreeMap<String, Parameter>,
     scopes: Vec<HashMap<String, Saved>>,
     positional: Vec<Vec<u8>>,
@@ -172,6 +179,21 @@ fn run(
     args: &[std::ffi::OsString],
 ) -> Status {
     let (source, encoding) = source.source();
+    let mut shell = Shell {
+        script,
+        source,
+        encoding,
+        name,
+        state: new_runtime(name, cwd, args),
+    };
+    let last = shell.list(&script.list, fds);
+    Status {
+        last,
+        pipeline: shell.state.pipeline,
+    }
+}
+
+fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
     let mut environment = platform::Environment::inherited();
     #[cfg(windows)]
     if environment.get("HOME").is_none()
@@ -187,53 +209,47 @@ fn run(
         environment.set("HOME", &home);
     }
     environment.set("PWD", cwd.as_os_str());
-    let mut shell = Shell {
-        script,
-        source,
-        encoding,
-        name,
-        state: Runtime {
-            cwd,
-            old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
-            functions: HashMap::new(),
-            variables: BTreeMap::new(),
-            scopes: vec![],
-            positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
-            argzero: name.as_bytes().to_vec(),
-            previous_arg: vec![],
-            line: 1,
-            options: [
-                "functionargzero",
-                "multios",
-                "glob",
-                "nomatch",
-                "bareglobqual",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-            seconds: std::time::Instant::now(),
-            seconds_offset: 0,
-            math_depth: 0,
-            expand_depth: 0,
-            random: std::process::id()
-                ^ std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_nanos(),
-            substitution_status: None,
-            environment,
-            last: 0,
-            pipeline: vec![0],
-            jump: None,
-            depth: 0,
-            calls: 0,
-        },
-    };
-    let last = shell.list(&script.list, fds);
-    Status {
-        last,
-        pipeline: shell.state.pipeline,
+    Runtime {
+        history: history::History::default(),
+        history_stack: vec![],
+        active_event: None,
+        cwd,
+        old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+        functions: HashMap::new(),
+        variables: BTreeMap::new(),
+        scopes: vec![],
+        positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
+        argzero: name.as_bytes().to_vec(),
+        previous_arg: vec![],
+        line: 1,
+        options: [
+            "functionargzero",
+            "banghist",
+            "appendhistory",
+            "multios",
+            "glob",
+            "nomatch",
+            "bareglobqual",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        seconds: std::time::Instant::now(),
+        seconds_offset: 0,
+        math_depth: 0,
+        expand_depth: 0,
+        random: std::process::id()
+            ^ std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos(),
+        substitution_status: None,
+        environment,
+        last: 0,
+        pipeline: vec![0],
+        jump: None,
+        depth: 0,
+        calls: 0,
     }
 }
 
@@ -288,6 +304,13 @@ impl<'a> Shell<'a> {
                 .map_or(1, |prefix| {
                     1 + prefix.bytes().filter(|c| *c == b'\n').count()
                 });
+            if self.options.contains("interactive") && self.name == "zsh" {
+                let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or(self.name), e.message);
+                if e.fatal {
+                    self.jump = Some(Jump::Unsupported);
+                }
+                return e.code;
+            }
             let _ = write!(err, "{}:", self.name);
             if let Some(builtin) = e.builtin {
                 let _ = write!(err, "{builtin}:");

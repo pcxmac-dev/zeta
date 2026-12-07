@@ -1,0 +1,180 @@
+use super::*;
+use std::{
+    fs,
+    io::{Read, Seek},
+};
+use tempfile::{tempdir, tempfile};
+
+fn session(cwd: &std::path::Path) -> Interactive {
+    let fds = (0..3)
+        .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    Interactive::with_io(cwd.to_owned(), fds, true).unwrap()
+}
+fn submit(s: &mut Interactive, line: &str) {
+    assert!(matches!(
+        s.submit(line.as_bytes(), false).unwrap(),
+        InputResult::Complete
+    ));
+}
+fn stream(s: &Interactive, fd: i32) -> String {
+    let mut f = platform::file(&s.fds, fd).unwrap();
+    f.rewind().unwrap();
+    let mut out = String::new();
+    f.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn editor_can_recall_print_continue_and_accept() {
+    let d = tempdir().unwrap();
+    let mut s = session(d.path());
+    submit(&mut s, "setopt histverify");
+    submit(&mut s, "echo one");
+    let InputResult::Recall(buf) = s.submit(b"!!", false).unwrap() else {
+        panic!("missing recall")
+    };
+    assert_eq!(buf, b"echo one");
+    assert_eq!(s.history().entries().len(), 2);
+    submit(&mut s, "echo edited");
+    submit(&mut s, "unsetopt histverify");
+    let InputResult::Print(buf) = s.submit(b"!2:p", false).unwrap() else {
+        panic!("missing print")
+    };
+    assert_eq!(buf, b"echo one");
+    assert!(matches!(
+        s.submit(b"if true; then\n", false).unwrap(),
+        InputResult::Continue
+    ));
+    submit(&mut s, "if true; then\necho two\nfi");
+    assert_eq!(
+        s.history().entries().last().unwrap().command,
+        b"if true; then\necho two\nfi"
+    );
+    submit(&mut s, "unsetopt banghist");
+    submit(&mut s, "echo !!");
+    assert_eq!(stream(&s, 1), "one\nedited\ntwo\n!!\n");
+    assert!(stream(&s, 2).is_empty());
+}
+#[test]
+fn fc_lists_replays_edits_and_restores_contexts() {
+    let d = tempdir().unwrap();
+    let mut s = session(d.path());
+    for line in [
+        "echo red red",
+        "echo blue",
+        " history -nr 1 2",
+        " fc -s red=green 1",
+        " r green=gold",
+        " change() { print 'echo edited' > \"$1\"; }",
+        " fc -e change 1",
+        " fc -e - 2",
+        " fc -p nested 12 4",
+        " print $HISTFILE $HISTSIZE $SAVEHIST",
+        "echo nested",
+        " fc -P",
+        " print $HISTSIZE $SAVEHIST",
+    ] {
+        submit(&mut s, line);
+    }
+    assert_eq!(stream(&s, 2), "");
+    assert_eq!(
+        stream(&s, 1),
+        "red red\nblue\necho blue\necho red red\ngreen green\ngold gold\nedited\nblue\nnested 12 4\nnested\n30 0\n"
+    );
+    assert_eq!(fs::read(d.path().join("nested")).unwrap(), b"echo nested\n");
+}
+#[test]
+fn fc_read_write_append_incrementally_and_list_dates() {
+    let d = tempdir().unwrap();
+    let mut s = session(d.path());
+    fs::write(d.path().join("seed"), b": 1609556640:62;echo loaded\n").unwrap();
+    for line in [
+        " SAVEHIST=10",
+        " fc -R seed",
+        " fc -RI seed",
+        " fc -lnD 1 1",
+        " fc -lnd 1 1",
+        " fc -lnf 1 1",
+        " fc -lni 1 1",
+        " fc -lnE 1 1",
+        "echo fresh",
+        " fc -lnI 1 2",
+        " fc -WI new",
+        " fc -AI new",
+        "echo later",
+        " fc -AI new",
+        " fc -W full",
+        " fc -A full",
+    ] {
+        submit(&mut s, line);
+    }
+    let (y, m, dn, h, min) = platform::local_date(1609556640).unwrap();
+    assert_eq!(stream(&s, 2), "");
+    assert_eq!(
+        stream(&s, 1),
+        format!(
+            "1:02  echo loaded\n{h:02}:{min:02}  echo loaded\n{m}/{dn}/{y} {h:02}:{min:02}  echo loaded\n{y}-{m:02}-{dn:02} {h:02}:{min:02}  echo loaded\n{dn}.{m}.{y} {h:02}:{min:02}  echo loaded\nfresh\necho fresh\nlater\n"
+        )
+    );
+    assert_eq!(
+        fs::read(d.path().join("new")).unwrap(),
+        b"echo fresh\necho later\n"
+    );
+    assert_eq!(
+        fs::read(d.path().join("full")).unwrap(),
+        b"echo loaded\necho fresh\necho later\necho loaded\necho fresh\necho later\n"
+    );
+}
+#[test]
+fn lexical_context_prevents_expansion_in_comments_and_heredocs() {
+    let d = tempdir().unwrap();
+    let mut s = session(d.path());
+    submit(&mut s, "setopt interactivecomments");
+    submit(&mut s, "print yes # !missing");
+    assert!(matches!(
+        s.submit(b"<<END\n", false).unwrap(),
+        InputResult::Continue
+    ));
+    assert!(matches!(
+        s.submit(b"<<END\n!!\n", false).unwrap(),
+        InputResult::Continue
+    ));
+    submit(&mut s, "<<END\n!!\nEND");
+    submit(&mut s, r#"print "$(print '!!')""#);
+    submit(&mut s, r"print $'can\'t !!'");
+    submit(&mut s, " print -s echo 'two words' three");
+    submit(&mut s, "print !!:2");
+    assert_eq!(stream(&s, 2), "");
+    assert_eq!(stream(&s, 1), "yes\n!!\n!!\ncan't !!\nthree\n");
+}
+#[test]
+fn incremental_append_and_replace_on_exit() {
+    let d = tempdir().unwrap();
+    let mut s = session(d.path());
+    fs::write(d.path().join("history"), b"older\n").unwrap();
+    submit(&mut s, " HISTFILE=history SAVEHIST=8");
+    submit(&mut s, "echo first");
+    assert_eq!(fs::read(d.path().join("history")).unwrap(), b"older\n");
+    s.close().unwrap();
+    assert_eq!(
+        fs::read(d.path().join("history")).unwrap(),
+        b"older\necho first\n"
+    );
+    let mut s = session(d.path());
+    submit(&mut s, " HISTFILE=history SAVEHIST=8");
+    submit(&mut s, " setopt incappendhistory extendedhistory");
+    submit(&mut s, "echo second");
+    let data = fs::read_to_string(d.path().join("history")).unwrap();
+    assert!(data.starts_with("older\necho first\n: "));
+    assert!(data.ends_with(":0;echo second\n"));
+    submit(
+        &mut s,
+        " unsetopt incappendhistory appendhistory extendedhistory",
+    );
+    s.close().unwrap();
+    assert_eq!(
+        fs::read(d.path().join("history")).unwrap(),
+        b"echo second\n"
+    );
+}
