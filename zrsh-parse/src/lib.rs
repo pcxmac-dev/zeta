@@ -98,7 +98,17 @@ impl<'a> Parser<'a> {
         self.cache = None;
         if t.kind == Kind::Newline {
             for i in self.pending.drain(..) {
-                self.lex.pos = self.documents[i].read(self.lex.source, self.lex.pos);
+                let doc = &mut self.documents[i];
+                self.lex.pos = doc.read(self.lex.source, self.lex.pos);
+                if !doc.quoted {
+                    let mut body = Lexer {
+                        source: &doc.text,
+                        pos: 0,
+                        ..self.lex
+                    };
+                    body.here_expansions()
+                        .map_err(|err| Error::new(self.lex.pos, err.message))?;
+                }
             }
         }
         Ok(t)
@@ -297,14 +307,27 @@ impl<'a> Parser<'a> {
         let t = self.pop(c)?;
         let i = t.raw.find(['<', '>', '&']).unwrap();
         let operator = &t.raw[i..];
-        let target = self.word(if matches!(operator, "<<" | "<<-") {
+        let target = self.pop(if matches!(operator, "<<" | "<<-") {
             Delimiter
         } else {
             Argument
         })?;
+        if target.kind != Kind::Word
+            || self.closing_brace(target.raw)
+            || (operator == "<" && target.raw.starts_with(">("))
+            || (matches!(operator, ">" | ">!" | ">|") && target.raw.starts_with("<("))
+            || (matches!(operator, "<<" | "<<-") && target.raw.replace("\\\n", "").contains('\n'))
+        {
+            return Err(unexpected(target));
+        }
+        let target = target.raw;
         let document = if matches!(operator, "<<" | "<<-") {
             let i = self.documents.len();
-            self.documents.push(HereDoc::new(target, operator == "<<-"));
+            self.documents.push(HereDoc::new(
+                target,
+                operator == "<<-",
+                self.lex.options.rc_quotes,
+            ));
             self.pending.push(i);
             Some(i)
         } else {

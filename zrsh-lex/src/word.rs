@@ -23,6 +23,9 @@ impl Lexer<'_> {
             if c == '\\' && (quote != '\'' || ansi) {
                 self.bump();
             } else if c == '\n' && self.options.csh_junkie_quotes {
+                if quote == '\'' && self.source[..self.pos - 1].ends_with('\\') {
+                    continue;
+                }
                 break;
             } else if quote == '"' && c == '$' {
                 self.dollar(depth + 1, true)?;
@@ -31,6 +34,21 @@ impl Lexer<'_> {
             }
         }
         Err(Error::new(self.pos, format!("unmatched {quote}")))
+    }
+    /// gethere scans an unquoted body like double-quoted input, except that
+    /// both quote characters themselves are literal at the outermost level.
+    pub fn here_expansions(&mut self) -> Result<()> {
+        while let Some(c) = self.bump() {
+            match c {
+                '$' => self.dollar(0, true)?,
+                '`' => self.quote('`', false, 0)?,
+                '\\' => {
+                    self.bump();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
     fn command_sub(&mut self, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
