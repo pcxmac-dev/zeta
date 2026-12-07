@@ -54,7 +54,7 @@ zsh files under the GPL (some shell functions; their headers say so) are never f
 
 ### Individual source notice
 
-The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c and Src/math.c.
+The following notice applies to translations of Src/lex.c, Src/parse.c, Src/zsh.h, Src/exec.c, Src/jobs.c, Src/loop.c, Src/utils.c, Src/builtin.c, Src/params.c, Src/subst.c, Src/math.c and Src/glob.c.
 
 ~~~
 Copyright (c) 1992-1997 Paul Falstad
@@ -78,6 +78,54 @@ merchantability and fitness for a particular purpose.  The software
 provided hereunder is on an "as is" basis, and Paul Falstad and the
 Zsh Development Group have no obligation to provide maintenance,
 support, updates, enhancements, or modifications.
+~~~
+
+### Pattern matcher
+
+The Rust matcher follows the behaviour described in Src/pattern.c. The source carries these notices.
+
+~~~
+Copyright (c) 1999 Peter Stephenson
+All rights reserved.
+
+Permission is hereby granted, without written agreement and without
+license or royalty fees, to use, copy, modify, and distribute this
+software and to distribute modified versions of this software for any
+purpose, provided that the above copyright notice and the following
+two paragraphs appear in all copies of this software.
+
+In no event shall Peter Stephenson or the Zsh Development Group be liable
+to any party for direct, indirect, special, incidental, or consequential
+damages arising out of the use of this software and its documentation,
+even if Peter Stephenson and the Zsh Development Group have been advised of
+the possibility of such damage.
+
+Peter Stephenson and the Zsh Development Group specifically disclaim any
+warranties, including, but not limited to, the implied warranties of
+merchantability and fitness for a particular purpose.  The software
+provided hereunder is on an "as is" basis, and Peter Stephenson and the
+Zsh Development Group have no obligation to provide maintenance,
+support, updates, enhancements, or modifications.
+
+Pattern matching code derived from the regexp library by Henry
+Spencer, which has the following copyright.
+
+Copyright (c) 1986 by University of Toronto.
+Written by Henry Spencer.  Not derived from licensed software.
+
+Permission is granted to anyone to use this software for any
+purpose on any computer system, and to redistribute it freely,
+subject to the following restrictions:
+
+1. The author is not responsible for the consequences of use of
+	this software, no matter how awful, even if they arise
+	from defects in it.
+
+2. The origin of this software must not be misrepresented, either
+	by explicit claim or by omission.
+
+3. Altered versions must be plainly marked as such, and must not
+	be misrepresented as being the original software.
 ~~~
 
 ### Windows batch arguments

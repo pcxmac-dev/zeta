@@ -285,7 +285,8 @@ impl Shell<'_> {
         }
         let mut values = args.to_vec();
         if let Some(p) = pattern {
-            values.retain(|s| expansion::matches(p, s));
+            let pattern = self.compile_pattern(p)?;
+            values.retain(|s| pattern.matches(s));
             if values.is_empty() {
                 return Ok(0);
             }

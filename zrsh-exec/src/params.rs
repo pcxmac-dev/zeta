@@ -511,10 +511,11 @@ impl Shell<'_> {
             if flag.is_empty() {
                 return Ok(map.get(&key).cloned().map(Data::Scalar));
             }
+            let pattern = self.compile_pattern(&key)?;
             if flag.eq_ignore_ascii_case("r") {
                 let mut selected = BTreeMap::new();
                 for (k, v) in map {
-                    if crate::expansion::matches(&key, &v) {
+                    if pattern.matches(&v) {
                         selected.insert(k, v);
                         if flag == "r" {
                             break;
@@ -525,7 +526,7 @@ impl Shell<'_> {
             }
             let mut found = vec![];
             for (field, _) in map {
-                if crate::expansion::matches(&key, &field) {
+                if pattern.matches(&field) {
                     found.push(field);
                     if matches!(flag, "i" | "r") {
                         break;
@@ -541,13 +542,16 @@ impl Shell<'_> {
             data.fields()
         };
         if !flag.is_empty() {
+            let mut key = key;
+            if scalar {
+                key.push(b'*');
+            }
+            let pattern = self.compile_pattern(&key)?;
             let test = |i: usize| {
                 if scalar {
-                    let mut pattern = key.clone();
-                    pattern.push(b'*');
-                    crate::expansion::matches(&pattern, &fields[i..].concat())
+                    pattern.matches(&fields[i..].concat())
                 } else {
-                    crate::expansion::matches(&key, &fields[i])
+                    pattern.matches(&fields[i])
                 }
             };
             let range = 0..fields.len();

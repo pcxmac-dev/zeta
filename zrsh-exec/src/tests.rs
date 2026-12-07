@@ -22,6 +22,64 @@ fn eval(source: &str) -> (Status, String, String) {
     };
     (status, read(1), read(2))
 }
+#[test]
+fn extended_patterns_share_captures_and_character_boundaries() {
+    expect(
+        r#"setopt extendedglob
+        [[ AbBA7 = (#ib)([a-bA-B]##)([[:digit:]]) ]] && print $match $mbegin $mend
+        [[ ABab = (#l)abAB ]] || print upper-is-literal
+        [[ readme = (#a1)raedme && readme = (#a1)reedme && readme = (#a1)readmee && readme = (#a1)readm ]]
+        print $?
+        case café in (^x*~*z)) print ok;; esac
+        x=café; print "${x%?}" "${x#(ca|xx)}" "${x/(#i)AF/_}"
+        [[ 'a*b' = 'a*'? && a = (a|b)# && q != [!q] ]] && print mixed"#,
+        0,
+        "AbBA 7 1 5 4 5\nupper-is-literal\n0\nok\ncaf fé c_é\nmixed\n",
+    );
+}
+#[test]
+fn capture_offsets_and_empty_matches_survive_parameter_replacement() {
+    expect(
+        r#"setopt extendedglob
+        x=abcb; print ${x//(#b)(b)/$mbegin[1]} $match $mend
+        x=ab; print ${x//z#/Q} ${x/z#/Q}
+        [[ xxx = (#a1)?? ]] && [[ x != (#a1)?? ]] && [[ A != (#i)[a-z] ]]
+        print $?
+        case abc in (#b)(a)(b)c) print $match $mbegin $mend;; esac"#,
+        0,
+        "a2c4 b 4\nQaQb Qab\n0\na b 1 2 1 2\n",
+    );
+}
+
+#[test]
+fn posix_classes_can_be_combined_and_negated() {
+    for (class, yes, no) in [
+        ("alpha", "Z", "1"),
+        ("alnum", "1", "*"),
+        ("blank", " ", "x"),
+        ("cntrl", "\t", "z"),
+        ("digit", "3", "z"),
+        ("graph", "!", " "),
+        ("lower", "q", "Q"),
+        ("print", " ", "\t"),
+        ("punct", "?", "3"),
+        ("space", "\t", "."),
+        ("upper", "A", "a"),
+        ("xdigit", "F", "g"),
+    ] {
+        let p = pattern::Pattern::compile(
+            format!("[[:{class}:]_]").as_bytes(),
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            p.matches(yes.as_bytes()) && p.matches(b"_") && !p.matches(no.as_bytes()),
+            "{class}"
+        );
+    }
+}
+
 fn expect(code: &str, want: i32, text: &str) {
     let (status, stdout, stderr) = eval(code);
     assert_eq!(

@@ -35,59 +35,11 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
     Err(Fault::error("bad substitution"))
 }
 
-// Only parameter patterns use wildcard matching. Filename generation is a later step.
-pub fn matches(pattern: &[u8], input: &[u8]) -> bool {
-    let mut row = vec![false; input.len() + 1];
-    row[0] = true;
-    let mut p = 0;
-    while p < pattern.len() {
-        let c = pattern[p];
-        p += 1;
-        if c == b'*' {
-            for i in 1..row.len() {
-                row[i] |= row[i - 1];
-            }
-            continue;
-        }
-        let mut literal = c;
-        let escaped = c == b'\\' && p < pattern.len();
-        if escaped {
-            literal = pattern[p];
-            p += 1;
-        }
-        let class = if c == b'[' {
-            pattern[p..].iter().position(|&b| b == b']').map(|n| {
-                let cls = &pattern[p..p + n];
-                p += n + 1;
-                cls
-            })
-        } else {
-            None
-        };
-        for i in (1..row.len()).rev() {
-            let b = input[i - 1];
-            let hit = if let Some(class) = class {
-                let neg = class.starts_with(b"^") || class.starts_with(b"!");
-                let mut items = &class[usize::from(neg)..];
-                let mut found = false;
-                while let Some((&first, rest)) = items.split_first() {
-                    if rest.len() >= 2 && rest[0] == b'-' {
-                        found |= (first..=rest[1]).contains(&b);
-                        items = &rest[2..];
-                    } else {
-                        found |= first == b;
-                        items = rest;
-                    }
-                }
-                found != neg
-            } else {
-                (!escaped && c == b'?') || b == literal
-            };
-            row[i] = row[i - 1] && hit;
-        }
-        row[0] = false;
-    }
-    row[input.len()]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Argument,
+    Scalar,
+    Pattern,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,8 +50,8 @@ pub(super) enum PatternUse {
 }
 
 #[derive(Clone, Default)]
-struct Field {
-    bytes: Vec<u8>,
+pub(super) struct Field {
+    pub(super) bytes: Vec<u8>,
     syntax: Vec<usize>,
     keep: bool,
 }
@@ -194,9 +146,19 @@ impl Field {
         }
         Ok(None)
     }
-    fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    fn pattern(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in self.bytes.iter().enumerate() {
+            if pattern::META.contains(&b) && self.syntax.binary_search(&i).is_err() {
+                out.push(b'\\');
+            }
+            out.push(b);
+        }
+        out
+    }
+    fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>) -> Result<()> {
         let mut pending = vec![self];
-        while let Some(field) = pending.pop() {
+        while let Some(mut field) = pending.pop() {
             if let Some((open, close, values)) = field.alternatives()? {
                 if pending.len() + out.len() + values.len() > 100_000 {
                     return Err(Fault::error("brace expansion too large"));
@@ -210,7 +172,7 @@ impl Field {
                     pending.push(f);
                 }
             } else if field.keep || !field.bytes.is_empty() {
-                let mut bytes = field.bytes;
+                let bytes = &mut field.bytes;
                 if bytes.starts_with(b"~") && field.syntax.first() == Some(&0) {
                     let end = bytes.iter().position(|&b| b == b'/').unwrap_or(bytes.len());
                     let name = &bytes[1..end];
@@ -229,9 +191,14 @@ impl Field {
                             String::from_utf8_lossy(name)
                         ))
                     })?;
-                    bytes.splice(..end, home.scalar());
+                    let home = home.scalar();
+                    field.syntax.retain(|&i| i >= end);
+                    for i in &mut field.syntax {
+                        *i = *i - end + home.len();
+                    }
+                    bytes.splice(..end, home);
                 }
-                out.push(bytes);
+                out.push(field);
             }
         }
         Ok(())
@@ -276,6 +243,14 @@ impl Shell<'_> {
     pub fn scalar(&mut self, word: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         Ok(self.expand(word, fds, true)?.join(&b' '))
     }
+    pub fn expand(&mut self, raw: &str, fds: &Descriptors, single: bool) -> Result<Vec<Vec<u8>>> {
+        let mode = if single { Mode::Scalar } else { Mode::Argument };
+        Ok(self
+            .fields(raw, fds, mode)?
+            .into_iter()
+            .map(|f| f.bytes)
+            .collect())
+    }
     pub fn ifs(&mut self) -> Vec<u8> {
         self.get("IFS")
             .map_or_else(|| b" \t\n\0".to_vec(), Data::scalar)
@@ -302,16 +277,22 @@ impl Shell<'_> {
         }
         Ok(bytes)
     }
-    pub fn expand(&mut self, raw: &str, fds: &Descriptors, single: bool) -> Result<Vec<Vec<u8>>> {
+    pub(super) fn fields(
+        &mut self,
+        raw: &str,
+        fds: &Descriptors,
+        mode: Mode,
+    ) -> Result<Vec<Field>> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
         }
         self.expand_depth += 1;
-        let result = self.expand_inner(raw, fds, single);
+        let result = self.expand_inner(raw, fds, mode);
         self.expand_depth -= 1;
         result
     }
-    fn expand_inner(&mut self, raw: &str, fds: &Descriptors, single: bool) -> Result<Vec<Vec<u8>>> {
+    fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
+        let single = matches!(mode, Mode::Scalar | Mode::Pattern);
         let mut fields = vec![Field::default()];
         let mut quote = None;
         let mut i = 0;
@@ -362,6 +343,7 @@ impl Shell<'_> {
                 continue;
             }
             let quoted = quote.is_some() || single;
+            let mut glob_subst = quote.is_none() && self.options.contains("globsubst");
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
                     let mut code = String::new();
@@ -402,17 +384,21 @@ impl Shell<'_> {
                     self.split_fields(&content)
                 }
             } else if c == '$'
-                && (tail.starts_with('{') || name_len(tail) > 0 || tail.starts_with('+'))
+                && (tail.starts_with('{')
+                    || tail.starts_with('~')
+                    || name_len(tail) > 0
+                    || tail.starts_with('+'))
             {
                 let braced = tail.starts_with('{');
                 let (expr, n) = if braced {
                     let n = balanced(tail, '{', '}')?;
                     (&tail[1..n - 1], n)
                 } else {
-                    let prefix = usize::from(
-                        (tail.starts_with('#') || tail.starts_with('+'))
-                            && name_len(&tail[1..]) > 0,
-                    );
+                    let prefix = usize::from(tail.starts_with('~'))
+                        + usize::from(
+                            (tail.starts_with('#') || tail.starts_with('+'))
+                                && name_len(&tail[1..]) > 0,
+                        );
                     let mut n = prefix + name_len(&tail[prefix..]);
                     if !self.options.contains("ksharrays") && tail[n..].starts_with('[') {
                         n += balanced(&tail[n..], '[', ']')?;
@@ -420,6 +406,12 @@ impl Shell<'_> {
                     (&tail[..n], n)
                 };
                 i += n;
+                let expr = if let Some(name) = expr.strip_prefix('~') {
+                    glob_subst = quote.is_none();
+                    name
+                } else {
+                    expr
+                };
                 self.parameter(expr, quoted, fds)?.fields()
             } else {
                 if quote.is_none() && matches!(c, '=' | '<' | '>') && tail.starts_with('(') {
@@ -427,6 +419,9 @@ impl Shell<'_> {
                 }
                 if quote.is_none()
                     && (c == '~'
+                        || matches!(mode, Mode::Pattern | Mode::Argument)
+                            && c.is_ascii()
+                            && pattern::META.contains(&(c as u8))
                         || !single && "{,}.".contains(c) && !self.options.contains("ignorebraces"))
                 {
                     field.syntax.push(field.bytes.len());
@@ -438,16 +433,36 @@ impl Shell<'_> {
                 values.retain(|s| !s.is_empty());
             }
             if let Some((first, rest)) = values.split_first() {
+                if glob_subst {
+                    field.syntax.extend(
+                        first
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| pattern::META.contains(b))
+                            .map(|(i, _)| i + field.bytes.len()),
+                    );
+                }
                 field.bytes.extend(first);
                 field.keep |= quoted;
                 for v in rest {
                     fields.push(Field {
                         bytes: v.clone(),
-                        syntax: vec![],
+                        syntax: if glob_subst {
+                            v.iter()
+                                .enumerate()
+                                .filter(|(_, b)| pattern::META.contains(b))
+                                .map(|(i, _)| i)
+                                .collect()
+                        } else {
+                            vec![]
+                        },
                         keep: quoted,
                     });
                 }
             }
+        }
+        if mode == Mode::Pattern {
+            return Ok(fields);
         }
         let mut out = vec![];
         for field in fields {
@@ -469,6 +484,16 @@ impl Shell<'_> {
         fds: &Descriptors,
         mode: PatternUse,
     ) -> Result<(Vec<u8>, &'s str)> {
+        if mode == PatternUse::Word {
+            return Ok((
+                self.fields(raw, fds, Mode::Pattern)?
+                    .iter()
+                    .map(|f| f.pattern())
+                    .collect::<Vec<_>>()
+                    .join(&b' '),
+                "",
+            ));
+        }
         let mut out = Vec::new();
         let mut start = 0;
         let mut end = 0;
@@ -487,12 +512,10 @@ impl Shell<'_> {
             }
             let length = zrsh_parse::word_part_end(tail, self.encoding)
                 .map_err(|e| Fault::error(e.message))?;
-            if quoted {
+            if quoted && mode == PatternUse::Subscript {
                 out.extend(self.scalar(&raw[start..end], fds)?);
                 for byte in self.scalar(&tail[..length], fds)? {
-                    if b"*?[\\".contains(&byte)
-                        && !(mode == PatternUse::Subscript && tail.starts_with(r"\\"))
-                    {
+                    if pattern::META.contains(&byte) && !tail.starts_with(r"\\") {
                         out.push(b'\\');
                     }
                     out.push(byte);
@@ -501,7 +524,11 @@ impl Shell<'_> {
             }
             end += length;
         }
-        out.extend(self.scalar(&raw[start..end], fds)?);
+        if mode == PatternUse::Replacement {
+            out = self.pattern_argument(&raw[..end], fds)?;
+        } else {
+            out.extend(self.scalar(&raw[start..end], fds)?);
+        }
         Ok((out, raw[end..].strip_prefix('/').unwrap_or("")))
     }
     fn parameter(&mut self, mut expr: &str, quoted: bool, fds: &Descriptors) -> Result<Data> {
@@ -717,52 +744,60 @@ impl Shell<'_> {
                     PatternUse::Word
                 },
             )?;
-            let repl = self.scalar(repl, fds)?;
+            let pat = self.compile_pattern(&pat)?;
             let scalar = matches!(&data, Data::Scalar(_));
             let mut values = data.fields();
             for value in &mut values {
+                let subject = pattern::Subject::new(value);
+                let count = subject.len();
                 if op == b'/' {
                     let mut out = vec![];
                     let mut i = 0;
-                    while i < value.len() {
-                        if let Some(end) = (i + 1..=value.len())
-                            .rev()
-                            .find(|&j| matches(&pat, &value[i..j]))
+                    loop {
+                        if let Some(end) =
+                            self.match_at(&pat, &subject, i, pattern::End::Longest, fds)?
                         {
-                            out.extend(&repl);
-                            i = end;
+                            out.extend(self.scalar(repl, fds)?);
                             if !longest {
-                                out.extend(&value[i..]);
+                                out.extend(subject.slice(end..count));
                                 break;
                             }
-                        } else {
-                            out.push(value[i]);
-                            i += 1;
+                            if end > i {
+                                i = end;
+                                if i == count {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        if i == count {
+                            break;
+                        }
+                        out.extend(subject.slice(i..i + 1));
+                        i += 1;
+                        if i == count {
+                            break;
                         }
                     }
                     *value = out;
-                } else {
-                    let check = |&n: &usize| {
-                        matches(
-                            &pat,
-                            if op == b'#' {
-                                &value[..n]
-                            } else {
-                                &value[value.len() - n..]
-                            },
-                        )
-                    };
-                    let range = 0..=value.len();
-                    let size = if longest {
-                        range.rev().find(check)
+                } else if op == b'#' {
+                    let end = if longest {
+                        pattern::End::Longest
                     } else {
-                        range.into_iter().find(check)
+                        pattern::End::Shortest
                     };
-                    if let Some(n) = size {
-                        if op == b'#' {
-                            value.drain(..n);
-                        } else {
-                            value.truncate(value.len() - n);
+                    if let Some(end) = self.match_at(&pat, &subject, 0, end, fds)? {
+                        *value = subject.slice(end..count).to_vec();
+                    }
+                } else {
+                    for step in 0..=count {
+                        let start = if longest { step } else { count - step };
+                        if self
+                            .match_at(&pat, &subject, start, pattern::End::Full, fds)?
+                            .is_some()
+                        {
+                            value.truncate(subject.slice(0..start).len());
+                            break;
                         }
                     }
                 }

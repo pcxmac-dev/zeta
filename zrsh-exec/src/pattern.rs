@@ -1,0 +1,544 @@
+//! Rust pattern implementation modelled on zsh Src/pattern.c. See LICENSE.md.
+use crate::{Data, Descriptors, Fault, Result, Shell};
+use std::{collections::HashSet, ops::Range};
+
+pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Case {
+    #[default]
+    Exact,
+    Fold,
+    Lower,
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct Flags {
+    case: Case,
+    capture: bool,
+    approximate: bool,
+}
+
+enum Member {
+    Range(char, char),
+    Class(String),
+}
+enum Atom {
+    Literal(char),
+    Any,
+    Class(bool, Vec<Member>),
+}
+enum Node {
+    Atom(Atom, Flags),
+    Star,
+    Sequence(Vec<Node>),
+    Alternatives(Vec<Node>),
+    Exclude(Box<Node>, Vec<Node>),
+    Not(Box<Node>),
+    Repeat(Box<Node>, bool),
+    Group(Box<Node>, Option<usize>),
+}
+
+pub(crate) struct Pattern {
+    root: Node,
+    captures: usize,
+}
+struct Parser {
+    chars: Vec<char>,
+    at: usize,
+    extended: bool,
+    captures: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.at).copied()
+    }
+    fn take(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += 1;
+        Some(c)
+    }
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expression(&mut self, flags: Flags, depth: usize) -> Option<Node> {
+        if depth > 64 {
+            return None;
+        }
+        let mut branches = vec![];
+        loop {
+            let mut flags = flags;
+            let base = self.sequence(&mut flags, depth)?;
+            let mut except = vec![];
+            while self.exclusion() {
+                self.at += 1;
+                let mut exclude_flags = Flags {
+                    approximate: false,
+                    ..flags
+                };
+                except.push(self.sequence(&mut exclude_flags, depth)?);
+            }
+            branches.push(if except.is_empty() {
+                base
+            } else {
+                Node::Exclude(Box::new(base), except)
+            });
+            if !self.eat('|') {
+                break;
+            }
+        }
+        Some(if branches.len() == 1 {
+            branches.pop()?
+        } else {
+            Node::Alternatives(branches)
+        })
+    }
+    fn exclusion(&self) -> bool {
+        self.extended
+            && self.peek() == Some('~')
+            && !matches!(self.chars.get(self.at + 1), None | Some(')' | '|'))
+    }
+    fn sequence(&mut self, flags: &mut Flags, depth: usize) -> Option<Node> {
+        if depth > 64 {
+            return None;
+        }
+        let mut seq = vec![];
+        while !matches!(self.peek(), None | Some(')' | '|')) && !self.exclusion() {
+            let c = self.take()?;
+            let mut node = match c {
+                '(' if self.extended && self.eat('#') => {
+                    while !self.eat(')') {
+                        match self.take()? {
+                            'i' => flags.case = Case::Fold,
+                            'l' => flags.case = Case::Lower,
+                            'I' => flags.case = Case::Exact,
+                            'b' => flags.capture = true,
+                            'B' => flags.capture = false,
+                            'a' if self.eat('1') => flags.approximate = true,
+                            'a' if self.eat('0') => flags.approximate = false,
+                            _ => return None,
+                        }
+                    }
+                    continue;
+                }
+                '(' => {
+                    let group = flags.capture.then(|| {
+                        self.captures += 1;
+                        self.captures - 1
+                    });
+                    let inner = self.expression(*flags, depth + 1)?;
+                    if !self.eat(')') {
+                        return None;
+                    }
+                    Node::Group(Box::new(inner), group.filter(|n| *n < 9))
+                }
+                '^' if self.extended => Node::Not(Box::new(self.sequence(flags, depth + 1)?)),
+                '*' => {
+                    while self.eat('*') {}
+                    Node::Star
+                }
+                '?' => Node::Atom(Atom::Any, *flags),
+                '[' => Node::Atom(self.class()?, *flags),
+                '#' if self.extended => return None,
+                '\\' => Node::Atom(Atom::Literal(self.take().unwrap_or('\\')), *flags),
+                c => Node::Atom(Atom::Literal(c), *flags),
+            };
+            if self.extended && self.eat('#') {
+                node = Node::Repeat(Box::new(node), self.eat('#'));
+            }
+            seq.push(node);
+        }
+        Some(Node::Sequence(seq))
+    }
+    fn class_char(&mut self) -> Option<char> {
+        let c = self.take()?;
+        if c == '\\' { self.take() } else { Some(c) }
+    }
+    fn class(&mut self) -> Option<Atom> {
+        let negated = self.eat('^') || self.eat('!');
+        let mut members = vec![];
+        loop {
+            if !members.is_empty() && self.eat(']') {
+                break;
+            }
+            if self.chars[self.at..].starts_with(&['[', ':'])
+                && let Some(len) = self.chars[self.at + 2..]
+                    .windows(2)
+                    .position(|s| s == [':', ']'])
+            {
+                members.push(Member::Class(
+                    self.chars[self.at + 2..self.at + 2 + len].iter().collect(),
+                ));
+                self.at += len + 4;
+            } else {
+                let start = self.class_char()?;
+                let end = if self.peek() == Some('-') && self.chars.get(self.at + 1) != Some(&']') {
+                    self.at += 1;
+                    self.class_char()?
+                } else {
+                    start
+                };
+                members.push(Member::Range(start, end));
+            }
+        }
+        Some(Atom::Class(negated, members))
+    }
+}
+
+fn class_contains(name: &str, c: char) -> bool {
+    match name {
+        "alnum" => c.is_alphanumeric(),
+        "alpha" => c.is_alphabetic(),
+        "blank" => matches!(c, ' ' | '\t'),
+        "cntrl" => c.is_control(),
+        "digit" => c.is_ascii_digit(),
+        "graph" => !c.is_control() && !c.is_whitespace(),
+        "lower" => c.is_lowercase(),
+        "print" => !c.is_control(),
+        "punct" => c.is_ascii_punctuation(),
+        "space" => c.is_whitespace(),
+        "upper" => c.is_uppercase(),
+        "xdigit" => c.is_ascii_hexdigit(),
+        "word" => c == '_' || c.is_alphanumeric(),
+        "ascii" => c.is_ascii(),
+        _ => false,
+    }
+}
+impl Atom {
+    fn accepts(&self, c: char, case: Case) -> bool {
+        let lower = |c: char| c.to_lowercase().next().unwrap();
+        let in_range = |a: char, b: char| {
+            (a..=b).contains(&c)
+                || (matches!(case, Case::Fold)
+                    || matches!(case, Case::Lower) && a.is_lowercase() && b.is_lowercase())
+                    && (lower(a)..=lower(b)).contains(&lower(c))
+        };
+        match self {
+            Self::Any => true,
+            Self::Literal(p) => in_range(*p, *p),
+            Self::Class(negated, set) => {
+                *negated
+                    != set.iter().any(|m| match m {
+                        Member::Range(a, b) => (*a..=*b).contains(&c),
+                        Member::Class(name) => class_contains(name, c),
+                    })
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct State {
+    pos: usize,
+    protect_dot: bool,
+    edited: bool,
+    // A transposition consumed the second character first. The next atom
+    // must consume the first before normal matching can resume.
+    pending: bool,
+    groups: Vec<Option<Range<usize>>>,
+}
+impl State {
+    fn key(&self) -> (usize, bool, bool) {
+        (self.pos, self.edited, self.pending)
+    }
+    fn at(&self, pos: usize) -> Self {
+        Self {
+            pos,
+            ..self.clone()
+        }
+    }
+}
+fn unique(states: &mut Vec<State>) {
+    let mut seen = HashSet::new();
+    states.retain(|s| seen.insert(s.key()));
+}
+impl Node {
+    fn advance(&self, input: &[char], s: State) -> Vec<State> {
+        let initial_dot = s.protect_dot && s.pos == 0;
+        match self {
+            Self::Star | Self::Not(_) if initial_dot => vec![],
+            Self::Atom(atom, _) if initial_dot && !matches!(atom, Atom::Literal('.')) => vec![],
+            Self::Atom(atom, flags) => {
+                let pos = s.pos;
+                let accepts = |i| input.get(i).is_some_and(|&c| atom.accepts(c, flags.case));
+                if s.pending {
+                    return if matches!(atom, Atom::Literal(_)) && accepts(pos - 1) {
+                        vec![State {
+                            pending: false,
+                            ..s.at(pos + 1)
+                        }]
+                    } else {
+                        vec![]
+                    };
+                }
+                let mut out = vec![];
+                if accepts(pos) {
+                    out.push(s.at(pos + 1));
+                }
+                if flags.approximate && !s.edited && !initial_dot {
+                    let edited = State { edited: true, ..s };
+                    if matches!(atom, Atom::Literal(_)) {
+                        out.push(edited.clone());
+                        if pos < input.len() {
+                            out.push(edited.at(pos + 1));
+                        }
+                    }
+                    if pos + 1 < input.len() {
+                        if accepts(pos + 1) || accepts(pos) {
+                            out.push(edited.at(pos + 2));
+                        }
+                        if matches!(atom, Atom::Literal(_)) && accepts(pos + 1) {
+                            out.push(State {
+                                pending: true,
+                                ..edited.at(pos + 1)
+                            });
+                        }
+                    }
+                }
+                out
+            }
+            Self::Star => (s.pos..=input.len()).rev().map(|pos| s.at(pos)).collect(),
+            Self::Sequence(seq) => {
+                let mut states = vec![s];
+                for item in seq {
+                    if matches!(item, Self::Star) {
+                        // Every star reaches a suffix of the same endpoints. Visit
+                        // each endpoint once and retain the first (greedy) captures.
+                        let mut limits = [input.len() + 1; 2];
+                        let mut next = vec![];
+                        for s in states {
+                            if s.pending || s.protect_dot && s.pos == 0 {
+                                continue;
+                            }
+                            let limit = &mut limits[usize::from(s.edited)];
+                            next.extend((s.pos..*limit).rev().map(|pos| s.at(pos)));
+                            *limit = (*limit).min(s.pos);
+                        }
+                        states = next;
+                    } else {
+                        let mut seen = HashSet::new();
+                        states = states
+                            .into_iter()
+                            .flat_map(|s| item.advance(input, s))
+                            .filter(|s| seen.insert(s.key()))
+                            .collect();
+                    }
+                    if states.is_empty() {
+                        break;
+                    }
+                }
+                states
+            }
+            Self::Alternatives(branches) => branches
+                .iter()
+                .flat_map(|b| b.advance(input, s.clone()))
+                .collect(),
+            Self::Group(inner, group) => {
+                let start = s.pos;
+                let mut states = inner.advance(input, s);
+                if let Some(group) = group {
+                    for end in &mut states {
+                        end.groups[*group] = Some(start..end.pos);
+                    }
+                }
+                states
+            }
+            Self::Repeat(inner, required) => {
+                let mut out = if *required {
+                    inner.advance(input, s)
+                } else {
+                    vec![s]
+                };
+                unique(&mut out);
+                let mut seen: HashSet<_> = out.iter().map(State::key).collect();
+                let mut i = 0;
+                while i < out.len() {
+                    for next in inner.advance(input, out[i].clone()) {
+                        if seen.insert(next.key()) {
+                            out.push(next);
+                        }
+                    }
+                    i += 1;
+                }
+                out.sort_by_key(|s| std::cmp::Reverse(s.pos));
+                out
+            }
+            Self::Exclude(base, except) => {
+                let ends: HashSet<_> = except
+                    .iter()
+                    .flat_map(|n| n.advance(input, s.clone()))
+                    .map(|s| s.pos)
+                    .collect();
+                base.advance(input, s)
+                    .into_iter()
+                    .filter(|s| !ends.contains(&s.pos))
+                    .collect()
+            }
+            Self::Not(inner) => {
+                let ends: HashSet<_> = inner
+                    .advance(input, s.clone())
+                    .into_iter()
+                    .map(|s| s.pos)
+                    .collect();
+                (s.pos..=input.len())
+                    .rev()
+                    .filter(|p| !ends.contains(p))
+                    .map(|p| s.at(p))
+                    .collect()
+            }
+        }
+    }
+}
+
+fn chars(bytes: &[u8]) -> Vec<char> {
+    std::str::from_utf8(bytes).map_or_else(
+        |_| bytes.iter().copied().map(char::from).collect(),
+        |s| s.chars().collect(),
+    )
+}
+pub(super) struct Subject<'a> {
+    bytes: &'a [u8],
+    chars: Vec<char>,
+    offsets: Vec<usize>,
+}
+impl<'a> Subject<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        let offsets = match std::str::from_utf8(bytes) {
+            Ok(s) => s
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([bytes.len()])
+                .collect(),
+            Err(_) => (0..=bytes.len()).collect(),
+        };
+        Self {
+            bytes,
+            chars: chars(bytes),
+            offsets,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.chars.len()
+    }
+    pub fn slice(&self, range: Range<usize>) -> &[u8] {
+        &self.bytes[self.offsets[range.start]..self.offsets[range.end]]
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum End {
+    Full,
+    Longest,
+    Shortest,
+}
+
+impl Pattern {
+    pub fn compile(source: &[u8], extended: bool, flags: Flags) -> Result<Self> {
+        let mut parser = Parser {
+            chars: chars(source),
+            at: 0,
+            extended,
+            captures: 0,
+        };
+        let root = parser
+            .expression(flags, 0)
+            .filter(|_| parser.peek().is_none())
+            .ok_or_else(|| {
+                Fault::error(format!("bad pattern: {}", String::from_utf8_lossy(source)))
+            })?;
+        Ok(Self {
+            root,
+            captures: parser.captures.min(9),
+        })
+    }
+    fn matched(
+        &self,
+        input: &[char],
+        start: usize,
+        end: End,
+        edited: bool,
+        protect_dot: bool,
+    ) -> Option<State> {
+        let initial = State {
+            pos: start,
+            protect_dot,
+            edited,
+            pending: false,
+            groups: vec![None; self.captures],
+        };
+        self.root
+            .advance(input, initial)
+            .into_iter()
+            .filter(|s| !s.pending && (!matches!(end, End::Full) || s.pos == input.len()))
+            .min_by_key(|s| {
+                (
+                    s.edited,
+                    match end {
+                        End::Full => 0,
+                        End::Shortest => s.pos,
+                        End::Longest => input.len() - s.pos,
+                    },
+                )
+            })
+    }
+    pub fn filename_match(&self, input: &[u8], edited: bool, protect_dot: bool) -> Option<bool> {
+        self.matched(&chars(input), 0, End::Full, edited, protect_dot)
+            .map(|s| s.edited)
+    }
+    pub fn matches(&self, input: &[u8]) -> bool {
+        self.filename_match(input, false, false).is_some()
+    }
+}
+
+impl Shell<'_> {
+    pub fn compile_pattern(&self, pat: &[u8]) -> Result<Pattern> {
+        Pattern::compile(pat, self.options.contains("extendedglob"), Flags::default())
+    }
+    pub fn match_pattern(
+        &mut self,
+        pat: &Pattern,
+        input: &[u8],
+        fds: &Descriptors,
+    ) -> Result<bool> {
+        Ok(self
+            .match_at(pat, &Subject::new(input), 0, End::Full, fds)?
+            .is_some())
+    }
+    pub fn match_at(
+        &mut self,
+        pat: &Pattern,
+        input: &Subject<'_>,
+        start: usize,
+        end: End,
+        fds: &Descriptors,
+    ) -> Result<Option<usize>> {
+        let Some(state) = pat.matched(&input.chars, start, end, false, false) else {
+            return Ok(None);
+        };
+        if !state.groups.is_empty() {
+            let mut matches = vec![];
+            let mut begins = vec![];
+            let mut ends = vec![];
+            let base = usize::from(!self.options.contains("ksharrays"));
+            for group in state.groups {
+                if let Some(range) = group {
+                    begins.push((range.start + base).to_string().into_bytes());
+                    ends.push(((range.end + base) as isize - 1).to_string().into_bytes());
+                    matches.push(input.slice(range).to_vec());
+                } else {
+                    begins.push(b"-1".to_vec());
+                    ends.push(b"-1".to_vec());
+                    matches.push(vec![]);
+                }
+            }
+            for (name, values) in [("match", matches), ("mbegin", begins), ("mend", ends)] {
+                self.assign(name, Data::Array(values), false, fds)?;
+            }
+        }
+        Ok(Some(state.pos))
+    }
+}

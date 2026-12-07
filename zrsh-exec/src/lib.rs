@@ -5,6 +5,7 @@ mod builtins;
 mod expansion;
 mod output;
 mod params;
+mod pattern;
 mod platform;
 mod redirect;
 #[cfg(test)]
@@ -580,8 +581,9 @@ impl<'a> Shell<'a> {
                         if matches {
                             break;
                         }
+                        let source = self.pattern_argument(pattern, fds)?;
                         matches =
-                            expansion::matches(&self.pattern_argument(pattern, fds)?, &subject);
+                            self.match_pattern(&self.compile_pattern(&source)?, &subject, fds)?;
                     }
                     if matches {
                         result = self.list(&arm.body, fds);

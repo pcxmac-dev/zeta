@@ -737,6 +737,7 @@ impl Shell<'_> {
             "shwordsplit"
                 | "nounset"
                 | "glob"
+                | "extendedglob"
                 | "ignorebraces"
                 | "cprecedences"
                 | "octalzeroes"
@@ -797,15 +798,12 @@ impl Shell<'_> {
                 right,
             } => {
                 let left = self.scalar(left, fds)?;
-                let value = self.scalar(right, fds)?;
                 if matches!(*operator, "=" | "==" | "!=") {
-                    let hit = if right.contains(['\'', '"', '\\']) {
-                        left == value
-                    } else {
-                        expansion::matches(&value, &left)
-                    };
+                    let source = self.pattern_argument(right, fds)?;
+                    let hit = self.match_pattern(&self.compile_pattern(&source)?, &left, fds)?;
                     Ok(hit != (*operator == "!="))
                 } else {
+                    let value = self.scalar(right, fds)?;
                     self.test(&[left, operator.as_bytes().into(), value])
                 }
             }
