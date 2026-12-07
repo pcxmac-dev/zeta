@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -24,6 +24,42 @@ use windows as os;
 pub(crate) use os::{Child, pipe};
 pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 
+// Subshells and upstream pipeline stages inherit a snapshot. Writes are local
+// to that shell until it passes the environment block to an external child.
+#[derive(Clone)]
+pub(crate) struct Environment(Arc<BTreeMap<OsString, OsString>>);
+impl Environment {
+    pub fn inherited() -> Self {
+        Self(Arc::new(env::vars_os().collect()))
+    }
+    fn key(&self, name: &str) -> OsString {
+        #[cfg(windows)]
+        if let Some(key) = self
+            .0
+            .keys()
+            .find(|k| k.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes()))
+        {
+            return key.clone();
+        }
+        name.into()
+    }
+    pub fn get(&self, name: &str) -> Option<&OsStr> {
+        self.0.get(&self.key(name)).map(OsString::as_os_str)
+    }
+    pub fn set(&mut self, name: &str, value: &OsStr) {
+        let key = self.key(name);
+        Arc::make_mut(&mut self.0).insert(key, value.into());
+    }
+    fn entries(&self) -> impl Iterator<Item = OsString> + '_ {
+        self.0.iter().map(|(k, v)| {
+            let mut entry = k.clone();
+            entry.push("=");
+            entry.push(v);
+            entry
+        })
+    }
+}
+
 pub(crate) fn inherited() -> io::Result<Descriptors> {
     os::inherited()
 }
@@ -39,6 +75,7 @@ pub(crate) fn spawn(
     args: &[&OsStr],
     cwd: &Path,
     fds: &Descriptors,
+    environment: &Environment,
 ) -> io::Result<Child> {
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -50,13 +87,13 @@ pub(crate) fn spawn(
     {
         vec![cwd.to_owned()]
     } else {
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        env::split_paths(environment.get("PATH").unwrap_or_default())
             .map(|dir| cwd.join(dir))
             .collect()
     };
     let mut denied = None;
     for dir in dirs {
-        for candidate in os::candidates(dir.join(path)) {
+        for candidate in os::candidates(dir.join(path), environment) {
             match candidate.metadata() {
                 Ok(meta) if !meta.is_file() => {
                     denied = Some(io::ErrorKind::PermissionDenied.into());
@@ -74,7 +111,7 @@ pub(crate) fn spawn(
                 }
                 Ok(_) => {}
             }
-            match os::spawn(&candidate, name, args, cwd, fds) {
+            match os::spawn(&candidate, name, args, cwd, fds, environment) {
                 Ok(child) => return Ok(child),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
                 Err(e) => return Err(e),

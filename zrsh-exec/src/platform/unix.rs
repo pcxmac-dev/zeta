@@ -49,7 +49,7 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
 }
 
-pub(super) fn candidates(path: PathBuf) -> Vec<PathBuf> {
+pub(super) fn candidates(path: PathBuf, _: &Environment) -> Vec<PathBuf> {
     vec![path]
 }
 fn cstr(s: &OsStr) -> io::Result<CString> {
@@ -86,19 +86,13 @@ pub(super) fn spawn(
     args: &[&OsStr],
     cwd: &Path,
     fds: &Descriptors,
+    environment: &Environment,
 ) -> io::Result<Child> {
     let path = cstr(path.as_os_str())?;
-    let mut environment: Vec<_> = env::vars_os()
-        .filter(|(k, _)| k != "PWD")
-        .map(|(mut k, v)| {
-            k.push("=");
-            k.push(v);
-            cstr(&k)
-        })
+    let environment: Vec<_> = environment
+        .entries()
+        .map(|entry| cstr(&entry))
         .collect::<io::Result<_>>()?;
-    let mut pwd = std::ffi::OsString::from("PWD=");
-    pwd.push(cwd);
-    environment.push(cstr(&pwd)?);
     let cwd = cstr(cwd.as_os_str())?;
     let argv = std::iter::once(name)
         .chain(args.iter().copied())

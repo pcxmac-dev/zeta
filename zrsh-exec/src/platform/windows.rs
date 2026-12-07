@@ -2,12 +2,10 @@ use super::*;
 use std::{
     mem::{size_of, size_of_val},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
-    process::{Command, Stdio},
     ptr,
-    sync::Mutex,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -16,6 +14,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType},
     System::{
         Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+        SystemInformation::GetSystemDirectoryW,
         Threading::*,
     },
 };
@@ -88,11 +87,13 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     ))
 }
 
-pub(super) fn candidates(path: PathBuf) -> Vec<PathBuf> {
+pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBuf> {
     let mut paths = vec![path.clone()];
     if path.extension().is_none() {
-        for ext in env::var("PATHEXT")
-            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+        for ext in environment
+            .get("PATHEXT")
+            .and_then(OsStr::to_str)
+            .unwrap_or(".COM;.EXE;.BAT;.CMD")
             .split(';')
             .filter(|s| !s.is_empty())
         {
@@ -110,6 +111,9 @@ pub(super) fn candidates(path: PathBuf) -> Vec<PathBuf> {
 // Quote one argv[1..] element for CommandLineToArgvW/MSVCRT. Backslashes
 // double only before a quote and at the end of a quoted argument.
 fn quote(s: &str) -> String {
+    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        return s.to_owned();
+    }
     let mut out = String::from("\"");
     let mut slashes = 0;
     for c in s.chars() {
@@ -173,9 +177,84 @@ impl Drop for Attributes {
     }
 }
 
-// Keep the short interval in which inheritable duplicates exist separate from
-// std's batch-file launcher, which controls its own handle inheritance.
-static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+// Batch files have cmd.exe's argument grammar. Follow Rust std's
+// sys/args/windows.rs batch escaping (MIT notice in LICENSE.md).
+fn batch_arg(s: &str, force_quotes: bool) -> io::Result<String> {
+    if s.contains(['\r', '\n', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid batch argument",
+        ));
+    }
+    let quotes = force_quotes
+        || s.is_empty()
+        || s.ends_with('\\')
+        || s.chars().any(|c| {
+            c.is_control()
+                || c.is_ascii() && !c.is_ascii_alphanumeric() && !r"#$*+-./:?@\_".contains(c)
+        });
+    let mut out = String::new();
+    if quotes {
+        out.push('"');
+    }
+    let mut slashes = 0;
+    for c in s.chars() {
+        if c == '"' {
+            out.extend(std::iter::repeat_n('\\', slashes));
+            out.push('"');
+        } else if c == '%' {
+            // Insert a zero-length substring of cmd's CD pseudo-variable.
+            out.push_str("%%cd:~,");
+        }
+        out.push(c);
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+    }
+    if quotes {
+        out.extend(std::iter::repeat_n('\\', slashes));
+        out.push('"');
+    }
+    Ok(out)
+}
+
+fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
+    let batch = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    if batch {
+        let mut system = vec![0u16; 32768];
+        // SAFETY: GetSystemDirectoryW writes at most system.len() UTF-16 units.
+        let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+        if len == 0 || len >= system.len() {
+            return Err(io::Error::last_os_error());
+        }
+        let cmd = PathBuf::from(OsString::from_wide(&system[..len])).join("cmd.exe");
+        let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+        };
+        let mut line = String::from("cmd.exe /d /e:on /v:off /c \"");
+        line.push_str(&batch_arg(&path, true)?);
+        for arg in args {
+            line.push(' ');
+            line.push_str(&batch_arg(
+                arg.to_str().ok_or(io::ErrorKind::InvalidInput)?,
+                false,
+            )?);
+        }
+        line.push('"');
+        Ok((cmd, line))
+    } else {
+        let mut line = format!("\"{}\"", name.to_string_lossy());
+        for arg in args {
+            line.push(' ');
+            line.push_str(&quote(&arg.to_string_lossy()));
+        }
+        Ok((path.to_owned(), line))
+    }
+}
 
 pub(super) fn spawn(
     path: &Path,
@@ -183,44 +262,19 @@ pub(super) fn spawn(
     args: &[&OsStr],
     cwd: &Path,
     fds: &Descriptors,
+    environment: &Environment,
 ) -> io::Result<Child> {
-    let _lock = SPAWN_LOCK.lock().unwrap();
-    if path
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
-    {
-        // Let Rust's batch-file launcher encode arguments for cmd's distinct grammar.
-        let stdio = |fd| -> io::Result<Stdio> {
-            match fds.get(&fd).and_then(Option::as_ref) {
-                Some(file) => Ok(file.try_clone()?.into()),
-                None => Ok(Stdio::null()),
-            }
-        };
-        if fds.range(3..).any(|(_, v)| v.is_some()) {
-            return Err(io::Error::other(
-                "extra file descriptors for batch files are not yet supported",
-            ));
-        }
-        return Ok(Child::Batch(
-            Command::new(path)
-                .args(args)
-                .current_dir(cwd)
-                .env("PWD", cwd)
-                .stdin(stdio(0)?)
-                .stdout(stdio(1)?)
-                .stderr(stdio(2)?)
-                .spawn()?,
-        ));
-    }
+    let (path, line) = command_line(path, name, args)?;
     let path = wide(path.as_os_str())?;
     let cwd = wide(cwd.as_os_str())?;
-    let mut line = format!("\"{}\"", name.to_string_lossy());
-    for arg in args {
-        line.push(' ');
-        line.push_str(&quote(&arg.to_string_lossy()));
-    }
     let mut line = wide(OsStr::new(&line))?;
+    let mut entries: Vec<_> = environment.entries().collect();
+    entries.sort_by_cached_key(|s| s.to_string_lossy().to_uppercase());
+    let mut env_block = Vec::new();
+    for entry in entries {
+        env_block.extend(wide(&entry)?);
+    }
+    env_block.push(0);
     let count = fds
         .iter()
         .filter(|(_, f)| f.is_some())
@@ -298,8 +352,8 @@ pub(super) fn spawn(
             ptr::null(),
             ptr::null(),
             i32::from(!handles.is_empty()),
-            EXTENDED_STARTUPINFO_PRESENT,
-            ptr::null(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast(),
             cwd.as_ptr(),
             &startup.StartupInfo,
             &mut process,
@@ -308,24 +362,14 @@ pub(super) fn spawn(
             return Err(io::Error::last_os_error());
         }
         drop(OwnedHandle::from_raw_handle(process.hThread));
-        Ok(Child::Native(OwnedHandle::from_raw_handle(
-            process.hProcess,
-        )))
+        Ok(Child(OwnedHandle::from_raw_handle(process.hProcess)))
     }
 }
 
-pub(crate) enum Child {
-    Native(OwnedHandle),
-    Batch(std::process::Child),
-}
+pub(crate) struct Child(OwnedHandle);
 impl Child {
     pub(crate) fn wait(self) -> io::Result<i32> {
-        let Self::Native(handle) = self else {
-            let Self::Batch(mut child) = self else {
-                unreachable!()
-            };
-            return Ok(child.wait()?.code().unwrap_or(1));
-        };
+        let Self(handle) = self;
         let mut code = 0;
         // SAFETY: the process handle remains owned until the wait completes.
         unsafe {
@@ -336,6 +380,10 @@ impl Child {
             }
         }
         // STATUS_CONTROL_C_EXIT is the Windows console interrupt termination.
-        Ok(if code == 0xc000013a { 130 } else { code as i32 })
+        Ok(if code == 0xc000013a {
+            130
+        } else {
+            i32::from(code as u8)
+        })
     }
 }

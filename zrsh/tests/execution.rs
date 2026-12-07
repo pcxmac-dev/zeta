@@ -138,3 +138,39 @@ fn signal_death_is_reported_in_shell_status() {
         b"143\n",
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn batch_lookup_inherits_numbered_descriptors_and_shell_environment() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("helper.cmd"),
+        b"@echo off\r\necho %T61VALUE% [%~1]>&5\r\nexit /b 33\r\n",
+    )
+    .unwrap();
+    let out = Command::new(SHELL)
+        .args([
+            "-c",
+            "for T61VALUE in first second; do helper 'two words' 5>>f; done; print $?; <f",
+        ])
+        .env("PATH", ".")
+        .env("PATHEXT", ".CMD")
+        .env("T61VALUE", "old")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    check(out, 0, b"33\nfirst [two words]\r\nsecond [two words]\r\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn native_cmd_receives_ordinary_switches_and_exit_arguments() {
+    check(
+        Command::new(SHELL)
+            .args(["-c", "cmd /d /c exit 37"])
+            .output()
+            .unwrap(),
+        37,
+        b"",
+    );
+}
