@@ -15,5 +15,4 @@
 2. Port builtins from `Src/builtin.c` and parameters from `Src/params.c`. Implement substitution and arithmetic from `Src/{subst,math}.c` against the source words stored in the AST.
 3. Port pattern matching and filename generation from `Src/{pattern,glob}.c`. Connect redirection and argument expansion to the executor.
 4. Translate history from `Src/hist.c`, then the line editor and widgets from `Src/Zle/`.
-5. Implement module loading from `Src/module.c` and the widgets, styles and modules needed by compsys. Audit licences per file before implementing completion behaviour.
-6. Add Xiu's plug-in object layer at parameter lookup, path resolution and pipeline I/O. Keep native shell conformance and plug-in integration independently testable.
+5. Map zsh's module loader (`Src/module.c`, `zmodload`) to loading Liminal plugins. Every API module is supplied by a plugin. Expose the loaded modules as folders in one `/sys`-like file tree shared by zrsh and Xiu. Reading a value file returns its value, writing it changes the value, and invoking an action entry runs its command. Generate each plugin's API tabs and its subtree from the same declaration. Connect shell parameter lookup, path resolution and pipeline I/O to the tree. Implement the widgets, styles and completion behaviour that compsys requires, auditing each source file's licence before following it.
