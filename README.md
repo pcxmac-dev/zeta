@@ -10,9 +10,13 @@ Liminal's zsh, in Rust, for Windows and Linux (O15, D15, D26). It is Xiu's shell
 
 ## Running scripts
 
-Build with `cargo build`. Run `zrsh -c 'false || echo $?'` to print `1`, or pass a script filename. Foreground execution supports external programs, pipelines, logical lists, groups, subshells, conditionals, literal loops and case patterns, functions, file descriptor redirections and literal here-documents. The builtins are `:`, `true`, `false`, `exit`, `return`, `cd`, `echo` and `print` (`-r`, `-n`, `-l`). Active parameter, command, filename and tilde expansion produce a diagnostic and status 1. The special parameter `$?` exposes the previous status.
+Build with `cargo build`. Run `zrsh -c 'false || echo $?'` to print `1`, or pass a script filename. With `-c`, the first argument after the source becomes `$0` and the rest become positional parameters.
 
-Run `cargo run -p xtask -- exec-corpus` to check the selected complete tests from A01grammar, A04redirect and A05execution. Their names are in `xtask/tests/exec-scope.txt`. The harness reads the expected exit status and output bytes from the fork and gives each test a fresh directory. Small native test executables provide the external fixtures on Windows.
+Foreground execution supports external programs, pipelines, logical lists, groups, subshells, conditionals, loops, functions and file descriptor redirections. Scripts can declare typed parameters, export values to child processes, use arrays and associative arrays, evaluate integer and floating-point arithmetic, and expand parameters, command substitutions, braces and tildes. Unquoted scalar expansions retain embedded spaces by default. `setopt SH_WORD_SPLIT` enables splitting. Filename patterns stay literal until the globbing step.
+
+The core builtins include `typeset`, `local`, `export`, `readonly`, `unset`, `echo`, `print`, `printf`, `read`, `set`, `setopt`, `unsetopt`, `shift`, `test`, `[`, `let`, `eval`, `source`, `.`, `type`, `whence`, `which`, `pwd`, `cd`, `return` and `exit`. On Windows, zrsh starts native executables through CreateProcessW and batch files through the system cmd.exe.
+
+Run `cargo run -p xtask -- exec-corpus` to check the selected complete upstream tests. The harness reads expected exit status, stdout, stderr and input bytes from the fork and gives each test a fresh directory. Small native executables provide the external fixtures on Windows. See the [selected test titles](xtask/tests/exec-scope.txt) and [T62 results and remaining differences](docs/T62.md).
 
 Run `cargo run -p xtask -- oracle --exec` in Linux or WSL to compare the same cases with `zsh -f -c`. Add `--cases FILE` to compare your own scripts separated by a line of five equals signs. Execution mode compares stdout, stderr and exit status for every case. Both harnesses accept `ZRSH_ZSH_TEST_DIR` for the fork's Test directory, and the oracle accepts `ZRSH_ORACLE_ZSH` for its executable.
 

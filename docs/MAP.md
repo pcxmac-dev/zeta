@@ -9,6 +9,10 @@
 | `Src/exec.c`, `Src/jobs.c` | `zrsh-exec/src/{lib,redirect}.rs` | Foreground stages, per-stage status, shell state, ordered descriptors and multios |
 | `Src/exec.c` (process creation and wait) | `zrsh-exec/src/platform/` | Linux posix_spawn, file actions and waitpid. Windows CreateProcessW, CRT startup descriptors, handle lists and process handles |
 | `Src/loop.c`, `Src/builtin.c`, `Src/utils.c` | `zrsh-exec/src/{lib,output}.rs` | Compound command evaluation, function calls, builtin output and flow control |
+| `Src/params.c` | `zrsh-exec/src/params.rs` | Parameter types and attributes, dynamic scopes, exported values, subscripts and special parameters |
+| `Src/subst.c` | `zrsh-exec/src/expansion.rs` | Parameter and command substitution, quote removal, fields, braces, tildes and parameter patterns |
+| `Src/math.c` | `zrsh-exec/src/arithmetic.rs` | Numeric types, expression parsing, arithmetic evaluation and assignments |
+| `Src/builtin.c` | `zrsh-exec/src/{builtins,output}.rs` | Parameter declarations, options, stream I/O, directory and command lookup builtins |
 | `Src/init.c`, `Src/utils.c` | `zrsh/src/main.rs` | Parse-only and execution entry points and diagnostics |
 | `Test/ztst.zsh`, `Test/*.ztst` | `xtask/src`, `xtask/tests` | Extract upstream inputs, check acceptance and compare native diagnostics |
 
@@ -21,7 +25,7 @@ The native process boundary returns an owned `Child` from `spawn`. Today its onl
 ## Proposed sequence after the front end
 
 1. T61 implements foreground execution on Linux and native Windows. Background jobs, signal delivery and terminal ownership remain open.
-2. Port builtins from `Src/builtin.c` and parameters from `Src/params.c`. Implement substitution and arithmetic from `Src/{subst,math}.c` against the source words stored in the AST.
+2. T62 implements core builtins, parameters, substitution and arithmetic against the source words stored in the AST. [Execution coverage and known differences](T62.md).
 3. Port pattern matching and filename generation from `Src/{pattern,glob}.c`. Connect redirection and argument expansion to the executor.
 4. Translate history from `Src/hist.c`, then the line editor and widgets from `Src/Zle/`.
 5. Translate zsh's module loader (`Src/module.c`, `zmodload`) as zsh has it: zsh's modules (zsh/zle, zsh/complist, zsh/parameter and the rest) and zsh plugins (the zsh-users plugins and the like) stay zsh's, loaded and run unchanged. Implement the widgets, styles and completion behaviour that compsys requires, auditing each source file's licence before following it.
