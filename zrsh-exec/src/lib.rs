@@ -549,6 +549,9 @@ impl<'a> Shell<'a> {
             args
         };
         let dest = match args {
+            [] if self.variables.contains_key("HOME") => {
+                PathBuf::from(word::native(&self.variables["HOME"])?)
+            }
             [] => self
                 .environment
                 .get("HOME")

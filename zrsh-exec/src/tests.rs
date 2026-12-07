@@ -69,6 +69,11 @@ fn functions_and_nonlocal_control() {
 #[test]
 fn loops_lists_and_cases() {
     expect(
+        "for HOME in sub; do cd; print yes >f; done; cd ..; <sub/f",
+        0,
+        "yes\n",
+    );
+    expect(
         "for v in 'two words' a b; do echo x; done; for v in; do false; done; echo $?",
         0,
         "x\nx\nx\n0\n",
