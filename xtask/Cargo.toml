@@ -10,4 +10,6 @@ workspace = true
 
 [dependencies]
 tempfile = { version = "3", default-features = false }
+
+[dev-dependencies]
 zrsh-parse = { path = "../zrsh-parse" }
