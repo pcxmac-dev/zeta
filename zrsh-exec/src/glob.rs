@@ -247,16 +247,14 @@ impl Cursor {
     }
 }
 fn hidden(entry: &fs::DirEntry) -> bool {
-    if entry.file_name().as_encoded_bytes().starts_with(b".") {
-        return true;
-    }
+    let dot = entry.file_name().as_encoded_bytes().starts_with(b".");
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        entry.metadata().is_ok_and(|m| m.file_attributes() & 2 != 0)
+        dot || entry.metadata().is_ok_and(|m| m.file_attributes() & 2 != 0)
     }
     #[cfg(unix)]
-    false
+    dot
 }
 
 impl Shell<'_> {
