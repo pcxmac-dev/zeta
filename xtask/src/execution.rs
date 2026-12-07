@@ -17,8 +17,17 @@ struct Streams {
 }
 impl From<Output> for Streams {
     fn from(out: Output) -> Self {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            out.status
+                .code()
+                .unwrap_or_else(|| 128 + out.status.signal().unwrap_or(0))
+        };
+        #[cfg(windows)]
+        let status = out.status.code().unwrap_or(1);
         Self {
-            status: out.status.code().unwrap_or(-1),
+            status,
             stdout: out.stdout,
             stderr: out.stderr,
         }
@@ -265,21 +274,48 @@ mod tests {
     }
     #[test]
     fn oracle_checks_every_stream_and_status_independently() {
-        for actual in [
-            Streams {
-                status: 1,
-                ..Default::default()
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let status = |code| ExitStatus::from_raw(if cfg!(unix) { code << 8 } else { code });
+        let out = Output {
+            status: status(7),
+            stdout: b"out\n".to_vec(),
+            stderr: b"err\n".to_vec(),
+        };
+        let expected = Streams {
+            status: 7,
+            stdout: b"out\n".to_vec(),
+            stderr: b"err\n".to_vec(),
+        };
+        assert_eq!(Streams::from(out.clone()), expected);
+        for different in [
+            Output {
+                status: status(1),
+                ..out.clone()
             },
-            Streams {
-                stdout: vec![0],
-                ..Default::default()
+            Output {
+                stdout: vec![],
+                ..out.clone()
             },
-            Streams {
-                stderr: vec![0],
-                ..Default::default()
+            Output {
+                stderr: vec![],
+                ..out.clone()
             },
         ] {
-            assert_ne!(Streams::default(), actual);
+            assert_ne!(Streams::from(different), expected);
         }
+        // Native zsh may exec its final process; zrsh waits and returns 128+n.
+        #[cfg(unix)]
+        assert_eq!(
+            Streams::from(Output {
+                status: ExitStatus::from_raw(15),
+                ..out
+            })
+            .status,
+            143
+        );
     }
 }
