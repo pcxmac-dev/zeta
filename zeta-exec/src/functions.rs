@@ -18,6 +18,44 @@ pub(super) enum Function {
 }
 
 impl Function {
+    pub(super) fn print_definition(
+        &self,
+        name: &[u8],
+        indent: &str,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        if let Self::Defined(def) = self {
+            let source = zeta_parse::decode_source(&def.definition);
+            let options = zeta_parse::Options {
+                rc_quotes: def.rc_quotes,
+                ..Default::default()
+            };
+            let script =
+                zeta_parse::parse_with(&source, options).map_err(|e| Fault::error(e.message))?;
+            let command = &script.list[0].first.commands[0];
+            if let Form::Function { body, .. } = &command.form
+                && command.redirections.is_empty()
+            {
+                out.write_all(&expansion::quote_bytes(name))?;
+                out.write_all(b" () {")?;
+                let mut text = String::new();
+                let mut documents: Vec<_> = def.documents.iter().map(Some).collect();
+                list_text(body, indent, 1, &mut documents, &mut text);
+                out.write_all(&word::bytes(&text, source.encoding()))?;
+                out.write_all(b"\n}")?;
+            } else {
+                out.write_all(&def.definition)?;
+            }
+        } else {
+            out.write_all(&expansion::quote_bytes(name))?;
+            out.write_all(b" () {\n")?;
+            out.write_all(indent.as_bytes())?;
+            out.write_all(&self.listing())?;
+            out.write_all(b"\n}")?;
+        }
+        Ok(())
+    }
+
     pub fn listing(&self) -> Vec<u8> {
         match self {
             Self::Defined(d) => d.definition.to_vec(),
@@ -25,6 +63,123 @@ impl Function {
             Self::Pending { .. } => b"builtin autoload -X".into(),
         }
     }
+}
+
+// zsh Src/text.c indents syntax, leaving whitespace inside words untouched.
+fn list_text(
+    list: &List<'_>,
+    indent: &str,
+    depth: usize,
+    documents: &mut [Option<&zeta_lex::heredoc::HereDoc>],
+    out: &mut String,
+) {
+    for item in list {
+        out.push('\n');
+        out.push_str(&indent.repeat(depth));
+        pipeline_text(&item.first, indent, depth, documents, out);
+        for (logic, pipe) in &item.rest {
+            out.push_str(if *logic == Logic::And { " && " } else { " || " });
+            pipeline_text(pipe, indent, depth, documents, out);
+        }
+        match item.end {
+            Terminator::Async => out.push_str(" &"),
+            Terminator::Disown => out.push_str(" &|"),
+            Terminator::Sync => {}
+        }
+        for &i in &item.pending_documents {
+            // An outer list can still have the same document pending when
+            // nested commands end on the same physical line.
+            let Some(doc) = documents[i].take() else {
+                continue;
+            };
+            out.push('\n');
+            out.push_str(&doc.text);
+            if !doc.text.is_empty() && !doc.text.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&doc.delimiter);
+        }
+    }
+}
+
+fn pipeline_text(
+    pipe: &Pipeline<'_>,
+    indent: &str,
+    depth: usize,
+    documents: &mut [Option<&zeta_lex::heredoc::HereDoc>],
+    out: &mut String,
+) {
+    if let Some(prefix) = &pipe.prefix {
+        out.push_str(match prefix {
+            Prefix::Not => "!",
+            Prefix::Coproc => "coproc",
+        });
+        if !pipe.commands.is_empty() {
+            out.push(' ');
+        }
+    }
+    for (i, cmd) in pipe.commands.iter().enumerate() {
+        if i > 0 {
+            out.push_str(if pipe.pipes[i - 1] == Pipe::Stdout {
+                " | "
+            } else {
+                " |& "
+            });
+        }
+        if !cmd.redirections.is_empty() || depth >= 32 {
+            let mut start = 0;
+            for redir in &cmd.redirections {
+                let token = redir.fd.unwrap_or(redir.operator);
+                let offset = token.as_ptr() as usize - cmd.source.as_ptr() as usize;
+                out.push_str(&cmd.source[start..offset]);
+                if offset > 0 && !cmd.source.as_bytes()[offset - 1].is_ascii_whitespace() {
+                    out.push(' ');
+                }
+                start = offset;
+            }
+            out.push_str(&cmd.source[start..]);
+            continue;
+        }
+        let (body, close) = match &cmd.form {
+            Form::Group(body) => {
+                out.push('{');
+                (body, '}')
+            }
+            Form::Subshell(body) => {
+                out.push('(');
+                (body, ')')
+            }
+            Form::Function {
+                names,
+                body,
+                traced: false,
+                ..
+            } if !names.is_empty() => {
+                if names.len() > 1 {
+                    out.push_str("function ");
+                }
+                out.push_str(&names.join(" "));
+                out.push_str(if names.len() == 1 { " () {" } else { " {" });
+                (body, '}')
+            }
+            _ => {
+                out.push_str(cmd.source);
+                continue;
+            }
+        };
+        list_text(body, indent, depth + 1, documents, out);
+        out.push('\n');
+        out.push_str(&indent.repeat(depth));
+        out.push(close);
+    }
+}
+
+pub(super) fn function_indent(width: &[u8]) -> Result<String> {
+    let width = std::str::from_utf8(width)
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .ok_or_else(|| Fault::error("invalid tab width"))?;
+    Ok(" ".repeat(usize::from(width)))
 }
 
 impl Shell<'_> {
@@ -69,7 +224,11 @@ impl Shell<'_> {
         let bytes =
             zeta_lex::read_script(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
         let source = zeta_parse::decode_source(&bytes);
-        let script = zeta_parse::parse(&source).map_err(|e| {
+        let options = zeta_parse::Options {
+            rc_quotes: self.options.contains("rcquotes"),
+            ..Default::default()
+        };
+        let script = zeta_parse::parse_with(&source, options).map_err(|e| {
             Fault::error(format!(
                 "{}:{}: {}",
                 path.display(),
@@ -97,6 +256,7 @@ impl Shell<'_> {
         {
             loaded = Function::Defined(Definition {
                 no_alias,
+                rc_quotes: options.rc_quotes,
                 definition: word::bytes(definition, source.encoding()).into(),
                 documents: script.documents[documents.clone()].to_vec(),
             });
@@ -154,6 +314,7 @@ impl Shell<'_> {
     ) -> Result<i32> {
         let mut flags = String::new();
         let mut plus = false;
+        let mut indent = "\t".to_string();
         while let Some((arg, tail)) = args.split_first() {
             if !arg.starts_with(b"-") && !arg.starts_with(b"+") {
                 break;
@@ -161,6 +322,19 @@ impl Shell<'_> {
             args = tail;
             if arg == b"--" {
                 break;
+            }
+            if command == "functions"
+                && let Some(mut width) = arg.strip_prefix(b"-x")
+            {
+                if width.is_empty() {
+                    let Some((value, tail)) = args.split_first() else {
+                        return Err(Fault::error("missing tab width"));
+                    };
+                    width = value;
+                    args = tail;
+                }
+                indent = function_indent(width)?;
+                continue;
             }
             plus |= arg.starts_with(b"+");
             flags.push_str(&String::from_utf8_lossy(&arg[1..]));
@@ -189,15 +363,7 @@ impl Shell<'_> {
                 if plus {
                     out.write_all(&name)?;
                 } else {
-                    match f {
-                        Function::Defined(d) => out.write_all(&d.definition)?,
-                        _ => {
-                            out.write_all(&name)?;
-                            out.write_all(b" () {\n\t")?;
-                            out.write_all(&f.listing())?;
-                            out.write_all(b"\n}")?;
-                        }
-                    }
+                    f.print_definition(&name, &indent, &mut out)?;
                 }
                 out.write_all(b"\n")?;
             }
@@ -313,12 +479,16 @@ impl Shell<'_> {
             "ignorebraces",
             "bsdecho",
             "extendedglob",
+            "rcquotes",
+            "posixstrings",
         ] {
             let enable = match opt {
                 "glob" => true,
                 "functionargzero" | "multios" | "bareglobqual" => mode == "zsh",
                 "nomatch" => matches!(mode, "zsh" | "csh"),
-                "shwordsplit" | "ksharrays" | "ignorebraces" => matches!(mode, "sh" | "ksh"),
+                "shwordsplit" | "ksharrays" | "ignorebraces" | "posixstrings" => {
+                    matches!(mode, "sh" | "ksh")
+                }
                 "kshautoload" => mode == "ksh",
                 "bsdecho" => mode == "sh",
                 _ => false,

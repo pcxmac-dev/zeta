@@ -169,6 +169,8 @@ impl Interactive {
         let mut shell = Shell {
             script: &EMPTY,
             source: "",
+            first_line: 1,
+            rc_quotes: false,
             encoding: SourceEncoding::Utf8,
             name: "zsh",
             state: new_runtime("zsh", cwd, &[]),
@@ -282,6 +284,7 @@ impl Interactive {
         let options = zeta_parse::Options {
             interactive: true,
             interactive_comments: sh.options.contains("interactivecomments"),
+            rc_quotes: sh.options.contains("rcquotes"),
             ..Default::default()
         };
         let parsed = zeta_parse::parse_with(&source, options);
@@ -340,6 +343,8 @@ impl Interactive {
         let mut nested = Shell {
             script: &script,
             source: &source,
+            first_line: 1,
+            rc_quotes: options.rc_quotes,
             encoding: source.encoding(),
             name: sh.name,
             state: sh.state.clone(),

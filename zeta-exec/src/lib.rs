@@ -117,6 +117,8 @@ impl From<io::Error> for Fault {
 struct Shell<'a> {
     script: &'a Script<'a>,
     source: &'a str,
+    first_line: usize,
+    rc_quotes: bool,
     encoding: SourceEncoding,
     name: &'a str,
     state: Runtime,
@@ -125,6 +127,7 @@ struct Shell<'a> {
 #[derive(Clone)]
 struct Definition {
     no_alias: bool,
+    rc_quotes: bool,
     definition: Arc<[u8]>,
     documents: Vec<zeta_lex::heredoc::HereDoc>,
 }
@@ -155,7 +158,7 @@ struct Runtime {
     widgets: BTreeMap<String, Vec<u8>>,
     completion_widgets: BTreeMap<String, (String, Vec<u8>)>,
     editor: Option<Box<zle::Editor>>,
-    buffer_stack: Vec<(String, usize)>,
+    buffer_stack: Vec<(Vec<u8>, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
     functions: HashMap<Vec<u8>, functions::Function>,
@@ -189,6 +192,8 @@ struct Runtime {
     depth: usize,
     calls: usize,
     in_eval: bool,
+    loops: usize,
+    ancestor_loops: bool,
 }
 
 impl std::ops::Deref for Shell<'_> {
@@ -250,6 +255,8 @@ pub fn execute_cli(
     let mut shell = Shell {
         script,
         source: src,
+        first_line: 1,
+        rc_quotes: false,
         encoding,
         name,
         state: new_runtime(name, env::current_dir()?, args),
@@ -279,6 +286,8 @@ fn run(
     let mut shell = Shell {
         script,
         source,
+        first_line: 1,
+        rc_quotes: state.options.contains("rcquotes"),
         encoding,
         name,
         state,
@@ -394,6 +403,8 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         depth: 0,
         calls: 0,
         in_eval: false,
+        loops: 0,
+        ancestor_loops: false,
     }
 }
 
@@ -402,6 +413,8 @@ impl<'a> Shell<'a> {
         let mut child = self.clone();
         child.host = None;
         child.inherited_jobs = true;
+        child.ancestor_loops |= child.loops != 0;
+        child.loops = 0;
         child.pipeline_result = None;
         child.traps.remove("EXIT");
         child.functions.remove(b"TRAPEXIT".as_slice());
@@ -448,13 +461,30 @@ impl<'a> Shell<'a> {
         function: Option<&Definition>,
     ) -> Result<i32> {
         let source = zeta_parse::decode_source(bytes);
-        let mut script = zeta_parse::parse(&source).map_err(|e| Fault::error(e.message))?;
+        let options = zeta_parse::Options {
+            rc_quotes: function
+                .map_or_else(|| self.options.contains("rcquotes"), |def| def.rc_quotes),
+            ..Default::default()
+        };
+        let mut script = match zeta_parse::parse_with(&source, options) {
+            Ok(script) => script,
+            Err(error) => {
+                let line = 1 + source[..error.offset]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                writeln!(platform::file(fds, 2)?, "{name}:{line}: {}", error.message)?;
+                return Ok(1);
+            }
+        };
         if let Some(def) = function {
             script.documents.clone_from(&def.documents);
         }
         let mut nested = Shell {
             script: &script,
             source: &source,
+            first_line: usize::from(function.is_none()),
+            rc_quotes: options.rc_quotes,
             encoding: source.encoding(),
             name,
             state: self.state.clone(),
@@ -476,20 +506,28 @@ impl<'a> Shell<'a> {
         self.state = nested.state;
         result
     }
+    fn source_line(&self, word: &str) -> Option<usize> {
+        let offset = (word.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
+        Some(
+            self.first_line
+                + self
+                    .source
+                    .get(..offset)?
+                    .bytes()
+                    .filter(|&c| c == b'\n')
+                    .count(),
+        )
+    }
     fn report(&mut self, e: Fault, fds: &Descriptors, token: Option<&str>) -> i32 {
+        let line = token.and_then(|w| self.source_line(w)).unwrap_or(1);
+        self.report_at(e, fds, line)
+    }
+    fn report_at(&mut self, e: Fault, fds: &Descriptors, line: usize) -> i32 {
         if e.code == 141 {
             self.jump = Some(Jump::Exit);
             return e.code;
         }
         if let Ok(mut err) = platform::file(fds, 2) {
-            let line = token
-                .and_then(|word| {
-                    (word.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)
-                })
-                .and_then(|at| self.source.get(..at))
-                .map_or(1, |prefix| {
-                    1 + prefix.bytes().filter(|c| *c == b'\n').count()
-                });
             if self.options.contains("interactive") && self.name == "zsh" {
                 let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or(self.name), e.message);
                 if e.fatal {
@@ -501,7 +539,10 @@ impl<'a> Shell<'a> {
             if let Some(builtin) = e.builtin {
                 let _ = write!(err, "{builtin}:");
             }
-            if self.editor.is_some() && e.builtin.is_some() && self.options.contains("interactive")
+            if line == 0
+                || self.editor.is_some()
+                    && e.builtin.is_some()
+                    && self.options.contains("interactive")
             {
                 let _ = writeln!(err, " {}", e.message);
             } else {
@@ -565,7 +606,21 @@ impl<'a> Shell<'a> {
         if list.is_empty() {
             return 0;
         }
+        // Keep the quoting mode fixed within each input event, including
+        // multiline compound commands and commands separated by semicolons.
+        let top_level = std::ptr::eq(list, &self.script.list);
+        let mut previous_end = 0;
         for item in list {
+            if top_level
+                && let Some(start) =
+                    (item.source.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)
+                && let Some(gap) = self.source.get(previous_end..start)
+            {
+                if gap.contains('\n') {
+                    self.rc_quotes = self.options.contains("rcquotes");
+                }
+                previous_end = start + item.source.len();
+            }
             if item.end != Terminator::Sync {
                 self.last = match self.background(item, &effective) {
                     Ok(()) => 0,
@@ -735,11 +790,8 @@ impl<'a> Shell<'a> {
             Form::Arithmetic(expr) => Some(*expr),
             _ => None,
         };
-        if let Some(prefix) = token
-            .and_then(|w| (w.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize))
-            .and_then(|i| self.source.get(..i))
-        {
-            self.line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+        if let Some(line) = token.and_then(|w| self.source_line(w)) {
+            self.line = line;
         }
         let mut temporary = HashMap::new();
         let result = (|| {
@@ -792,7 +844,16 @@ impl<'a> Shell<'a> {
             }
             match words {
                 Some(prepared) => self.execute_simple(prepared, &io.fds),
-                None => self.form(cmd, &io.fds).map(Stage::Finished),
+                None => {
+                    let is_loop = usize::from(matches!(
+                        cmd.form,
+                        Form::For { .. } | Form::While { .. } | Form::Repeat { .. }
+                    ));
+                    self.loops += is_loop;
+                    let result = self.form(cmd, &io.fds);
+                    self.loops -= is_loop;
+                    result.map(Stage::Finished)
+                }
             }
         })();
         self.restore(temporary);
@@ -854,7 +915,10 @@ impl<'a> Shell<'a> {
                 loop {
                     let code = self.condition_list(condition, fds);
                     if self.jump.is_some() {
-                        return Ok(code);
+                        if self.leave_loop() {
+                            return Ok(code);
+                        }
+                        continue;
                     }
                     if (code == 0) == *until {
                         break;
@@ -871,7 +935,12 @@ impl<'a> Shell<'a> {
                 body,
             } => {
                 let words = if let Some(words) = words {
-                    self.expand_words(words, fds)?
+                    self.substitution_status = None;
+                    let values = self.expand_words(words, fds)?;
+                    if let Some(status) = self.substitution_status.take() {
+                        self.last = status;
+                    }
+                    values
                 } else {
                     self.positional.clone()
                 };
@@ -940,7 +1009,13 @@ impl<'a> Shell<'a> {
                 }
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
+                    let source = std::mem::replace(&mut self.source, definition);
+                    let name = std::mem::replace(&mut self.name, "(anon)");
+                    let first_line = std::mem::replace(&mut self.first_line, 0);
                     let status = self.function_scope(None, &args, fds, |sh| Ok(sh.list(body, fds)));
+                    self.source = source;
+                    self.name = name;
+                    self.first_line = first_line;
                     self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
@@ -954,6 +1029,7 @@ impl<'a> Shell<'a> {
                     }
                     let saved = Definition {
                         no_alias: self.no_alias,
+                        rc_quotes: self.rc_quotes,
                         definition: word::bytes(definition, self.encoding).into(),
                         documents: self.script.documents[documents.clone()].to_vec(),
                     };
@@ -1022,8 +1098,11 @@ impl<'a> Shell<'a> {
         let emulation = self.emulation.clone();
         self.callstack.push(name.unwrap_or(b"(anon)").into());
         let optind = self.snapshot("OPTIND");
-        let optchar = std::mem::take(&mut self.optchar);
-        self.variables.remove("OPTIND");
+        let optchar = self.optchar;
+        if !self.options.contains("posixbuiltins") {
+            self.optchar = 0;
+            self.variables.remove("OPTIND");
+        }
         let saved_traps = self.traps.clone();
         let saved_funcs = self
             .functions
@@ -1056,8 +1135,10 @@ impl<'a> Shell<'a> {
                 self.functions.insert(b"TRAPEXIT".to_vec(), func);
             }
         }
-        self.restore(HashMap::from([("OPTIND".into(), optind)]));
-        self.optchar = optchar;
+        if !self.options.contains("posixbuiltins") {
+            self.restore(HashMap::from([("OPTIND".into(), optind)]));
+            self.optchar = optchar;
+        }
         self.callstack.pop();
         if self.options.contains("localloops")
             && matches!(self.jump, Some(Jump::Continue(_) | Jump::Break(_)))

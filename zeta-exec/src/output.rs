@@ -157,13 +157,6 @@ fn format_position(fmt: &[u8], i: &mut usize, available: usize) -> Result<Option
     Ok(Some(n - 1))
 }
 fn general_float(f: f64, precision: usize, alternate: bool, upper: bool) -> String {
-    if !f.is_finite() {
-        return if upper {
-            f.to_string().to_uppercase()
-        } else {
-            f.to_string().to_lowercase()
-        };
-    }
     let precision = precision.max(1);
     let scientific = format!("{:.*e}", precision - 1, f);
     let (mantissa, e) = scientific.split_once('e').unwrap();
@@ -391,9 +384,8 @@ impl Shell<'_> {
                 v.pop();
             }
             if editor_stack {
-                let line = String::from_utf8_lossy(&v).into_owned();
-                let cursor = line.chars().count();
-                self.buffer_stack.push((line, cursor));
+                let cursor = String::from_utf8_lossy(&v).chars().count();
+                self.line_stack().push((v, cursor));
             } else if let Some(key) = destination {
                 self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
             }
@@ -519,6 +511,13 @@ impl Shell<'_> {
                             b'o' => format!("{d:o}"),
                             b'x' => format!("{d:x}"),
                             b'X' => format!("{d:X}"),
+                            _ if !f.is_finite() => {
+                                if spec.is_ascii_uppercase() {
+                                    f.to_string().to_ascii_uppercase()
+                                } else {
+                                    f.to_string().to_ascii_lowercase()
+                                }
+                            }
                             b'g' | b'G' => general_float(f, p, flags.contains(&b'#'), spec == b'G'),
                             b'f' | b'F' => format!("{f:.p$}"),
                             _ => {

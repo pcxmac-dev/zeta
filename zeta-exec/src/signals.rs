@@ -112,11 +112,9 @@ impl Shell<'_> {
                     };
                     writeln!(platform::file(fds, 1)?, "trap -- {quoted} {sig}")?;
                 } else if let Some(f) = self.functions.get(format!("TRAP{sig}").as_bytes()) {
-                    writeln!(
-                        platform::file(fds, 1)?,
-                        "{}",
-                        String::from_utf8_lossy(&f.listing())
-                    )?;
+                    let mut out = platform::file(fds, 1)?;
+                    f.print_definition(format!("TRAP{sig}").as_bytes(), "\t", &mut out)?;
+                    writeln!(out)?;
                 }
             }
             return Ok(0);

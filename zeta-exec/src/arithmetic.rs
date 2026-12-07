@@ -208,6 +208,8 @@ struct Parser<'a, 'b, 's> {
     rest: &'a str,
     shell: &'b mut Shell<'s>,
     c: bool,
+    output_base: u32,
+    prefix: bool,
 }
 impl<'a> Parser<'a, '_, '_> {
     fn value(&mut self, v: &Operand<'a>, active: bool) -> Result<Number> {
@@ -249,14 +251,20 @@ impl<'a> Parser<'a, '_, '_> {
             if !name.contains('[') && self.shell.get(name).is_none() {
                 let mut p = self.shell.current(name);
                 p.number = match n {
-                    Int(_) => params::Numeric::Integer(10),
+                    Int(_) => params::Numeric::Integer(self.output_base),
                     Float(_) => params::Numeric::Scientific(10),
                 };
                 self.shell.store_param(name, p)?;
             }
+            let text = match n {
+                Int(i) if matches!(self.shell.current(name).number, params::Numeric::None) => {
+                    self.shell.integer_text(i, self.output_base, self.prefix)
+                }
+                _ => n.text(),
+            };
             self.shell.assign(
                 name,
-                Data::Scalar(n.text().into_bytes()),
+                Data::Scalar(text.into_bytes()),
                 false,
                 &Descriptors::new(),
             )?;
@@ -271,6 +279,24 @@ impl<'a> Parser<'a, '_, '_> {
             return Err(bad("expression nested too deeply"));
         }
         self.rest = self.rest.trim_start();
+        while let Some(tail) = self.rest.strip_prefix("[#") {
+            let (spec, rest) = tail
+                .split_once(']')
+                .ok_or_else(|| bad("bad output format specification"))?;
+            self.prefix = !spec.starts_with('#');
+            self.output_base = spec
+                .strip_prefix('#')
+                .unwrap_or(spec)
+                .parse()
+                .map_err(|_| bad("bad output format specification"))?;
+            if !(2..=36).contains(&self.output_base) {
+                return Err(Fault::error(format!(
+                    "invalid base (must be 2 to 36 inclusive): {}",
+                    self.output_base
+                )));
+            }
+            self.rest = rest.trim_start();
+        }
         let mut lhs = if let Some(tail) = self.rest.strip_prefix("##") {
             let mut chars = tail.chars();
             let c = chars
@@ -312,7 +338,10 @@ impl<'a> Parser<'a, '_, '_> {
             let n = self.value(&v, active)?;
             Operand::Number(match op {
                 "+" => n,
-                "-" => Int(0).binary("-", n)?,
+                "-" => match n {
+                    Float(f) => Float(-f),
+                    Int(i) => Int(i.wrapping_neg()),
+                },
                 "!" => Int(!n.truth() as i64),
                 "~" => Int(!n.integer()),
                 _ => self.set(
@@ -348,7 +377,9 @@ impl<'a> Parser<'a, '_, '_> {
                 end += crate::expansion::balanced(&text[end..], '[', ']')?;
             }
             self.rest = &text[end..];
-            if text[..end].eq_ignore_ascii_case("inf") {
+            if text[..end].eq_ignore_ascii_case("inf")
+                || text[..end].eq_ignore_ascii_case("infinity")
+            {
                 Operand::Number(Float(f64::INFINITY))
             } else if text[..end].eq_ignore_ascii_case("nan") {
                 Operand::Number(Float(f64::NAN))
@@ -462,16 +493,28 @@ impl<'a> Parser<'a, '_, '_> {
 }
 impl Shell<'_> {
     pub fn math_word(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
+        self.math_word_output(expr, fds).map(|(value, _, _)| value)
+    }
+
+    pub(super) fn math_word_output(
+        &mut self,
+        expr: &str,
+        fds: &Descriptors,
+    ) -> Result<(Number, u32, bool)> {
         if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
-            return self.math(expr);
+            return self.math_output(expr);
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let bytes = self.scalar(&format!(" {expr}"), fds)?;
-        self.math(&String::from_utf8_lossy(&bytes))
+        self.math_output(&String::from_utf8_lossy(&bytes))
     }
     pub fn math(&mut self, text: &str) -> Result<Number> {
+        self.math_output(text).map(|(value, _, _)| value)
+    }
+
+    fn math_output(&mut self, text: &str) -> Result<(Number, u32, bool)> {
         if text.trim().is_empty() {
-            return Ok(Int(0));
+            return Ok((Int(0), 10, true));
         }
         if self.math_depth >= 48 {
             return Err(bad("recursive parameter value"));
@@ -483,6 +526,8 @@ impl Shell<'_> {
                 rest: text,
                 shell: self,
                 c,
+                output_base: 10,
+                prefix: true,
             };
             let v = p.expr(1, true, 0)?;
             if !p.rest.trim().is_empty() {
@@ -492,7 +537,7 @@ impl Shell<'_> {
                     "unexpected token"
                 }));
             }
-            p.value(&v, true)
+            Ok((p.value(&v, true)?, p.output_base, p.prefix))
         })();
         self.math_depth -= 1;
         result

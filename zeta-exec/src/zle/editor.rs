@@ -71,7 +71,7 @@ impl Line {
 pub(super) struct Memory {
     ring: VecDeque<(Vec<char>, bool)>,
     pub next: Option<usize>,
-    pub stack: Vec<(String, usize)>,
+    pub stack: Vec<(Vec<u8>, usize)>,
     vi_search: Option<(String, bool)>,
     pub last_search: String,
     registers: BTreeMap<char, (Vec<char>, bool)>,

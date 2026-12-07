@@ -307,6 +307,8 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     let mut shell = Shell {
         script: &script,
         source: &source,
+        first_line: 1,
+        rc_quotes: false,
         encoding: source.encoding(),
         name: "zsh",
         state,
@@ -454,7 +456,15 @@ impl Shell<'_> {
                 continue;
             }
             match func {
-                functions::Function::Defined(def) => src.extend_from_slice(&def.definition),
+                functions::Function::Defined(def) => {
+                    if def.rc_quotes {
+                        src.extend(b"setopt rcquotes\n");
+                    }
+                    src.extend_from_slice(&def.definition);
+                    if def.rc_quotes {
+                        src.extend(b"\nunsetopt rcquotes");
+                    }
+                }
                 functions::Function::Body { source, .. } => {
                     literal(&mut src, name);
                     src.extend(b"() {\n");

@@ -37,7 +37,7 @@ struct Qualifiers {
     follow_links: bool,
     alternatives: Vec<Qualifiers>,
     larger: Option<u64>,
-    index: Option<isize>,
+    subscript: Option<String>,
     modifiers: Vec<u8>,
 }
 
@@ -83,19 +83,14 @@ impl Qualifiers {
     fn parse(mut s: &[u8]) -> Result<Self> {
         let mut q = Self::default();
         let mut negate = false;
-        if s.contains(&b',') {
-            for group in s.split(|c| *c == b',') {
-                let group = Self::parse(group)?;
-                q.null |= group.null;
-                q.dots |= group.dots;
-                q.mark_dirs |= group.mark_dirs;
-                q.alternatives.push(group);
-            }
-            return Ok(q);
-        }
+        let mut alternatives = vec![];
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
+                b',' => {
+                    alternatives.push(std::mem::take(&mut q));
+                    negate = false;
+                }
                 b'.' | b'/' | b'@' | b'*' => q.types.push(b),
                 b'-' => q.follow_links = !q.follow_links,
                 b'M' => q.mark_dirs = true,
@@ -181,11 +176,10 @@ impl Qualifiers {
                         .iter()
                         .position(|&c| c == b']')
                         .ok_or_else(|| Fault::error("invalid glob subscript"))?;
-                    q.index = Some(
+                    q.subscript = Some(
                         std::str::from_utf8(&s[..end])
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| Fault::error("invalid glob subscript"))?,
+                            .map_err(|_| Fault::error("invalid glob subscript"))?
+                            .to_owned(),
                     );
                     s = &s[end + 1..];
                 }
@@ -200,6 +194,20 @@ impl Qualifiers {
                     )));
                 }
             }
+        }
+        if !alternatives.is_empty() {
+            alternatives.push(std::mem::take(&mut q));
+            for group in &mut alternatives {
+                q.null |= group.null;
+                q.dots |= group.dots;
+                q.mark_dirs |= group.mark_dirs;
+                q.by_time |= group.by_time;
+                if group.subscript.is_some() {
+                    q.subscript = group.subscript.take();
+                }
+                q.modifiers.append(&mut group.modifiers);
+            }
+            q.alternatives = alternatives;
         }
         Ok(q)
     }
@@ -374,7 +382,7 @@ impl Shell<'_> {
     /// Receives the expanded bytes and their escaped pattern spelling. Only a
     /// syntactically active pattern contributes to CSH_NULL_GLOB's group.
     pub(super) fn generate(
-        &self,
+        &mut self,
         bytes: Vec<u8>,
         source: Vec<u8>,
         group: &mut Group,
@@ -421,15 +429,12 @@ impl Shell<'_> {
             out.push(bytes);
         } else {
             group.matched = true;
-            if let Some(n) = q.index {
-                let i = if n < 0 {
-                    matches.len().checked_add_signed(n)
-                } else {
-                    Some(n.saturating_sub(1) as usize)
-                };
-                if let Some(i) = i.filter(|&i| i < matches.len()) {
-                    out.push(matches.swap_remove(i).0);
-                }
+            if let Some(sub) = &q.subscript {
+                let (first, last) = self.indices(sub, matches.len())?;
+                let limit = matches.len() as i64;
+                let start = first.clamp(0, limit) as usize;
+                let end = last.saturating_add(1).clamp(start as i64, limit) as usize;
+                out.extend(matches.drain(start..end).map(|(name, _)| name));
             } else {
                 out.extend(matches.into_iter().map(|(name, _)| name));
             }

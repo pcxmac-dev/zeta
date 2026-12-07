@@ -32,6 +32,161 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn function_listings_indent_syntax_and_keep_quoted_whitespace() {
+    expect(
+        "foo() { : && !; ( print 'x  y' ) | { :; } }; functions -x 2 foo",
+        0,
+        "foo () {\n  : && !\n  (\n    print 'x  y'\n  ) | {\n    :\n  }\n}\n",
+    );
+    expect(
+        "parent() { f g() { :; } }; which -x0 parent",
+        0,
+        "parent () {\nfunction f g {\n:\n}\n}\n",
+    );
+}
+
+#[test]
+fn eval_parse_error_uses_the_evaluated_source_location() {
+    let (status, _, err) = eval("f() { eval ':\n! | :'; }; f");
+    assert_eq!(status.last, 1);
+    assert_eq!(err, "(eval):2: parse error near `|'\n");
+}
+
+#[test]
+fn arithmetic_output_base_is_local_to_the_expression() {
+    expect(
+        "typeset -i10 dec; print $(( [#16] x=31, dec=17, x )) $x $dec $((31)); setopt cbases; print $(( [#16] -31 )) $(( [##16] -31 ))",
+        0,
+        "16#1F 16#1F 17 31\n-0x1F -1F\n",
+    );
+}
+
+#[test]
+fn quote_options_apply_within_each_quoted_segment() {
+    expect(
+        r#"setopt rcquotes posixstrings
+           show() { print -r -- 'that''s it' left$'x\0y'right }
+           show
+           unsetopt rcquotes posixstrings
+           print -r -- 'a''b' $'x\0y'
+           show"#,
+        0,
+        "that's it leftxright\nab x\0y\nthat's it leftx\0yright\n",
+    );
+}
+
+#[test]
+fn whole_array_and_implicit_ksh_element_assignments() {
+    expect(
+        "a=(left right); setopt ksharrays; a+=x; a[@]+=more; print -l -- \"${a[@]}\"; a=one; print -l -- \"${a[*]}\"",
+        0,
+        "leftx\nright\nmore\none right more\n",
+    );
+}
+
+#[test]
+fn function_listing_completes_pending_here_documents() {
+    expect(
+        "sample() { print 'a  b'<<END }; functions -x2 sample\nEND",
+        0,
+        "sample () {\n  print 'a  b' <<END\nEND\n}\n",
+    );
+    expect(
+        "sample() { { read answer <<END; }; print -r -- \"$answer\"; }\nvalue\nEND\neval \"$(functions sample)\"; sample",
+        0,
+        "value\n",
+    );
+}
+
+#[test]
+fn read_pops_one_editor_buffer_preserving_bytes_and_field_splitting() {
+    expect(
+        r#"print -z -- old; print -rz -- $'a b\nc'; read -rz first rest; print -r -- "$first|$rest"; read -z; print "$REPLY"; read -z; print "$?:$REPLY""#,
+        0,
+        "a|b\nc\nold\n1:\n",
+    );
+    expect(
+        r#"print -rz -- $'\xff'; read -rz; print $(( [#16] #REPLY ))"#,
+        0,
+        "16#FF\n",
+    );
+}
+
+#[test]
+fn printf_formats_nonfinite_constants_and_signed_zero() {
+    expect(
+        "Infinity=4; printf '%.1f %F %g %E %.1f' Infinity nan NaN -inf -0.0",
+        0,
+        "inf NAN nan -INF -0.0",
+    );
+}
+
+#[test]
+fn loop_control_obeys_the_enclosing_shell_and_argument_count() {
+    let (status, out, err) = eval("f() {\n break\n}; f");
+    assert_eq!(status.last, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        err,
+        "f:break:1: not in for, while, until, select, or repeat loop\n"
+    );
+    expect(
+        "f() { break 9 }; for x in a b; do print $x; f; done; print done",
+        0,
+        "a\ndone\n",
+    );
+    let (status, out, err) = eval("for x in a b; do (continue; print no); done");
+    assert_eq!(status.last, 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        err.matches("not in same subshell as first enclosing loop")
+            .count(),
+        2
+    );
+    expect(
+        "false; for x in $(print value; false); do print $?:$x; done",
+        0,
+        "1:value\n",
+    );
+}
+
+#[test]
+fn namespaced_array_shift_keeps_explicit_targets_in_diagnostics() {
+    let (status, out, err) = eval(
+        "() { local -a .ns.items=(one two); shift .ns.items; print \"${.ns.items}\"; shift 3 .ns.items argv } a",
+    );
+    assert_eq!(status.last, 1);
+    assert_eq!(out, "two\n");
+    assert_eq!(
+        err,
+        "(anon):shift: shift count must be <= ${#.ns.items}\n(anon):shift: shift count must be <= ${#argv}\n"
+    );
+}
+
+#[test]
+fn glob_subscripts_slice_the_sorted_matches() {
+    expect(
+        ": >c; : >a; : >b; i=2; print -r -- ?([i,-1]); print start ?([-99,2]) ?([3,1]) end; print ?(.,/[2])",
+        0,
+        "b c\nstart a b end\nb\n",
+    );
+}
+
+#[test]
+fn getopts_tracks_clusters_and_preserves_plus_for_option_arguments() {
+    expect(
+        "set -- +ax -bval; while getopts :ab: opt; do print \"$opt/$OPTARG/$OPTIND\"; done; print $OPTIND",
+        0,
+        "+a//1\n?/+x/1\nb/val/3\n3\n",
+    );
+    expect(
+        "set -- -x +a; getopts -p :a opt; print \"$opt/$OPTARG/$OPTIND\"; getopts -p :a opt; print $?",
+        0,
+        "?/x/2\n1\n",
+    );
+}
+
+#[test]
 fn sourcing_null_resets_status_like_an_empty_script() {
     expect("false; . /dev/null", 0, "");
 }

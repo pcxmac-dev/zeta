@@ -509,7 +509,7 @@ impl Shell<'_> {
                 if remove.contains('f') {
                     out.write_all(&name)?;
                 } else {
-                    out.write_all(&self.functions[&name].listing())?;
+                    self.functions[&name].print_definition(&name, "\t", &mut out)?;
                 }
                 out.write_all(b"\n")?;
             }
@@ -739,15 +739,30 @@ impl Shell<'_> {
             "continue" | "break" => {
                 let n = match args {
                     [] => 1,
-                    [n] => self
-                        .math(&String::from_utf8_lossy(n))?
-                        .integer()
-                        .try_into()
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| Fault::error("positive loop count required"))?,
+                    [n] => self.math(&String::from_utf8_lossy(n))?.integer(),
                     _ => return Err(Fault::error("too many arguments")),
                 };
+                if n <= 0 || self.loops == 0 {
+                    let message = if n <= 0 {
+                        format!("argument is not positive: {n}")
+                    } else if self.ancestor_loops {
+                        "not in same subshell as first enclosing loop".into()
+                    } else {
+                        "not in for, while, until, select, or repeat loop".into()
+                    };
+                    self.jump = Some(if self.in_eval {
+                        Jump::EndEval
+                    } else if self.editor.is_some() {
+                        Jump::Unsupported
+                    } else {
+                        Jump::Exit
+                    });
+                    return Err(Fault {
+                        builtin: Some(if name == "break" { "break" } else { "continue" }),
+                        ..Fault::error(message)
+                    });
+                }
+                let n = usize::try_from(n).unwrap_or(usize::MAX).min(self.loops);
                 self.jump = Some(if name == "continue" {
                     Jump::Continue(n)
                 } else {
@@ -903,8 +918,19 @@ impl Shell<'_> {
                 let mut kind = false;
                 let mut external = false;
                 let mut status = 0;
-                for arg in args {
+                let mut indent = "\t".to_string();
+                let mut args = args.iter();
+                while let Some(arg) = args.next() {
                     let n = String::from_utf8_lossy(arg);
+                    if let Some(mut width) = arg.strip_prefix(b"-x") {
+                        if width.is_empty() {
+                            width = args
+                                .next()
+                                .ok_or_else(|| Fault::error("missing tab width"))?;
+                        }
+                        indent = functions::function_indent(width)?;
+                        continue;
+                    }
                     if n.starts_with('-') {
                         verbose |= n.contains('v');
                         kind |= n.contains('w');
@@ -940,7 +966,7 @@ impl Shell<'_> {
                     } else if verbose || name == "which" && category == "builtin" {
                         writeln!(out, "{n} is a shell {category}")?;
                     } else if name == "which" && category == "function" {
-                        out.write_all(&self.functions[arg].listing())?;
+                        self.functions[arg].print_definition(arg, &indent, &mut out)?;
                         writeln!(out)?;
                     } else {
                         writeln!(out, "{n}")?;
@@ -1004,88 +1030,124 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    fn getopts(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    fn getopts(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut posix = self.options.contains("posixbuiltins");
+        while let Some((option, rest)) = args.split_first() {
+            let Some(flags) = option.strip_prefix(b"-") else {
+                break;
+            };
+            args = rest;
+            if flags.is_empty() || flags == b"-" {
+                break;
+            }
+            for &flag in flags {
+                if flag != b'p' {
+                    return Err(Fault {
+                        builtin: Some("getopts"),
+                        ..Fault::error(format!("bad option: -{}", char::from(flag)))
+                    });
+                }
+                posix = true;
+            }
+        }
         let [spec, target, explicit @ ..] = args else {
-            return Err(Fault::error(
-                "getopts: option string and parameter required",
-            ));
+            return Err(Fault {
+                builtin: Some("getopts"),
+                ..Fault::error("not enough arguments")
+            });
         };
-        if self.current("OPTIND").data.scalar().is_empty() {
+        let current = self.current("OPTIND").data.scalar();
+        let mut index = String::from_utf8_lossy(&current)
+            .parse::<usize>()
+            .unwrap_or(0);
+        if index == 0 {
+            index = 1;
             self.assign("OPTIND", Data::Scalar(b"1".into()), false, fds)?;
+            self.optchar = 0;
         }
         let argv = if explicit.is_empty() {
             self.positional.as_slice()
         } else {
             explicit
         };
-        let i = String::from_utf8_lossy(&self.current("OPTIND").data.scalar())
-            .parse::<usize>()
-            .unwrap_or(1)
-            .max(1)
-            - 1;
-        let Some(word) = argv.get(i) else {
-            return Ok(1);
-        };
-        if word == b"--" {
-            self.assign(
-                "OPTIND",
-                Data::Scalar((i + 2).to_string().into_bytes()),
-                false,
-                fds,
-            )?;
-            self.optchar = 0;
-            return Ok(1);
+        let mut cursor = self.optchar;
+        let mut word = argv.get(index - 1).map(Vec::as_slice).unwrap_or_default();
+        if !word.is_empty() && cursor >= word.len() {
+            index += 1;
+            cursor = 0;
+            word = argv.get(index - 1).map(Vec::as_slice).unwrap_or_default();
         }
-        if word.len() < 2 || !word.starts_with(b"-") {
-            return Ok(1);
-        }
-        let at = 1 + self.optchar.min(word.len() - 2);
-        let flag = word[at];
-        let mut next = i + 1;
-        let mut offset = at;
-        let mut value = flag;
-        let mut optarg = vec![];
-        match spec.iter().position(|&c| c == flag && c != b':') {
-            None => {
-                value = b'?';
-                if spec.starts_with(b":") {
-                    optarg.push(flag);
-                }
-            }
-            Some(n) if spec.get(n + 1) == Some(&b':') => {
-                if at + 1 < word.len() {
-                    optarg.extend_from_slice(&word[at + 1..]);
-                } else if let Some(v) = argv.get(i + 1) {
-                    optarg = v.clone();
-                    next += 1;
-                } else {
-                    value = if spec.starts_with(b":") {
-                        optarg.push(flag);
-                        b':'
+        let mut parsed = None;
+        let mut warning = None;
+        if word == b"--" && cursor == 0 {
+            index += 1;
+        } else if word.len() >= 2 && (word[0] == b'-' || !posix && word[0] == b'+') {
+            let at = cursor.max(1);
+            let flag = word[at];
+            cursor = at + 1;
+            let mut option = if word[0] == b'+' {
+                vec![b'+', flag]
+            } else {
+                vec![flag]
+            };
+            let mut argument = vec![];
+            let quiet = spec.starts_with(b":");
+            let requires = spec
+                .iter()
+                .position(|&c| c == flag && c != b':')
+                .map(|n| spec.get(n + 1) == Some(&b':'));
+            let error = match requires {
+                None => Some(b'?'),
+                Some(true) if cursor == word.len() && index == argv.len() => Some(b':'),
+                Some(true) => {
+                    if cursor == word.len() {
+                        argument = argv[index].clone();
+                        index += 1;
                     } else {
-                        b'?'
-                    };
+                        argument.extend_from_slice(&word[cursor..]);
+                    }
+                    index += 1;
+                    cursor = 0;
+                    None
                 }
-                offset = 0;
-                next += 1;
+                Some(false) => None,
+            };
+            if let Some(error) = error {
+                if quiet {
+                    argument = std::mem::replace(&mut option, vec![error]);
+                } else {
+                    let signed = format!("{}{}", char::from(word[0]), char::from(flag));
+                    warning = Some(if error == b':' {
+                        format!("argument expected after {signed} option")
+                    } else {
+                        format!("bad option: {signed}")
+                    });
+                    option = vec![b'?'];
+                }
+                if posix {
+                    index += 1;
+                    cursor = 0;
+                }
             }
-            _ => {}
-        }
-        if offset != 0 && at + 1 == word.len() {
-            offset = 0;
-            next += 1;
+            parsed = Some((option, argument));
         }
         self.assign(
             "OPTIND",
-            Data::Scalar(next.to_string().into_bytes()),
+            Data::Scalar(index.to_string().into_bytes()),
             false,
             fds,
         )?;
-        self.optchar = offset;
-        self.assign("OPTARG", Data::Scalar(optarg), false, fds)?;
+        self.optchar = cursor;
+        let Some((option, argument)) = parsed else {
+            return Ok(1);
+        };
+        if let Some(warning) = warning {
+            self.report_at(Fault::error(warning), fds, self.line);
+        }
+        self.assign("OPTARG", Data::Scalar(argument), false, fds)?;
         self.assign(
             &String::from_utf8_lossy(target),
-            Data::Scalar(vec![value]),
+            Data::Scalar(option),
             false,
             fds,
         )?;
@@ -1115,15 +1177,19 @@ impl Shell<'_> {
                 continue;
             };
             let Some(left) = values.len().checked_sub(count) else {
-                let size = if name == "argv" {
+                let size = if args.is_empty() {
                     "$#".to_owned()
                 } else {
                     format!("${{#{name}}}")
                 };
-                writeln!(
-                    platform::file(fds, 2)?,
-                    "shift: shift count must be <= {size}"
-                )?;
+                self.report_at(
+                    Fault {
+                        builtin: Some("shift"),
+                        ..Fault::error(format!("shift count must be <= {size}"))
+                    },
+                    fds,
+                    self.line,
+                );
                 status = 1;
                 continue;
             };
@@ -1265,6 +1331,9 @@ impl Shell<'_> {
                 | "multibyte"
                 | "multifuncdef"
                 | "rcexpandparam"
+                | "rcquotes"
+                | "posixstrings"
+                | "cbases"
                 | "aliases"
                 | "autonamedirs"
                 | "cshjunkiequotes"
@@ -1479,6 +1548,7 @@ impl Shell<'_> {
 
     fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut timeout = None;
+        let mut from_stack = false;
         let (mut fd, mut delim, mut count) = (0, b'\n', None);
         let (mut raw, mut array, mut echo, mut assign, mut query) =
             (false, false, false, true, false);
@@ -1494,6 +1564,7 @@ impl Shell<'_> {
                 flags = rest;
                 match f {
                     b'r' => raw = true,
+                    b'z' => from_stack = true,
                     b'A' => array = true,
                     b'p' => fd = -1,
                     b'E' => echo = true,
@@ -1576,7 +1647,11 @@ impl Shell<'_> {
             platform::file(fds, 2)?.write_all(prompt)?;
         }
         let coprocess;
-        let input = if fd == -1 {
+        let stack = from_stack.then(|| self.line_stack().pop().map(|(s, _)| s).unwrap_or_default());
+        let mut stack_input = stack.as_deref().unwrap_or_default();
+        let input = if from_stack {
+            None
+        } else if fd == -1 {
             coprocess = self.coprocess_fd(false)?;
             Some(coprocess.as_ref())
         } else {
@@ -1585,12 +1660,17 @@ impl Shell<'_> {
         let started = std::time::Instant::now();
         let mut protected = vec![];
         let mut bytes = vec![];
-        let mut ended = input.is_none();
+        let mut ended = if from_stack {
+            stack_input.is_empty()
+        } else {
+            input.is_none()
+        };
         let mut escaped = false;
         while count.is_none_or(|n| bytes.len() < n) {
-            let Some(mut input) = input else { break };
             let mut b = [0];
-            if self.host.is_some() || timeout.is_some() {
+            if let Some(input) = input
+                && (self.host.is_some() || timeout.is_some())
+            {
                 if signals::pending() {
                     self.pending_signals(fds);
                     if self.jump.is_some() {
@@ -1608,9 +1688,14 @@ impl Shell<'_> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            match input.read(&mut b) {
+            let result = if let Some(mut file) = input {
+                file.read(&mut b)
+            } else {
+                stack_input.read(&mut b)
+            };
+            match result {
                 Ok(0) => {
-                    ended = true;
+                    ended |= !from_stack;
                     break;
                 }
                 Ok(_) => timeout = None,
@@ -1618,7 +1703,7 @@ impl Shell<'_> {
                 Err(e) => return Err(e.into()),
             }
             let c = b[0];
-            if count.is_none() && !escaped && c == delim {
+            if !from_stack && count.is_none() && !escaped && c == delim {
                 #[cfg(windows)]
                 if delim == b'\n' && bytes.last() == Some(&b'\r') {
                     bytes.pop();

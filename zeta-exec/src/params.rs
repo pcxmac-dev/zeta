@@ -65,28 +65,36 @@ pub(crate) struct Parameter {
     pub reference_depth: Option<usize>,
 }
 
-fn integer_text(value: i64, base: u32) -> String {
-    if base == 10 {
-        return value.to_string();
-    }
-    let mut n = value.unsigned_abs();
-    let mut digits = Vec::new();
-    loop {
-        digits.push(
-            char::from_digit((n % u64::from(base)) as u32, base)
-                .unwrap()
-                .to_ascii_uppercase(),
-        );
-        n /= u64::from(base);
-        if n == 0 {
-            break;
+impl Shell<'_> {
+    pub(super) fn integer_text(&self, value: i64, base: u32, prefix: bool) -> String {
+        if base == 10 {
+            return value.to_string();
         }
+        let mut n = value.unsigned_abs();
+        let mut digits = Vec::new();
+        loop {
+            digits.push(
+                char::from_digit((n % u64::from(base)) as u32, base)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            n /= u64::from(base);
+            if n == 0 {
+                break;
+            }
+        }
+        let sign = if value < 0 { "-" } else { "" };
+        let mut text = sign.to_owned();
+        if prefix {
+            match (self.options.contains("cbases"), base) {
+                (true, 8) if self.options.contains("octalzeroes") => text.push('0'),
+                (true, 16) => text.push_str("0x"),
+                _ => text.push_str(&format!("{base}#")),
+            }
+        }
+        text.extend(digits.into_iter().rev());
+        text
     }
-    let sign = if value < 0 { "-" } else { "" };
-    format!(
-        "{sign}{base}#{}",
-        digits.into_iter().rev().collect::<String>()
-    )
 }
 
 #[derive(Clone)]
@@ -105,9 +113,7 @@ enum Special {
 }
 
 pub(crate) fn identifier(name: &str) -> bool {
-    !name.is_empty()
-        && !name.as_bytes()[0].is_ascii_digit()
-        && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+    !name.starts_with(|c: char| c.is_ascii_digit()) && zeta_lex::base_identifier(name)
 }
 
 pub(super) fn subscript_flag(flag: &str) -> bool {
@@ -544,6 +550,18 @@ impl Shell<'_> {
         if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
+        let index = match (&param.data, index) {
+            (Data::Array(_), Some("@" | "*")) => {
+                data = Data::Array(data.fields());
+                None
+            }
+            (Data::Array(_), None)
+                if matches!(data, Data::Scalar(_)) && self.options.contains("ksharrays") =>
+            {
+                Some("0")
+            }
+            _ => index,
+        };
         if let Some(index) = index {
             match &mut param.data {
                 Data::Association(map) => {
@@ -641,7 +659,7 @@ impl Shell<'_> {
                     _ => arithmetic::Number::Float(n.float()),
                 });
                 let value = match param.number {
-                    Numeric::Integer(base) => integer_text(n.integer(), base),
+                    Numeric::Integer(base) => self.integer_text(n.integer(), base, true),
                     Numeric::Fixed(_) | Numeric::Scientific(_) if !n.float().is_finite() => {
                         n.text()
                     }
@@ -703,7 +721,7 @@ impl Shell<'_> {
         self.store_param(name, param)
     }
 
-    fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
+    pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
         let (first, last) = sub
             .split_once(',')
             .map_or((sub, None), |(a, b)| (a, Some(b)));

@@ -76,7 +76,9 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
         .shell
         .buffer_stack
         .pop()
-        .map_or(String::new(), |(line, _)| line);
+        .map_or(String::new(), |(line, _)| {
+            String::from_utf8_lossy(&line).into_owned()
+        });
     let e = Editor::new(
         &initial,
         "",

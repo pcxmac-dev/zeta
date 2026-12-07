@@ -207,7 +207,7 @@ impl Field {
     }
     pub(super) fn filenames(
         self,
-        sh: &Shell<'_>,
+        sh: &mut Shell<'_>,
         enabled: bool,
         group: &mut glob::Group,
         out: &mut Vec<Vec<u8>>,
@@ -440,6 +440,11 @@ impl Shell<'_> {
             let tail = &raw[i..];
             let field = fields.last_mut().unwrap();
             if quote == Some(c) {
+                if c == '\'' && tail.starts_with('\'') && self.rc_quotes {
+                    field.bytes.push(b'\'');
+                    i += 1;
+                    continue;
+                }
                 quote = None;
                 continue;
             }
@@ -474,10 +479,14 @@ impl Shell<'_> {
                     if n == '\\' {
                         it.next();
                     } else if n == '\'' {
-                        field.bytes.extend(zeta_lex::heredoc::dollar_quoted_bytes(
-                            &tail[1..j + 1],
-                            self.encoding,
-                        ));
+                        let mut bytes =
+                            zeta_lex::heredoc::dollar_quoted_bytes(&tail[1..j + 1], self.encoding);
+                        if self.options.contains("posixstrings")
+                            && let Some(end) = bytes.iter().position(|&b| b == 0)
+                        {
+                            bytes.truncate(end);
+                        }
+                        field.bytes.extend(bytes);
                         i += j + 2;
                         field.keep = true;
                         break;
@@ -513,8 +522,12 @@ impl Shell<'_> {
                     if arithmetic {
                         let n = balanced(tail, '(', ')')?;
                         i += n;
-                        let value = self.math_word(&tail[2..n - 2], fds)?;
-                        field.bytes.extend(value.text().bytes());
+                        let (value, base, prefix) = self.math_word_output(&tail[2..n - 2], fds)?;
+                        let text = match value {
+                            arithmetic::Number::Int(i) => self.integer_text(i, base, prefix),
+                            _ => value.text(),
+                        };
+                        field.bytes.extend(text.bytes());
                         continue;
                     }
                     let n = zeta_parse::command_sub_end(&tail[1..], self.encoding)
@@ -823,7 +836,16 @@ impl Shell<'_> {
         if length || exists {
             expr = &expr[1..];
         }
-        let n = name_len(expr);
+        // Unbraced expansion has already stopped at the first dot. Inside
+        // braces a namespace prefix is part of the parameter name.
+        let end = expr
+            .find(|c: char| c != '.' && c != '_' && !c.is_alphanumeric())
+            .unwrap_or(expr.len());
+        let n = if expr[..end].contains('.') && params::identifier(&expr[..end]) {
+            end
+        } else {
+            name_len(expr)
+        };
         let command = expr.starts_with("$(");
         let nested = expr.starts_with("${");
         if n == 0 && !nested && !command && !expr.starts_with(":-") {

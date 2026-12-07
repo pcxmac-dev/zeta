@@ -164,7 +164,9 @@ impl Editor {
             }
             "accept-line" | "accept-line-and-down-history" | "accept-and-hold" => {
                 if w == "accept-and-hold" {
-                    self.memory.stack.push((self.line.text.iter().collect(), p));
+                    self.memory
+                        .stack
+                        .push((self.line.text.iter().collect::<String>().into_bytes(), p));
                 }
                 if w == "accept-line-and-down-history" {
                     self.memory.next = h
@@ -175,14 +177,16 @@ impl Editor {
             }
             "send-break" => self.result = Outcome::Interrupt,
             "push-line" | "push-line-or-edit" | "push-input" => {
-                self.memory.stack.push((self.line.text.iter().collect(), p));
+                self.memory
+                    .stack
+                    .push((self.line.text.iter().collect::<String>().into_bytes(), p));
                 self.line.splice(0..len, &[]);
             }
             "get-line" => {
                 let Some((s, _)) = self.memory.stack.pop() else {
                     return false;
                 };
-                self.insert(&s);
+                self.insert(&String::from_utf8_lossy(&s));
             }
             "quote-line" | "quote-region" => {
                 let span = if w == "quote-line" {

@@ -43,6 +43,13 @@ pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
         ])
 }
 impl Shell<'_> {
+    pub(super) fn line_stack(&mut self) -> &mut Vec<(Vec<u8>, usize)> {
+        let state = &mut self.state;
+        match &mut state.editor {
+            Some(editor) => &mut editor.memory.stack,
+            None => &mut state.buffer_stack,
+        }
+    }
     fn editor_dimensions(&mut self, (cols, rows): (usize, usize)) {
         for (name, size) in [("COLUMNS", cols), ("LINES", rows)] {
             self.variables.entry(name.into()).or_default().data =
@@ -719,7 +726,7 @@ impl Interactive {
                 && pre.is_empty()
                 && let Some((text, at)) = memory.stack.pop()
             {
-                initial = text;
+                initial = String::from_utf8_lossy(&text).into_owned();
                 stacked = Some(at);
             }
             let mut editor = Editor::new(
@@ -803,6 +810,7 @@ impl Interactive {
             let restore = term.restore();
             let e = *self.shell.editor.take().unwrap();
             memory = e.memory;
+            self.shell.buffer_stack.append(&mut memory.stack);
             run.and(restore)?;
             initial.clear();
             if self.shell.jump == Some(Jump::Exit) {
