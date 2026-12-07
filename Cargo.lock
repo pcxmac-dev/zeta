@@ -93,20 +93,20 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "tempfile",
- "zrsh-parse",
+ "zeta-parse",
 ]
 
 [[package]]
-name = "zrsh"
+name = "zeta"
 version = "0.1.0"
 dependencies = [
  "tempfile",
- "zrsh-exec",
- "zrsh-parse",
+ "zeta-exec",
+ "zeta-parse",
 ]
 
 [[package]]
-name = "zrsh-exec"
+name = "zeta-exec"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -114,17 +114,17 @@ dependencies = [
  "unicode-width",
  "windows-sys",
  "xtask",
- "zrsh-lex",
- "zrsh-parse",
+ "zeta-lex",
+ "zeta-parse",
 ]
 
 [[package]]
-name = "zrsh-lex"
+name = "zeta-lex"
 version = "0.1.0"
 
 [[package]]
-name = "zrsh-parse"
+name = "zeta-parse"
 version = "0.1.0"
 dependencies = [
- "zrsh-lex",
+ "zeta-lex",
 ]

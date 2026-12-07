@@ -1,6 +1,6 @@
 # Licences
 
-zrsh's own code: **0BSD** (Liminal's licence, D21).
+zeta's own code: **0BSD** (Liminal's licence, D21).
 
 ```
 Permission to use, copy, modify, and/or distribute this software for any
@@ -17,8 +17,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## zsh
 
-zrsh is a Rust translation of the Z shell, using zsh's own sources (pcxmac-dev/zsh, a fork of
-zsh-users/zsh) as its core example (D26). Where zrsh follows zsh's permissive sources closely, the
+zeta is a Rust translation of the Z shell, using zsh's own sources (pcxmac-dev/zsh, a fork of
+zsh-users/zsh) as its core example (D26). Where zeta follows zsh's permissive sources closely, the
 file says so in its header, and this notice applies to it (zsh's LICENCE):
 
 ```
@@ -158,7 +158,7 @@ subject to the following restrictions:
 
 ### Windows batch arguments
 
-The batch-file argument encoding in `zrsh-exec/src/platform/windows.rs` follows the Rust standard library's `sys/args/windows.rs` under its MIT license.
+The batch-file argument encoding in `zeta-exec/src/platform/windows.rs` follows the Rust standard library's `sys/args/windows.rs` under its MIT license.
 
 ~~~
 MIT License

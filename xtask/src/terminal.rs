@@ -54,14 +54,14 @@ fn driver(source: &str) -> io::Result<String> {
     let mut code = source.replace("\r\n", "\n");
     for (old, new) in [
         ("ZTST_testfile=$1:a", "ZTST_testfile=$1"),
-        ("ZTST_srcroot=$0:a:h:h", "ZTST_srcroot=$ZRSH_TEST_ROOT"),
+        ("ZTST_srcroot=$0:a:h:h", "ZTST_srcroot=$ZETA_TEST_ROOT"),
         (
             "ZTST_objroot=$ZSH_EXEPATH:a:h:h",
-            "ZTST_objroot=$ZRSH_TEST_OBJROOT",
+            "ZTST_objroot=$ZETA_TEST_OBJROOT",
         ),
         (
             "ZTST_zsh=$ZTST_objroot/Src/zsh",
-            "ZTST_zsh=$ZRSH_TEST_SHELL",
+            "ZTST_zsh=$ZETA_TEST_SHELL",
         ),
         (
             "if ! rm -rf $ZTST_rundir || ! mkdir -p $ZTST_rundir || ! chmod go-w $ZTST_rundir; then",
@@ -73,7 +73,7 @@ fn driver(source: &str) -> io::Result<String> {
         ),
         (
             "ZTST_rundir=$ZTST_objroot/Test/rundirs.tmp/${${ZTST_testfile#$ZTST_srcroot/Test/}%.ztst}",
-            "ZTST_rundir=$ZRSH_TEST_WORK/run",
+            "ZTST_rundir=$ZETA_TEST_WORK/run",
         ),
     ] {
         if !code.lines().any(|line| line == old) {
@@ -166,10 +166,10 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let dir = fs::canonicalize(xtask::test_dir())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
     let bins = build_bins(false)?;
-    let port = bins.join(format!("zrsh{}", env::consts::EXE_SUFFIX));
-    let native = env::var_os("ZRSH_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
+    let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
+    let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     // The host interpreter drives zpty. The executable in that pty is
-    // selected separately, so a native-only pass cannot count for zrsh.
+    // selected separately, so a native-only pass cannot count for zeta.
     let host = if cfg!(windows) && !compare {
         port.as_os_str()
     } else {
@@ -189,9 +189,9 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
         let mut ok = true;
         let mut candidate_skipped = false;
         let targets = if compare {
-            vec![("native", native.as_os_str()), ("zrsh", port.as_os_str())]
+            vec![("native", native.as_os_str()), ("zeta", port.as_os_str())]
         } else {
-            vec![("zrsh", port.as_os_str())]
+            vec![("zeta", port.as_os_str())]
         };
         for (label, target) in targets {
             let work = tempfile::tempdir()?;
@@ -204,7 +204,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     return Err(io::Error::other("missing ztst stdout comparison"));
                 }
                 fs::write(&script, source.replace(comparison, concat!(
-                    "\"$ZRSH_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
+                    "\"$ZETA_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
                 )))?;
             } else if cfg!(windows) && suite.starts_with('Y') {
@@ -218,7 +218,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 )?;
                 fs::write(
                     &script,
-                    source.replace(setting, "ZTST_comptest=$ZRSH_TEST_WORK/comptest"),
+                    source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
                 )?;
             } else {
                 fs::write(&script, &source)?;
@@ -236,11 +236,11 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 .arg(&script)
                 .arg(shell_path(&test))
                 .current_dir(work.path())
-                .env("ZRSH_TEST_XTASK", shell_path(&env::current_exe()?))
-                .env("ZRSH_TEST_ROOT", shell_path(dir.parent().unwrap()))
-                .env("ZRSH_TEST_OBJROOT", shell_path(objroot))
-                .env("ZRSH_TEST_WORK", shell_path(work.path()))
-                .env("ZRSH_TEST_SHELL", shell_path(Path::new(target)))
+                .env("ZETA_TEST_XTASK", shell_path(&env::current_exe()?))
+                .env("ZETA_TEST_ROOT", shell_path(dir.parent().unwrap()))
+                .env("ZETA_TEST_OBJROOT", shell_path(objroot))
+                .env("ZETA_TEST_WORK", shell_path(work.path()))
+                .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                 .env("ZTST_verbose", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -260,7 +260,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 println!("{suite} ({label}) failed ({status}).");
             }
             ok &= result != Outcome::Failed;
-            candidate_skipped |= label == "zrsh" && result == Outcome::Skipped;
+            candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
         }
         passed += usize::from(ok && !candidate_skipped);
         skipped += usize::from(ok && candidate_skipped);

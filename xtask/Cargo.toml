@@ -12,4 +12,4 @@ workspace = true
 tempfile = { version = "3", default-features = false }
 
 [dev-dependencies]
-zrsh-parse = { path = "../zrsh-parse" }
+zeta-parse = { path = "../zeta-parse" }

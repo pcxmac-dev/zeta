@@ -1,0 +1,11 @@
+[package]
+name = "zeta-parse"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zeta-lex = { path = "../zeta-lex" }

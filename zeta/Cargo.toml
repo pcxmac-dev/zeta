@@ -1,0 +1,15 @@
+[package]
+name = "zeta"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zeta-exec = { path = "../zeta-exec" }
+zeta-parse = { path = "../zeta-parse" }
+
+[dev-dependencies]
+tempfile = { version = "3", default-features = false }

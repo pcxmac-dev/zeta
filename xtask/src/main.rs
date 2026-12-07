@@ -10,9 +10,9 @@ use std::{
 };
 use xtask::{case_chunks, corpus};
 
-/// The native zsh to compare against: `ZRSH_ORACLE_ZSH` (a path inside WSL on Windows), else `zsh`.
+/// The native zsh to compare against: `ZETA_ORACLE_ZSH` (a path inside WSL on Windows), else `zsh`.
 fn native() -> Command {
-    let zsh = env::var("ZRSH_ORACLE_ZSH").unwrap_or_else(|_| "zsh".to_owned());
+    let zsh = env::var("ZETA_ORACLE_ZSH").unwrap_or_else(|_| "zsh".to_owned());
     if cfg!(windows) {
         let mut cmd = Command::new("wsl.exe");
         cmd.args(["-d", "Ubuntu", "--exec", "env", "LC_ALL=C"])
@@ -94,9 +94,9 @@ fn build_bins(fixtures: bool) -> io::Result<PathBuf> {
         .unwrap();
     let target = root.join("target");
     let mut cargo = Command::new(env!("CARGO"));
-    cargo.current_dir(root).args(["build", "-p", "zrsh"]);
+    cargo.current_dir(root).args(["build", "-p", "zeta"]);
     if fixtures {
-        cargo.args(["-p", "xtask", "--bin", "exec-fixture", "--bin", "zrsh"]);
+        cargo.args(["-p", "xtask", "--bin", "exec-fixture", "--bin", "zeta"]);
     }
     let build = cargo.arg("--target-dir").arg(&target).status()?;
     if !build.success() {
@@ -121,19 +121,19 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
             "native zsh probe failed; check access to zsh (WSL Ubuntu on Windows)",
         ));
     }
-    let zrsh = build_bins(false)?.join(format!("zrsh{}", env::consts::EXE_SUFFIX));
+    let zeta = build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     let mut differences = 0;
     for chunk in &chunks {
         let mut zsh = native();
         zsh.arg("-fn");
         let a = check(zsh, &chunk.code)?;
-        let mut port = Command::new(&zrsh);
+        let mut port = Command::new(&zeta);
         port.env("LC_ALL", "C").arg("-fn");
         let b = check(port, &chunk.code)?;
         if !mode.agrees(&a, &b) {
             differences += 1;
             println!(
-                "{}  zsh status {:?} stderr {:?} stdout {:?}, zrsh status {:?} stderr {:?} stdout {:?}",
+                "{}  zsh status {:?} stderr {:?} stdout {:?}, zeta status {:?} stderr {:?} stdout {:?}",
                 chunk.id,
                 a.status.code(),
                 String::from_utf8_lossy(&a.stderr),

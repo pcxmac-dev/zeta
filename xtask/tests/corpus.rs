@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use xtask::corpus;
-use zrsh_parse::{Options, decode_source, parse, parse_with};
+use zeta_parse::{Options, decode_source, parse, parse_with};
 
 #[test]
 fn upstream_chunks() {

@@ -82,7 +82,7 @@ pub fn case_chunks(name: &str, input: &[u8]) -> Vec<Chunk> {
 }
 
 pub fn test_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("ZRSH_ZSH_TEST_DIR") {
+    if let Some(dir) = env::var_os("ZETA_ZSH_TEST_DIR") {
         return dir.into();
     }
     // The dispatch worktree sits one level below the Liminal source root.
@@ -93,7 +93,7 @@ pub fn suite_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in fs::read_dir(dir).map_err(|e| {
         io::Error::new(
             e.kind(),
-            "set ZRSH_ZSH_TEST_DIR to the fork's Test directory",
+            "set ZETA_ZSH_TEST_DIR to the fork's Test directory",
         )
     })? {
         let path = entry?.path();

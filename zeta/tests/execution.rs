@@ -1,0 +1,276 @@
+use std::{
+    fs,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+const SHELL: &str = env!("CARGO_BIN_EXE_zeta");
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+fn check(out: Output, status: i32, stdout: &[u8]) {
+    assert_eq!(
+        out.status.code(),
+        Some(status),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, stdout);
+    assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+}
+
+#[test]
+fn script_parse_only_and_execution_use_the_same_source() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("script with spaces");
+    fs::write(&path, b"print ran >marker\nexit 7\n").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(SHELL)
+            .args(args)
+            .arg(&path)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap()
+    };
+    check(run(&["-n"]), 0, b"");
+    assert!(!tmp.path().join("marker").exists());
+    check(run(&[]), 7, b"");
+    assert_eq!(fs::read(tmp.path().join("marker")).unwrap(), b"ran\n");
+}
+
+#[test]
+fn native_children_preserve_argv_and_descriptor_numbers() {
+    let tmp = tempdir().unwrap();
+    let exe = quote(SHELL);
+    let child = r#"print -rl -- 'two words' '' 'x"y' 'trail\' '$*' >&7"#;
+    let code = format!(
+        "{exe} -c {} 7>log && <log; {exe} -c 'exit 39'; print $?",
+        quote(child)
+    );
+    check(
+        Command::new(SHELL)
+            .args(["-c", &code])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap(),
+        0,
+        b"two words\n\nx\"y\ntrail\\\n$*\n39\n",
+    );
+}
+
+#[test]
+fn script_literals_and_heredocs_preserve_source_bytes() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("bytes.zsh");
+    fs::write(
+        &script,
+        b"print -r -- '\xe9' $'\\xc3\\xa9'; <<'E'\n\xff\xc3\xa9\nE\n",
+    )
+    .unwrap();
+    check(
+        Command::new(SHELL).arg(script).output().unwrap(),
+        0,
+        b"\xe9 \xc3\xa9\n\xff\xc3\xa9\n",
+    );
+}
+
+#[test]
+fn unsupported_arguments_fail_before_truncating_output() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("keep"), b"original").unwrap();
+    let out = Command::new(SHELL)
+        .current_dir(dir.path())
+        .args(["-c", "echo ${x:?missing value} >keep; echo lost"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing value"));
+    assert_eq!(fs::read(dir.path().join("keep")).unwrap(), b"original");
+}
+
+#[test]
+fn external_stages_stream_to_eof_without_retaining_neighbour_handles() {
+    let exe = quote(SHELL);
+    let tmp = tempdir().unwrap();
+    let text = "x".repeat(256 * 1024);
+    fs::write(tmp.path().join("in"), &text).unwrap();
+    let code = format!("{exe} -c '<in' | {exe} -c '<&0' | {exe} -c '<&0'");
+    check(
+        Command::new(SHELL)
+            .args(["-c", &code])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap(),
+        0,
+        text.as_bytes(),
+    );
+}
+
+#[test]
+fn lookup_returns_126_and_127() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("plain.txt"), b"plain text").unwrap();
+    for (name, code) in [("./missing", 127), ("./plain.txt", 126)] {
+        let out = Command::new(SHELL)
+            .args(["-c", name])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert!(!out.stderr.is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn pathext_uses_shell_cwd_and_native_executables() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::copy(SHELL, bin.join("tool.custom")).unwrap();
+    check(
+        Command::new(SHELL)
+            .args(["-c", "cd bin; tool -c 'echo found'"])
+            .current_dir(dir.path())
+            .env("PATH", ".")
+            .env("PATHEXT", ".CUSTOM;.EXE")
+            .output()
+            .unwrap(),
+        0,
+        b"found\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_death_is_reported_in_shell_status() {
+    check(
+        Command::new(SHELL)
+            .args(["-c", "sh -c 'kill -TERM $$'; echo $?"])
+            .output()
+            .unwrap(),
+        0,
+        b"143\n",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_lookup_inherits_numbered_descriptors_and_shell_environment() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("helper.cmd"),
+        b"@echo off\r\necho %T61VALUE% [%~1]>&5\r\nexit /b 33\r\n",
+    )
+    .unwrap();
+    let out = Command::new(SHELL)
+        .args([
+            "-c",
+            "cd bin; for T61VALUE in first second; do helper 'two words' 5>>f; done; print $?; <f",
+        ])
+        .env("PATH", ".")
+        .env("PATHEXT", ".CMD")
+        .env("T61VALUE", "old")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    check(out, 0, b"33\nfirst [two words]\r\nsecond [two words]\r\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn native_cmd_receives_ordinary_switches_and_exit_arguments() {
+    check(
+        Command::new(SHELL)
+            .args(["-c", "cmd /d /c exit 37"])
+            .output()
+            .unwrap(),
+        37,
+        b"",
+    );
+}
+
+#[test]
+fn exported_values_follow_the_dynamic_function_scope_into_a_nested_shell() {
+    let dir = tempdir().unwrap();
+    let code = r#"export T62CHILD=outer; f() { local -x T62CHILD='two words'; zeta -c 'print -r -- "$T62CHILD"; exit 41'; }; f; print $?; zeta -c 'print -r -- "$T62CHILD"'; unset T62CHILD; zeta -c 'print ${T62CHILD:-absent}'"#;
+    let bin = std::path::Path::new(SHELL).parent().unwrap();
+    check(
+        Command::new(SHELL)
+            .args(["-c", code])
+            .current_dir(dir.path())
+            .env("PATH", bin)
+            .output()
+            .unwrap(),
+        0,
+        b"two words\n41\nouter\nabsent\n",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_forwards_tricky_arguments_and_native_status() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("argv.zsh"),
+        b"print -rl -- \"$@\"\nexit 38\n",
+    )
+    .unwrap();
+    let paths =
+        std::env::join_paths([dir.path(), std::path::Path::new(SHELL).parent().unwrap()]).unwrap();
+    for ext in ["bat", "cmd"] {
+        fs::write(
+            dir.path().join(format!("args.{ext}")),
+            b"@echo off\r\nzeta.exe argv.zsh %*\r\nexit /b %errorlevel%\r\n",
+        )
+        .unwrap();
+        let code = format!(
+            r#"args.{ext} 'two words' 'x"y' 'a&b' '%T62VALUE%' 'a^b' '' >out; print $?; <out"#
+        );
+        check(
+            Command::new(SHELL)
+                .args(["-c", &code])
+                .env("PATH", &paths)
+                .env("T62VALUE", "expanded")
+                .current_dir(dir.path())
+                .output()
+                .unwrap(),
+            0,
+            b"38\ntwo words\nx\"y\na&b\n%T62VALUE%\na^b\n\n",
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_pipes_redirects_and_returns_its_status() {
+    let dir = tempdir().unwrap();
+    let script = r#"print -n 'shell input' | powershell -NoProfile -Command '[Console]::Out.Write([Console]::In.ReadToEnd().ToUpperInvariant()); exit 37' >result; print $pipestatus; powershell -NoProfile -Command '[Console]::Out.Write([Console]::In.ReadToEnd()); exit 29' <result | { <&0; }; print " $pipestatus""#;
+    check(
+        Command::new(SHELL)
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap(),
+        0,
+        b"0 37\nSHELL INPUT 29 0\n",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn native_exit_codes_survive_pipelines_and_the_cli() {
+    check(
+        Command::new(SHELL)
+            .args([
+                "-c",
+                "cmd /d /c exit 513 | true; print $pipestatus; cmd /d /c exit 514",
+            ])
+            .output()
+            .unwrap(),
+        514,
+        b"513 0\n",
+    );
+}

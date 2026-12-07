@@ -382,7 +382,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
         return Err(io::Error::other("native zsh probe failed"));
     }
     let bins = build_bins(true)?;
-    let zrsh = bins.join(format!("zrsh{}", env::consts::EXE_SUFFIX));
+    let zeta = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     let helper = bins.join(format!("exec-fixture{}", env::consts::EXE_SUFFIX));
     let utilities = tempdir()?;
     let path = if cfg!(windows) {
@@ -401,11 +401,11 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     let mut counts = BTreeMap::new();
     for case in &cases {
         let working = tempdir()?;
-        let mut port = Command::new(&zrsh);
+        let mut port = Command::new(&zeta);
         port.arg("-f");
         port.env("PATH", &path)
             .env("LC_ALL", "C")
-            .env("ZTST_zsh", zrsh.to_string_lossy().replace('\\', "/"));
+            .env("ZTST_zsh", zeta.to_string_lossy().replace('\\', "/"));
         if case.title == "./prog execution" {
             fixture(&helper, "tstcmd", working.path())?;
         }
@@ -557,7 +557,7 @@ mod tests {
         ] {
             assert_ne!(Streams::from(different), expected);
         }
-        // Native zsh may exec its final process; zrsh waits and returns 128+n.
+        // Native zsh may exec its final process; zeta waits and returns 128+n.
         #[cfg(unix)]
         assert_eq!(
             Streams::from(Output {

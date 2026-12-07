@@ -10,7 +10,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
-      ZRSH_ZSH_TEST_DIR: ${{ github.workspace }}/upstream/Test
+      ZETA_ZSH_TEST_DIR: ${{ github.workspace }}/upstream/Test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4

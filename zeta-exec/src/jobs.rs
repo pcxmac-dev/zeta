@@ -1,0 +1,1190 @@
+// Job selection, events and printing follow Src/jobs.c.
+// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+use super::*;
+use platform::{Foreground, JobBackend, JobState};
+use std::{
+    ffi::OsStr,
+    io::{Read, Seek},
+    path::Path,
+    sync::Mutex,
+    time::Duration,
+};
+mod pipeline;
+
+struct Process {
+    child: Option<Box<dyn JobBackend>>,
+    finished_stages: Vec<platform::JobStage>,
+    state: JobState,
+}
+impl Process {
+    fn refresh(&mut self, block: bool) -> io::Result<JobState> {
+        if let Some(child) = &self.child
+            && let Some(event) = child.event(block)?
+        {
+            self.state = event;
+            if event.exit_status().is_some() {
+                self.finished_stages = child.stages();
+                self.child = None;
+            }
+        }
+        Ok(self.state)
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        // A disowned child can outlive its table entry. Unix still needs waitpid.
+        #[cfg(unix)]
+        if let Some(child) = self.child.take() {
+            let _ = thread::Builder::new()
+                .name("zeta-reap".into())
+                .spawn(move || {
+                    while let Ok(Some(state @ (JobState::Running | JobState::Stopped(_)))) =
+                        child.event(true)
+                    {
+                        if matches!(state, JobState::Stopped(_)) {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                });
+        }
+    }
+}
+#[derive(Clone)]
+struct Job {
+    cwd: PathBuf,
+    pid: u32,
+    last_pid: u32,
+    text: String,
+    no_hup: bool,
+    reported: JobState,
+    #[cfg(windows)]
+    child_event_reported: bool,
+    modes: Option<platform::TerminalModes>,
+    process: Arc<Mutex<Process>>,
+}
+impl Job {
+    fn stages(&self) -> Vec<platform::JobStage> {
+        let p = self.process.lock().unwrap();
+        let stages = p
+            .child
+            .as_ref()
+            .map_or_else(|| p.finished_stages.clone(), |c| c.stages());
+        if stages.is_empty() {
+            vec![platform::JobStage {
+                pid: self.pid,
+                text: self.text.clone(),
+                state: p.state,
+            }]
+        } else {
+            stages
+        }
+    }
+    fn state(&self, block: bool) -> io::Result<JobState> {
+        self.process.lock().unwrap().refresh(block)
+    }
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        let mut p = self.process.lock().unwrap();
+        p.child
+            .as_ref()
+            .ok_or_else(|| io::Error::other("job has terminated"))?
+            .signal(sig)?;
+        if sig == 18 {
+            p.state = JobState::Running;
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Default)]
+pub(super) struct Table {
+    entries: BTreeMap<usize, Job>,
+    order: Vec<usize>,
+    subshell: bool,
+}
+impl Table {
+    #[cfg(unix)]
+    pub(super) fn awaiting_notifications(&self) -> bool {
+        self.entries
+            .values()
+            .any(|j| j.reported.exit_status().is_none())
+    }
+    // Windows process handles become signalled on exit. Report that transition
+    // once, even if a preceding jobs or editor notification already polled it.
+    #[cfg(windows)]
+    pub(super) fn completed_children(&mut self) -> bool {
+        let mut changed = false;
+        for job in self.entries.values_mut() {
+            if !job.child_event_reported && matches!(job.state(false), Ok(JobState::Done(_))) {
+                job.child_event_reported = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub(super) fn parameter(&self, name: &str) -> Data {
+        let mut entries = BTreeMap::new();
+        for (&id, job) in &self.entries {
+            let value = if name == "jobtexts" {
+                job.text.clone()
+            } else {
+                let mark = match self.order.iter().rev().position(|i| *i == id) {
+                    Some(0) => "+",
+                    Some(1) => "-",
+                    _ => "",
+                };
+                let state = match job.state(false) {
+                    Ok(JobState::Running) => "running",
+                    Ok(JobState::Stopped(_)) => "suspended",
+                    _ => "done",
+                };
+                let mut text = format!("{state}:{mark}");
+                for stage in job.stages() {
+                    text.push_str(&format!(":{}={}", stage.pid, state_name(stage.state)));
+                }
+                text
+            };
+            entries.insert(id.to_string().into_bytes(), value.into_bytes());
+        }
+        Data::Association(entries)
+    }
+    fn insert(
+        &mut self,
+        cwd: &Path,
+        text: String,
+        child: Box<dyn JobBackend>,
+        state: JobState,
+    ) -> usize {
+        // The subshell itself occupies the first slot of its local job table.
+        let first = if self.subshell { 2 } else { 1 };
+        let id = (first..).find(|i| !self.entries.contains_key(i)).unwrap();
+        self.entries.insert(
+            id,
+            Job {
+                cwd: cwd.to_owned(),
+                pid: child.pid(),
+                last_pid: child.last_pid(),
+                text,
+                no_hup: false,
+                reported: JobState::Running,
+                #[cfg(windows)]
+                child_event_reported: false,
+                modes: None,
+                process: Arc::new(Mutex::new(Process {
+                    child: Some(child),
+                    finished_stages: vec![],
+                    state,
+                })),
+            },
+        );
+        self.order.push(id);
+        id
+    }
+    fn remove(&mut self, id: usize) {
+        self.entries.remove(&id);
+        self.order.retain(|i| *i != id);
+    }
+    fn resolve(&self, spec: &str) -> Result<usize> {
+        let id = match spec {
+            "%" | "%%" | "%+" => self.order.last().copied(),
+            "%-" => self.order.iter().rev().nth(1).copied(),
+            _ if spec.starts_with('%') => {
+                let name = &spec[1..];
+                if let Ok(id) = name.parse::<usize>() {
+                    Some(id)
+                } else {
+                    let mut hits = self.entries.iter().filter(|(_, job)| {
+                        if let Some(part) = name.strip_prefix('?') {
+                            job.text.contains(part)
+                        } else {
+                            job.text.starts_with(name)
+                        }
+                    });
+                    let id = hits.next().map(|(&id, _)| id);
+                    if hits.next().is_some() {
+                        return Err(Fault::error(format!("ambiguous job: {spec}")));
+                    }
+                    id
+                }
+            }
+            _ => spec.parse::<u32>().ok().and_then(|pid| {
+                self.entries
+                    .iter()
+                    .find(|(_, j)| j.pid == pid || j.last_pid == pid)
+                    .map(|(&i, _)| i)
+            }),
+        };
+        id.filter(|i| self.entries.contains_key(i))
+            .ok_or_else(|| Fault::error(format!("no such job: {spec}")))
+    }
+    fn line(&self, id: usize, state: JobState, long: bool, group_only: bool) -> String {
+        let job = &self.entries[&id];
+        let mark = match self.order.iter().rev().position(|n| *n == id) {
+            Some(0) => '+',
+            Some(1) => '-',
+            _ => ' ',
+        };
+        if long && !group_only {
+            let mut prefix = format!("[{id}]  {mark} ");
+            let mut lines = vec![];
+            for stage in job.stages() {
+                lines.push(format!(
+                    "{prefix}{} {:16}{}",
+                    stage.pid,
+                    state_name(stage.state),
+                    stage.text
+                ));
+                prefix = " ".repeat(prefix.len());
+            }
+            return lines.join(" |\n");
+        }
+        let state = state_name(state);
+        let pid = if group_only {
+            format!("{} ", job.pid)
+        } else {
+            String::new()
+        };
+        format!("[{id}]  {mark} {pid}{state:16}{}", job.text)
+    }
+}
+fn state_name(state: JobState) -> String {
+    match state {
+        JobState::Running => "running".into(),
+        JobState::Stopped(_) => "suspended".into(),
+        JobState::Done(0) => "done".into(),
+        JobState::Done(code) => format!("exit {code}"),
+        JobState::Signaled(sig) => match sig {
+            1 => "hangup".into(),
+            2 => "interrupt".into(),
+            9 => "killed".into(),
+            15 => "terminated".into(),
+            _ => signals::NAMES
+                .get(sig as usize)
+                .copied()
+                .unwrap_or("signal")
+                .to_lowercase(),
+        },
+    }
+}
+
+// A worker reads its script from an anonymous inherited file so the command
+// line length and the child's standard input are independent of shell state.
+pub fn execute_worker(fd: i32) -> io::Result<i32> {
+    let mut fds = platform::inherited()?;
+    #[cfg(unix)]
+    platform::release_worker_descriptors(&fds);
+    let mut bytes = vec![];
+    let file = fds
+        .remove(&fd)
+        .flatten()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    file.as_ref().read_to_end(&mut bytes)?;
+    drop(file);
+    let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+    #[cfg(windows)]
+    if matches!(mode, 1 | 2) {
+        platform::pty_stdio(&mut fds, mode == 2)?;
+    }
+    let mut bytes = bytes;
+    let pipeline_result = if mode == 3 {
+        Some(
+            fds.remove(&(read_number(&mut bytes)? as i32))
+                .flatten()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+    } else {
+        None
+    };
+    let shell_pid = read_number(&mut bytes)?;
+    let last_pid = read_number(&mut bytes)?;
+    let status = read_number(&mut bytes)? as i32;
+    let argzero = read_field(&mut bytes)?;
+    let options = read_field(&mut bytes)?;
+    let prelude = read_field(&mut bytes)?;
+    let source = zeta_parse::decode_source(bytes);
+    let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
+    let mut state = new_runtime("zsh", env::current_dir()?, &[]);
+    state.worker = Some(env::current_exe()?);
+    state.host = Some(Default::default());
+    let mut shell = Shell {
+        script: &script,
+        source: &source,
+        encoding: source.encoding(),
+        name: "zsh",
+        state,
+    };
+    shell
+        .evaluate(prelude, "zsh", &fds, None)
+        .map_err(|e| io::Error::other(e.message))?;
+    shell.options = options
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    shell.pipeline_result = pipeline_result;
+    shell.argzero = argzero.into();
+    shell.last = status;
+    shell.shell_pid = shell_pid;
+    shell.last_pid = last_pid;
+    Ok(run(&script, &source, "zsh", shell.state, &fds).last)
+}
+fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
+    let mut n = [0; 4];
+    bytes.read_exact(&mut n)?;
+    Ok(u32::from_le_bytes(n))
+}
+fn read_field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let size = read_number(bytes)? as usize;
+    let (field, rest) = bytes
+        .split_at_checked(size)
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    *bytes = rest;
+    Ok(field)
+}
+fn literal(buf: &mut Vec<u8>, value: &[u8]) {
+    buf.push(b'\'');
+    for &c in value {
+        if c == b'\'' {
+            buf.extend_from_slice(b"'\\''");
+        } else {
+            buf.push(c);
+        }
+    }
+    buf.push(b'\'');
+}
+
+impl Shell<'_> {
+    fn local_job_table(&mut self) {
+        if self.inherited_jobs {
+            self.jobs = Table {
+                subshell: true,
+                ..Table::default()
+            };
+            self.inherited_jobs = false;
+        }
+    }
+    pub(super) fn substitution_child(&mut self, child: platform::Child) {
+        let finished: Vec<_> = self
+            .substitutions
+            .entries
+            .iter()
+            .filter(|(_, j)| {
+                !matches!(j.state(false), Ok(JobState::Running | JobState::Stopped(_)))
+            })
+            .map(|(&i, _)| i)
+            .collect();
+        for i in finished {
+            self.substitutions.remove(i);
+        }
+        self.state.substitutions.insert(
+            &self.state.cwd,
+            String::new(),
+            Box::new(child),
+            JobState::Running,
+        );
+    }
+    pub(super) fn warn_jobs(&mut self, fds: &Descriptors) -> Result<bool> {
+        if self.job_warning_delay > 0
+            || !self.options.contains("interactive")
+            || !self.options.contains("checkjobs")
+        {
+            return Ok(false);
+        }
+        for job in self.jobs.entries.values() {
+            let what = match job.state(false)? {
+                JobState::Stopped(_) => "suspended",
+                JobState::Running if self.options.contains("checkrunningjobs") => "running",
+                _ => continue,
+            };
+            writeln!(platform::file(fds, 2)?, "zsh: you have {what} jobs.")?;
+            self.job_warning_delay = 2;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub(super) fn hangup_jobs(&self, fds: &Descriptors) {
+        if self.options.contains("interactive") && self.options.contains("hup") {
+            let mut signalled = 0;
+            for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
+                if matches!(job.state(false), Ok(JobState::Running)) && job.signal(1).is_ok() {
+                    signalled += 1;
+                }
+            }
+            if signalled > 0
+                && let Ok(mut out) = platform::file(fds, 2)
+            {
+                let _ = writeln!(out, "zsh: warning: {signalled} jobs SIGHUPed");
+            }
+        }
+    }
+    pub(super) fn notify_jobs(&mut self, fds: &Descriptors) {
+        if !self.options.contains("interactive") || !self.options.contains("monitor") {
+            return;
+        }
+        let long = self.options.contains("longlistjobs");
+        let mut changed = Vec::new();
+        for (&id, j) in &mut self.jobs.entries {
+            if let Ok(state) = j.state(false)
+                && j.reported != state
+            {
+                j.reported = state;
+                changed.push((id, state));
+            }
+        }
+        if let Ok(mut out) = platform::file(fds, 2) {
+            for (id, state) in changed {
+                let _ = writeln!(out, "{}", self.jobs.line(id, state, long, false));
+            }
+        }
+    }
+    fn worker_source(&self) -> Vec<u8> {
+        let mut src = vec![];
+        for entry in self.history.entries() {
+            src.extend(b"print -rs -- ");
+            literal(&mut src, &entry.command);
+            src.push(b'\n');
+        }
+        for (name, p) in &self.variables {
+            if !params::identifier(name) {
+                continue;
+            }
+            src.extend(p.declaration(name, false));
+            src.push(b'\n');
+        }
+        for (name, func) in &self.functions {
+            if name == b"TRAPEXIT" {
+                continue;
+            }
+            match func {
+                functions::Function::Defined(def) => src.extend_from_slice(&def.definition),
+                functions::Function::Body { source, .. } => {
+                    literal(&mut src, name);
+                    src.extend(b"() {\n");
+                    src.extend_from_slice(source);
+                    src.extend(b"\n}");
+                }
+                functions::Function::Pending { .. } => {
+                    src.extend(b"autoload -Uz ");
+                    literal(&mut src, name);
+                }
+            }
+            src.push(b'\n');
+        }
+        src.extend(b"set --");
+        for value in &self.positional {
+            src.push(b' ');
+            literal(&mut src, value);
+        }
+        src.push(b'\n');
+        for (key, val) in &self.aliases {
+            src.extend(b"alias ");
+            literal(&mut src, &[key.as_slice(), b"=", val].concat());
+            src.push(b'\n');
+        }
+        src
+    }
+    pub(super) fn spawn_worker(
+        &self,
+        source: &[u8],
+        child_fds: Descriptors,
+        launch: platform::Launch<'_>,
+    ) -> Result<platform::Child> {
+        self.spawn_stage(source, child_fds, launch, None)
+    }
+
+    fn spawn_stage(
+        &self,
+        source: &[u8],
+        mut child_fds: Descriptors,
+        launch: platform::Launch<'_>,
+        pipeline_result: Option<&Arc<std::fs::File>>,
+    ) -> Result<platform::Child> {
+        let exe = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| Fault::error("no zeta worker executable configured"))?;
+        let mut file = tempfile::tempfile()?;
+        if let Some(result) = pipeline_result {
+            let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+            child_fds.insert(fd, Some(result.clone()));
+            file.write_all(&[3])?;
+            file.write_all(&fd.to_le_bytes())?;
+        } else {
+            file.write_all(&[match launch {
+                platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
+                _ => 0,
+            }])?;
+        }
+        for n in [self.shell_pid, self.last_pid, self.last as u32] {
+            file.write_all(&n.to_le_bytes())?;
+        }
+        let options = self
+            .options
+            .iter()
+            .map(String::as_bytes)
+            .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
+            .collect::<Vec<_>>()
+            .join(&0);
+        for field in [&self.argzero, &options, &self.worker_source()] {
+            let length =
+                u32::try_from(field.len()).map_err(|_| Fault::error("worker state too large"))?;
+            file.write_all(&length.to_le_bytes())?;
+            file.write_all(field)?;
+        }
+        file.write_all(source)?;
+        file.rewind()?;
+        let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+        child_fds.insert(fd, Some(Arc::new(file)));
+        let num = fd.to_string();
+        let child = platform::spawn(
+            exe.as_os_str(),
+            &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
+            &self.cwd,
+            &child_fds,
+            &self.environment,
+            launch,
+        )?;
+        Ok(child)
+    }
+    pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
+        if item.rest.is_empty()
+            && item.first.prefix.is_none()
+            && let [cmd] = item.first.commands.as_slice()
+            && let Form::Simple(parts) = &cmd.form
+            && matches!(parts.first(), Some(Part::Word(name)) if name.starts_with('%'))
+        {
+            let prepared = self.prepare(parts, fds, &mut HashMap::new())?;
+            let mut io = Redirections::new(fds.clone(), Connected::new());
+            io.apply(self, &cmd.redirections)?;
+            let disown = item.end == Terminator::Disown;
+            let restore = disown && self.options.insert("autocontinue".into());
+            let result = self.job_builtin(
+                if disown { "disown" } else { "bg" },
+                &prepared.words,
+                &io.fds,
+            );
+            if restore {
+                self.options.remove("autocontinue");
+            }
+            io.finish()?;
+            return result.map(|_| ());
+        }
+        let mut source = word::bytes(item.source, self.encoding);
+        source.push(b'\n');
+        for &i in &item.pending_documents {
+            let doc = &self.script.documents[i];
+            source.extend(word::bytes(&doc.text, self.encoding));
+            source.extend(word::bytes(&doc.delimiter, self.encoding));
+            source.push(b'\n');
+        }
+        let mut child_fds = fds.clone();
+        if !self.options.contains("monitor") {
+            let null = std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })?;
+            child_fds.insert(0, Some(Arc::new(null)));
+        }
+        let child: Box<dyn JobBackend> = if item.rest.is_empty()
+            && item.first.prefix.is_none()
+            && self.script.documents.is_empty()
+            && (self.worker.is_some()
+                || item
+                    .first
+                    .commands
+                    .iter()
+                    .all(|cmd| self.native_command(cmd)))
+        {
+            let group = self.launch_pipeline(&item.first, &child_fds)?;
+            if group.pid() == 0 {
+                let code = match group.event(false)? {
+                    Some(JobState::Done(n)) => n,
+                    _ => 1,
+                };
+                Box::new(self.spawn_worker(
+                    format!("exit {code}").as_bytes(),
+                    child_fds,
+                    platform::Launch::Group,
+                )?)
+            } else {
+                Box::new(group)
+            }
+        } else {
+            Box::new(self.spawn_worker(&source, child_fds, platform::Launch::Group)?)
+        };
+        self.last_pid = child.last_pid();
+        self.local_job_table();
+        self.job_warning_delay = 0;
+        let id = self.state.jobs.insert(
+            &self.state.cwd,
+            item.source.into(),
+            child,
+            JobState::Running,
+        );
+        if item.end == Terminator::Disown {
+            self.jobs.remove(id);
+        } else if self.options.contains("monitor") {
+            writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
+        }
+        Ok(())
+    }
+    pub(super) fn foreground_child(
+        &mut self,
+        child: platform::Child,
+        text: &str,
+        trap_fds: Option<&Descriptors>,
+    ) -> io::Result<i32> {
+        if !self.monitor_foreground() {
+            let Some(fds) = trap_fds else {
+                return child.wait();
+            };
+            loop {
+                if let Some(code) = child.event(false)?.and_then(JobState::exit_status) {
+                    return Ok(code);
+                }
+                if signals::pending() {
+                    self.pending_signals(fds);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.foreground(child, text, trap_fds, |_, state| match state {
+            JobState::Done(code) => code,
+            JobState::Stopped(sig) | JobState::Signaled(sig) => 128 + sig,
+            JobState::Running => unreachable!(),
+        })
+    }
+    fn foreground<C: JobBackend + 'static, T>(
+        &mut self,
+        child: C,
+        text: &str,
+        trap_fds: Option<&Descriptors>,
+        result: impl FnOnce(&C, JobState) -> T,
+    ) -> io::Result<T> {
+        let mut tty = None;
+        let wait = (|| {
+            tty = Foreground::take(child.pid())?;
+            // A child may already have stopped on a tty read before the handoff.
+            child.signal(18)?;
+            loop {
+                if let Some(
+                    state @ (JobState::Done(_) | JobState::Signaled(_) | JobState::Stopped(_)),
+                ) = child.event(trap_fds.is_none())?
+                {
+                    return Ok(state);
+                }
+                if let Some(fds) = trap_fds {
+                    if signals::pending() {
+                        self.pending_signals(fds);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })();
+        let state = match wait {
+            Ok(state) => state,
+            Err(e) => {
+                self.state.jobs.insert(
+                    &self.state.cwd,
+                    text.into(),
+                    Box::new(child),
+                    JobState::Running,
+                );
+                return Err(e);
+            }
+        };
+        let value = result(&child, state);
+        if matches!(state, JobState::Stopped(_)) {
+            let id = self
+                .state
+                .jobs
+                .insert(&self.state.cwd, text.into(), Box::new(child), state);
+            if let Some(t) = tty {
+                self.jobs.entries.get_mut(&id).unwrap().modes = Some(t.modes()?);
+            }
+            if let Some(fds) = trap_fds {
+                writeln!(platform::file(fds, 2)?, "zsh: suspended  {text}")?;
+                self.jobs.entries.get_mut(&id).unwrap().reported = state;
+            }
+        }
+        Ok(value)
+    }
+    pub(super) fn monitor_foreground(&self) -> bool {
+        cfg!(unix)
+            && self.options.contains("monitor")
+            && self.options.contains("interactive")
+            && !self.in_pipeline
+    }
+    pub(super) fn job_builtin(
+        &mut self,
+        name: &str,
+        argv: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let args = argv
+            .iter()
+            .map(|s| String::from_utf8_lossy(s))
+            .collect::<Vec<_>>();
+        let args = args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>();
+        if matches!(name, "fg" | "bg") && !self.options.contains("monitor") {
+            return Err(Fault {
+                builtin: Some(if name == "fg" { "fg" } else { "bg" }),
+                ..Fault::error("no job control in this shell")
+            });
+        }
+        if self.inherited_jobs && name == "disown" {
+            return Err(Fault {
+                builtin: Some("disown"),
+                ..Fault::error("can't manipulate jobs in subshell")
+            });
+        }
+        if name == "kill" {
+            return self.kill_builtin(&args, fds);
+        }
+        if name == "suspend" {
+            platform::send_signal(std::process::id() as i32, 19)?;
+            return Ok(0);
+        }
+        let mut flags = String::new();
+        let mut args = args.as_slice();
+        while let Some((s, rest)) = args.split_first() {
+            if !s.starts_with('-') {
+                break;
+            }
+            args = rest;
+            if *s == "--" {
+                break;
+            }
+            let allowed = match name {
+                "jobs" => "dlprsZ",
+                "disown" => "ahr",
+                "wait" => "n",
+                _ => "",
+            };
+            for c in s[1..].chars() {
+                if !allowed.contains(c) {
+                    return Err(Fault::error(format!("bad option: -{c}")));
+                }
+                flags.push(c);
+            }
+        }
+        if flags.contains('Z') {
+            let [s] = args else {
+                return Err(Fault::error("-Z requires one argument"));
+            };
+            platform::set_title(s)?;
+            return Ok(0);
+        }
+        if name == "jobs" {
+            self.job_warning_delay = 2;
+        }
+        let ids = if !args.is_empty() {
+            let mut ids = vec![];
+            for &s in args {
+                match self.jobs.resolve(s) {
+                    Ok(i) => ids.push(i),
+                    Err(_) if name == "wait" => {
+                        if self.options.contains("posixbuiltins") {
+                            return Ok(127);
+                        }
+                        let message = match s.strip_prefix('%') {
+                            None => format!("pid {s} is not a child of this shell"),
+                            Some("%" | "+" | "-" | "") => format!("{s}: no such job"),
+                            Some(n) if n.parse::<usize>().is_ok() => format!("{s}: no such job"),
+                            Some(text) => format!("job not found: {text}"),
+                        };
+                        return Err(Fault {
+                            code: 127,
+                            builtin: Some("wait"),
+                            ..Fault::error(message)
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            ids
+        } else if matches!(name, "jobs" | "wait") || flags.contains(['a', 'r']) {
+            self.jobs.entries.keys().copied().collect()
+        } else {
+            vec![self.jobs.resolve("%+").map_err(|_| Fault {
+                builtin: match name {
+                    "disown" => Some("disown"),
+                    "fg" => Some("fg"),
+                    "bg" => Some("bg"),
+                    _ => None,
+                },
+                ..Fault::error("no current job")
+            })?]
+        };
+        if name == "wait" && flags.contains('n') {
+            if ids.is_empty() {
+                return Ok(127);
+            }
+            loop {
+                if let Some(sig) = self.pending_signals(fds) {
+                    return Ok(128 + sig);
+                }
+                if self.jump.is_some() {
+                    return Ok(self.last);
+                }
+                let mut remaining = false;
+                for &id in &ids {
+                    let Some(job) = self.jobs.entries.get(&id) else {
+                        continue;
+                    };
+                    remaining = true;
+                    if let Some(code) = job.state(false)?.exit_status() {
+                        self.notify_jobs(fds);
+                        #[cfg(windows)]
+                        self.child_trap(fds);
+                        self.jobs.remove(id);
+                        return Ok(code);
+                    }
+                }
+                if !remaining {
+                    return Ok(127);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut result = 0;
+        for id in ids {
+            let Some(job) = self.jobs.entries.get(&id).cloned() else {
+                continue;
+            };
+            let state = job.state(false)?;
+            match name {
+                "jobs" => {
+                    if (!flags.contains('r') || state == JobState::Running)
+                        && (!flags.contains('s') || matches!(state, JobState::Stopped(_)))
+                    {
+                        writeln!(
+                            platform::file(fds, 1)?,
+                            "{}",
+                            self.jobs.line(
+                                id,
+                                state,
+                                flags.contains('l') || self.options.contains("longlistjobs"),
+                                flags.contains('p')
+                            )
+                        )?;
+                        if flags.contains('d') {
+                            let home = self.current("HOME").data.scalar();
+                            let home = PathBuf::from(word::native(&home)?);
+                            let pwd = job.cwd.to_string_lossy();
+                            let display = match job.cwd.strip_prefix(&home) {
+                                Ok(tail) if tail.as_os_str().is_empty() => "~".into(),
+                                Ok(tail) if !home.as_os_str().is_empty() => {
+                                    format!("~/{}", tail.to_string_lossy().replace('\\', "/"))
+                                }
+                                _ => pwd.into_owned(),
+                            };
+                            writeln!(platform::file(fds, 1)?, "(pwd : {display})")?;
+                        }
+                        if state.exit_status().is_some() {
+                            self.jobs.remove(id);
+                        }
+                    }
+                }
+                "disown" => {
+                    if flags.contains('r') && state != JobState::Running {
+                        continue;
+                    }
+                    if flags.contains('h') {
+                        self.jobs.entries.get_mut(&id).unwrap().no_hup = true;
+                    } else {
+                        if matches!(state, JobState::Stopped(_))
+                            && self.options.contains("autocontinue")
+                        {
+                            job.signal(18)?;
+                        }
+                        self.jobs.remove(id);
+                    }
+                }
+                "bg" => {
+                    if !matches!(state, JobState::Stopped(_)) {
+                        return Err(Fault::error("job already running"));
+                    }
+                    job.signal(18)?;
+                }
+                "wait" | "fg" => {
+                    let tty = if name == "fg"
+                        && self.options.contains("monitor")
+                        && state.exit_status().is_none()
+                    {
+                        Foreground::take(job.pid)?
+                    } else {
+                        None
+                    };
+                    if name == "fg" && matches!(state, JobState::Stopped(_)) {
+                        if let (Some(t), Some(m)) = (&tty, &job.modes) {
+                            t.restore(m)?;
+                        }
+                        job.signal(18)?;
+                        writeln!(
+                            platform::file(fds, 2)?,
+                            "[{id}]    continued       {}",
+                            job.text
+                        )?;
+                    }
+                    loop {
+                        match job.state(false)? {
+                            JobState::Running => {
+                                if let Some(sig) = self.pending_signals(fds) {
+                                    return Ok(128 + sig);
+                                }
+                                if self.jump.is_some() {
+                                    return Ok(self.last);
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            finished @ (JobState::Done(_) | JobState::Signaled(_)) => {
+                                if name == "wait" {
+                                    self.notify_jobs(fds);
+                                }
+                                #[cfg(windows)]
+                                self.child_trap(fds);
+                                result = finished.exit_status().unwrap();
+                                self.jobs.remove(id);
+                                break;
+                            }
+                            JobState::Stopped(sig) => {
+                                if let Some(t) = &tty {
+                                    self.jobs.entries.get_mut(&id).unwrap().modes =
+                                        Some(t.modes()?);
+                                }
+                                result = 128 + sig;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(if name == "wait" && args.is_empty() {
+            0
+        } else {
+            result
+        })
+    }
+    fn kill_builtin(&mut self, mut args: &[&str], fds: &Descriptors) -> Result<i32> {
+        if args.first() == Some(&"-l") {
+            let names = if args.len() == 1 {
+                signals::NAMES[1..].join(" ")
+            } else {
+                args[1..]
+                    .iter()
+                    .map(|s| {
+                        if let Ok(n) = s.parse::<usize>() {
+                            signals::NAMES
+                                .get(n % 128)
+                                .map(|s| s.to_string())
+                                .ok_or_else(|| Fault::error("unknown signal"))
+                        } else {
+                            Ok(signals::number(s)?.to_string())
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .join(" ")
+            };
+            writeln!(platform::file(fds, 1)?, "{names}")?;
+            return Ok(0);
+        }
+        let mut sig = 15;
+        if let [flag, rest @ ..] = args
+            && let Some(flag) = flag.strip_prefix('-')
+        {
+            args = rest;
+            if matches!(flag, "s" | "n") {
+                let (s, rest) = args
+                    .split_first()
+                    .ok_or_else(|| Fault::error("signal required"))?;
+                sig = signals::number(s)?;
+                args = rest;
+            } else if flag != "-" {
+                sig = signals::number(flag)?;
+            }
+        }
+        if args.is_empty() {
+            return Err(Fault::error("process ID or job required"));
+        }
+        for target in args {
+            if target.starts_with('%') {
+                let id = self.jobs.resolve(target)?;
+                self.jobs.entries[&id].signal(sig)?;
+            } else {
+                let pid = target
+                    .parse::<i32>()
+                    .map_err(|_| Fault::error("invalid process ID"))?;
+                if pid == std::process::id() as i32
+                    && sig > 0
+                    && (self.dispatch_trap(signals::NAMES[sig as usize], fds)
+                        || sig == 3
+                        || sig == 15 && self.options.contains("interactive")
+                        || matches!(sig, 20..=22) && self.options.contains("monitor"))
+                {
+                    continue;
+                }
+                if let Some(job) = self
+                    .jobs
+                    .entries
+                    .values()
+                    .chain(self.substitutions.entries.values())
+                    .find(|j| j.pid == pid.unsigned_abs())
+                    && cfg!(windows)
+                {
+                    job.signal(sig)?;
+                } else {
+                    platform::send_signal(pid, sig)?;
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Finished(u32, i32);
+    struct Controlled {
+        pid: u32,
+        state: Mutex<JobState>,
+        signals: Arc<Mutex<Vec<i32>>>,
+    }
+    impl JobBackend for Controlled {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+        fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+            Ok(Some(if block {
+                JobState::Done(0)
+            } else {
+                *self.state.lock().unwrap()
+            }))
+        }
+        fn signal(&self, sig: i32) -> io::Result<()> {
+            self.signals.lock().unwrap().push(sig);
+            let mut state = self.state.lock().unwrap();
+            *state = match sig {
+                18 => JobState::Running,
+                19 => JobState::Stopped(sig),
+                0 => *state,
+                sig => JobState::Done(128 + sig),
+            };
+            Ok(())
+        }
+    }
+    #[test]
+    fn job_builtins_filter_resume_wait_and_disown() {
+        use tempfile::tempfile;
+        let fds = (0..3)
+            .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
+            .collect();
+        let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
+        let shell = &mut session.shell;
+        shell.options.insert("monitor".into());
+        let fds = &session.fds;
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        for (pid, state, name) in [
+            (30, JobState::Stopped(19), "first"),
+            (31, JobState::Running, "second"),
+        ] {
+            shell.jobs.insert(
+                Path::new("launch"),
+                name.into(),
+                Box::new(Controlled {
+                    pid,
+                    state: Mutex::new(state),
+                    signals: signals.clone(),
+                }),
+                state,
+            );
+        }
+        assert!(shell.warn_jobs(fds).unwrap());
+        assert!(!shell.warn_jobs(fds).unwrap());
+        shell.job_warning_delay = 0;
+        assert_eq!(
+            shell.job_builtin("jobs", &[b"-sd".to_vec()], fds).unwrap(),
+            0
+        );
+        assert!(!shell.warn_jobs(fds).unwrap());
+        let mut output = String::new();
+        let mut file = platform::file(fds, 1).unwrap();
+        file.rewind().unwrap();
+        file.read_to_string(&mut output).unwrap();
+        assert!(output.ends_with("(pwd : launch)\n"), "{output}");
+        assert!(
+            output.contains("suspended") && output.contains("first") && !output.contains("second")
+        );
+        shell.job_builtin("bg", &[b"%-".to_vec()], fds).unwrap();
+        shell
+            .job_builtin("disown", &[b"-h".to_vec(), b"%second".to_vec()], fds)
+            .unwrap();
+        shell.hangup_jobs(fds);
+        assert_eq!(
+            shell.job_builtin("wait", &[b"-n".to_vec()], fds).unwrap(),
+            129
+        );
+        shell
+            .job_builtin("disown", &[b"-ar".to_vec()], fds)
+            .unwrap();
+        assert!(shell.jobs.entries.is_empty());
+        assert_eq!(*signals.lock().unwrap(), [18, 1]);
+        assert_eq!(
+            shell.job_builtin("wait", &[b"-n".to_vec()], fds).unwrap(),
+            127
+        );
+    }
+    impl JobBackend for Finished {
+        fn pid(&self) -> u32 {
+            self.0
+        }
+        fn event(&self, _: bool) -> io::Result<Option<JobState>> {
+            Ok(Some(JobState::Done(self.1)))
+        }
+        fn signal(&self, _: i32) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn signal_notifications_distinguish_signals_from_exit_codes() {
+        assert_eq!(JobState::Signaled(15).exit_status(), Some(143));
+        assert_eq!(state_name(JobState::Signaled(15)), "terminated");
+        assert_eq!(state_name(JobState::Done(143)), "exit 143");
+    }
+
+    #[test]
+    fn jobspecs_track_recency_when_numbers_are_reused() {
+        let mut table = Table::default();
+        for (id, name) in ["sleep 2", "sleep 1", "cat"].into_iter().enumerate() {
+            table.insert(
+                Path::new("."),
+                name.into(),
+                Box::new(Finished(id as u32 + 80, 7)),
+                JobState::Running,
+            );
+        }
+        assert!(table.resolve("%sleep").is_err());
+        for (spec, id) in [
+            ("%", 3),
+            ("%%", 3),
+            ("%+", 3),
+            ("%-", 2),
+            ("%cat", 3),
+            ("%?p 1", 2),
+            ("%1", 1),
+            ("82", 3),
+        ] {
+            assert_eq!(table.resolve(spec).unwrap(), id);
+        }
+        table.remove(2);
+        table.insert(
+            Path::new("."),
+            "new".into(),
+            Box::new(Finished(99, 19)),
+            JobState::Running,
+        );
+        assert_eq!(table.resolve("%%").unwrap(), 2);
+        assert_eq!(table.resolve("%-").unwrap(), 3);
+        let job = &table.entries[&2];
+        assert_eq!(job.state(false).unwrap(), JobState::Done(19));
+        assert_eq!(job.state(true).unwrap(), JobState::Done(19));
+    }
+}
