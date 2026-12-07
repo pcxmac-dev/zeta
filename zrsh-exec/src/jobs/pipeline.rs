@@ -129,10 +129,165 @@ impl Shell<'_> {
             && !self.functions.contains_key(name.as_bytes())
             && !self.modules.available('b', name)
     }
+    // Running these tails in a process group is equivalent to running them
+    // in the shell as long as reads and assignments update the parent at the foreground wait boundary.
+    fn copy_back_list(&self, list: &List<'_>, functions: bool) -> Option<bool> {
+        let mut copy_back = false;
+        for item in list {
+            if item.end != Terminator::Sync || !item.pending_documents.is_empty() {
+                return None;
+            }
+            for p in std::iter::once(&item.first).chain(item.rest.iter().map(|(_, p)| p)) {
+                let [cmd] = p.commands.as_slice() else {
+                    return None;
+                };
+                if p.prefix == Some(Prefix::Coproc) {
+                    return None;
+                }
+                copy_back |= self.copy_back_tail(cmd, functions)?;
+            }
+        }
+        Some(copy_back)
+    }
+
+    fn copy_back_tail(&self, cmd: &Command<'_>, functions: bool) -> Option<bool> {
+        if !cmd.redirections.is_empty() {
+            return None;
+        }
+        let parts = match &cmd.form {
+            Form::Group(body) => return self.copy_back_list(body, functions),
+            Form::If {
+                branches,
+                otherwise,
+            } => {
+                let mut copy = false;
+                for (condition, body) in branches {
+                    copy |= self.copy_back_list(condition, functions)?
+                        | self.copy_back_list(body, functions)?;
+                }
+                if let Some(body) = otherwise {
+                    copy |= self.copy_back_list(body, functions)?;
+                }
+                return Some(copy);
+            }
+            Form::While {
+                condition, body, ..
+            } => {
+                return Some(
+                    self.copy_back_list(condition, functions)?
+                        | self.copy_back_list(body, functions)?,
+                );
+            }
+            Form::Simple(parts) => parts,
+            _ => return None,
+        };
+        let simple_value = |word: &str| {
+            word.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-. ".contains(&c))
+                || word
+                    .trim_matches('"')
+                    .strip_prefix('$')
+                    .is_some_and(params::identifier)
+        };
+        if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Assignment { name, append: false, value: Value::Scalar(v) } if params::identifier(name) && simple_value(v))) {
+            return Some(true);
+        }
+        let (Part::Word(name), args) = parts.split_first()? else {
+            return None;
+        };
+        if self.native_command(cmd)
+            && args
+                .iter()
+                .all(|p| matches!(p, Part::Word(w) if simple_value(w)))
+        {
+            return Some(false);
+        }
+        if self.aliases.contains_key(name.as_bytes()) {
+            return None;
+        }
+        if let Some(function) = self.functions.get(name.as_bytes()) {
+            if !functions
+                || !args
+                    .iter()
+                    .all(|p| matches!(p, Part::Word(w) if simple_value(w)))
+            {
+                return None;
+            }
+            let functions::Function::Defined(def) = function else {
+                return None;
+            };
+            let source = zrsh_parse::decode_source(&def.definition);
+            let script = zrsh_parse::parse(&source).ok()?;
+            let [item] = script.list.as_slice() else {
+                return None;
+            };
+            let [definition] = item.first.commands.as_slice() else {
+                return None;
+            };
+            let Form::Function { body, .. } = &definition.form else {
+                return None;
+            };
+            if !definition.redirections.is_empty() || !script.documents.is_empty() {
+                return None;
+            }
+            // A nested function may recurse or install dynamically scoped locals.
+            return self.copy_back_list(body, false);
+        }
+        let mut end_options = false;
+        for arg in args {
+            let Part::Word(word) = arg else {
+                return None;
+            };
+            let literal = word
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-. ".contains(&c));
+            let expanded = word
+                .trim_matches('"')
+                .strip_prefix('$')
+                .is_some_and(params::identifier);
+            end_options |= *word == "--";
+            let print_value = *name == "print" && end_options;
+            if !(literal || expanded && (*name == "echo" || print_value)) {
+                return None;
+            }
+            if !end_options
+                && word.starts_with('-')
+                && match *name {
+                    "read" => !matches!(*word, "-r" | "-A" | "-rA" | "-Ar" | "--"),
+                    "print" => !matches!(*word, "-r" | "-n" | "-l" | "--"),
+                    _ => false,
+                }
+            {
+                return None;
+            }
+        }
+        match *name {
+            "read" => Some(true),
+            ":" | "true" | "false" | "echo" | "print" | "pwd" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn group_tail(&self, cmd: &Command<'_>) -> bool {
+        self.native_command(cmd)
+            || self.worker.is_some()
+                && (matches!(cmd.form, Form::Subshell(_))
+                    || self.copy_back_tail(cmd, true).is_some())
+    }
+
     pub(super) fn launch_pipeline(
         &self,
         p: &Pipeline<'_>,
         fds: &Descriptors,
+    ) -> Result<NativePipeline> {
+        self.launch_stages(p, fds, None)
+    }
+
+    fn launch_stages(
+        &self,
+        p: &Pipeline<'_>,
+        fds: &Descriptors,
+        pipeline_result: Option<&Arc<std::fs::File>>,
     ) -> Result<NativePipeline> {
         let mut group = NativePipeline {
             leader: 0,
@@ -166,7 +321,12 @@ impl Shell<'_> {
                     if link == Some(&Pipe::StdoutStderr) {
                         source.extend(b" 2>&1");
                     }
-                    return self.spawn_worker(&source, effective, launch);
+                    return self.spawn_stage(
+                        &source,
+                        effective,
+                        launch,
+                        pipeline_result.filter(|_| link.is_none()),
+                    );
                 }
                 let mut shell = self.clone();
                 let Form::Simple(parts) = &cmd.form else {
@@ -215,15 +375,119 @@ impl Shell<'_> {
         }
         Ok(group)
     }
+    pub(crate) fn start_coprocess(
+        &mut self,
+        p: &Pipeline<'_>,
+        fds: &Descriptors,
+    ) -> Result<Vec<i32>> {
+        let (input, writer) = platform::pipe()?;
+        let (reader, output) = platform::pipe()?;
+        let mut child_fds = fds.clone();
+        child_fds.insert(0, Some(Arc::new(input)));
+        child_fds.insert(1, Some(Arc::new(output)));
+        let group = self.launch_pipeline(p, &child_fds)?;
+        if group.pid() == 0 {
+            return Ok(group.statuses());
+        }
+        self.coprocess = Some([Arc::new(reader), Arc::new(writer)]);
+        self.last_pid = group.last_pid();
+        if self.inherited_jobs {
+            self.jobs = Table::default();
+            self.inherited_jobs = false;
+        }
+        self.job_warning_delay = 0;
+        let id = self
+            .jobs
+            .insert(p.source.into(), Box::new(group), JobState::Running);
+        if self.options.contains("monitor") {
+            writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
+        }
+        Ok(vec![0])
+    }
+
+    pub(crate) fn coprocess_fd(&self, output: bool) -> Result<Arc<std::fs::File>> {
+        self.coprocess
+            .as_ref()
+            .map(|pair| pair[usize::from(output)].clone())
+            .ok_or_else(|| Fault::error("no coprocess"))
+    }
+
     pub(crate) fn foreground_pipeline(
         &mut self,
         p: &Pipeline<'_>,
         fds: &Descriptors,
     ) -> Result<Vec<i32>> {
-        let group = self.launch_pipeline(p, fds)?;
+        let capture = p
+            .commands
+            .last()
+            .is_some_and(|cmd| self.copy_back_tail(cmd, true) == Some(true));
+        let file = if capture {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&[1])?;
+            Some(Arc::new(file))
+        } else {
+            None
+        };
+        let group = self.launch_stages(p, fds, file.as_ref())?;
         if group.leader == 0 {
             return Ok(group.statuses());
         }
-        Ok(self.foreground(group, p.source, |pipeline, _| pipeline.statuses())?)
+        let (mut statuses, state) =
+            self.foreground(group, p.source, Some(fds), |pipeline, state| {
+                (pipeline.statuses(), state)
+            })?;
+        if let Some(file) = file {
+            if matches!(state, JobState::Stopped(_)) {
+                // Mutations made after fg/bg belong to the resumed shell.
+                // Clear the header without moving the worker's write offset.
+                #[cfg(unix)]
+                std::os::unix::fs::FileExt::write_all_at(file.as_ref(), &[0], 0)?;
+            }
+            if let Err(e) = self.restore_pipeline_result(&file, fds) {
+                *statuses.last_mut().unwrap() = self.report(e, fds, None);
+            }
+        }
+        Ok(statuses)
+    }
+
+    pub(crate) fn restore_pipeline_result(
+        &mut self,
+        mut file: &std::fs::File,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        file.seek(io::SeekFrom::Start(1))?;
+        let mut reader = io::BufReader::new(file);
+        loop {
+            let mut size = [0; 4];
+            if let Err(e) = reader.read_exact(&mut size) {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+            let len = u32::from_le_bytes(size);
+            let mut buffer = Vec::new();
+            reader
+                .by_ref()
+                .take(u64::from(len))
+                .read_to_end(&mut buffer)?;
+            // A stopped or signalled process can leave an incomplete final record.
+            if buffer.len() != len as usize {
+                return Ok(());
+            }
+            let mut record = buffer.as_slice();
+            let name = std::str::from_utf8(read_field(&mut record)?).map_err(io::Error::other)?;
+            let count = read_number(&mut record)?;
+            let value = if count == u32::MAX {
+                Data::Scalar(read_field(&mut record)?.to_vec())
+            } else {
+                let mut values = Vec::new();
+                for _ in 0..count {
+                    values.push(read_field(&mut record)?.to_vec());
+                }
+                Data::Array(values)
+            };
+            self.assign(name, value, false, fds)?;
+        }
     }
 }

@@ -1,0 +1,28 @@
+# Native zsh -fn diagnostics from the T59 comparison. IDs are chunk start lines.
+# A trailing space is represented by \s.
+A04redirect.ztst:704	file number expected
+B02typeset.ztst:906	bad subscript for direct array assignment: three
+B02typeset.ztst:992	bad subscript for direct array assignment: one
+D03procsubst.ztst:85	unterminated `=(...)'
+D04parameter.ztst:1794	bad math expression: ')' expected
+D04parameter.ztst:1823	bad math expression: ')' expected
+D04parameter.ztst:1913	unrecognized modifier
+D04parameter.ztst:1920	substring expression: -6 < 5
+D04parameter.ztst:1925	substring expression: -6 < 5
+D04parameter.ztst:2030	not an identifier: ^bar
+D04parameter.ztst:2581	bad subscript for direct array assignment: one
+D04parameter.ztst:2619	bad subscript for direct array assignment:\s
+D04parameter.ztst:2657	bad math expression: operator expected at `first elem...'
+D04parameter.ztst:2741	bad subscript for direct array assignment: a
+D04parameter.ztst:2769	bad subscript for direct array assignment: one
+D04parameter.ztst:2957	unrecognized modifier `$'
+D04parameter.ztst:2984	error in flags near position 7 in '${(zZ+x+):-}'
+D04parameter.ztst:3014	bad math expression: invalid character: @
+D07multibyte.ztst:334	unrecognized modifier
+D07multibyte.ztst:341	bad math expression: invalid character: ^?
+D10nofork.ztst:160	bad substitution
+E03posix.ztst:55	bad subscript for direct array assignment: one
+K02parameter.ztst:145	bad substitution
+K02parameter.ztst:157	bad substitution
+K02parameter.ztst:169	bad substitution
+K02parameter.ztst:173	bad substitution

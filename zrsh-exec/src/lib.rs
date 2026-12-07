@@ -14,11 +14,17 @@ mod jobs;
 mod zpty;
 pub use jobs::execute_worker;
 pub mod history;
+#[cfg(target_os = "linux")]
+mod limits;
+mod noexec;
 mod output;
+pub use noexec::check_noexec;
 mod params;
 mod pattern;
 mod platform;
 mod redirect;
+#[cfg(target_os = "linux")]
+pub use limits::limited_exec;
 mod signals;
 #[cfg(test)]
 mod tests;
@@ -83,6 +89,7 @@ impl Fault {
     }
     fn path(path: &str, e: io::Error) -> Self {
         let msg = match e.kind() {
+            io::ErrorKind::AlreadyExists => "file exists".into(),
             io::ErrorKind::NotFound => "no such file or directory".into(),
             io::ErrorKind::PermissionDenied => "permission denied".into(),
             io::ErrorKind::NotADirectory => "not a directory".into(),
@@ -124,6 +131,8 @@ struct Definition {
 #[derive(Clone)]
 struct Runtime {
     ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
+    pipeline_result: Option<Arc<std::fs::File>>,
+    coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
     inherited_jobs: bool,
     fd_handlers: BTreeMap<i32, (Vec<u8>, bool)>,
@@ -136,7 +145,7 @@ struct Runtime {
     substitutions: jobs::Table,
     last_pid: u32,
     worker: Option<PathBuf>,
-    checked_jobs: bool,
+    job_warning_delay: u8,
     modules: modules::Modules,
     permanent_fds: BTreeMap<i32, (u64, Option<Arc<std::fs::File>>)>,
     fd_revision: u64,
@@ -302,6 +311,8 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     environment.set("PWD", cwd.as_os_str());
     Runtime {
         ptys: Default::default(),
+        pipeline_result: None,
+        coprocess: None,
         in_pipeline: false,
         inherited_jobs: false,
         fd_handlers: Default::default(),
@@ -314,7 +325,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         substitutions: jobs::Table::default(),
         last_pid: 0,
         worker: None,
-        checked_jobs: false,
+        job_warning_delay: 0,
         modules: Default::default(),
         permanent_fds: BTreeMap::new(),
         fd_revision: 0,
@@ -349,6 +360,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "banghist",
             "appendhistory",
             "multios",
+            "clobber",
             "glob",
             "nomatch",
             "bareglobqual",
@@ -384,6 +396,7 @@ impl<'a> Shell<'a> {
         let mut child = self.clone();
         child.host = None;
         child.inherited_jobs = true;
+        child.pipeline_result = None;
         child.traps.remove("EXIT");
         child.functions.remove(b"TRAPEXIT".as_slice());
         child.options.remove("monitor");
@@ -482,7 +495,12 @@ impl<'a> Shell<'a> {
             if let Some(builtin) = e.builtin {
                 let _ = write!(err, "{builtin}:");
             }
-            let _ = writeln!(err, "{line}: {}", e.message);
+            if self.editor.is_some() && e.builtin.is_some() && self.options.contains("interactive")
+            {
+                let _ = writeln!(err, " {}", e.message);
+            } else {
+                let _ = writeln!(err, "{line}: {}", e.message);
+            }
         }
         if e.fatal {
             self.jump = Some(Jump::Unsupported);
@@ -606,7 +624,7 @@ impl<'a> Shell<'a> {
 
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) {
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
-            (Some(Prefix::Coproc), _) => Err(Fault::unsupported("coprocess")),
+            (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
             (_, []) => Ok(vec![0]),
             (_, [cmd]) => Ok(vec![self.command(
                 cmd,
@@ -616,10 +634,7 @@ impl<'a> Shell<'a> {
             )]),
             _ if self.monitor_foreground()
                 && self.script.documents.is_empty()
-                && pipe
-                    .commands
-                    .last()
-                    .is_some_and(|cmd| self.native_command(cmd)) =>
+                && pipe.commands.last().is_some_and(|cmd| self.group_tail(cmd)) =>
             {
                 self.foreground_pipeline(pipe, fds)
             }
@@ -702,6 +717,7 @@ impl<'a> Shell<'a> {
         // Resolve arguments before opening files. An unsupported expansion
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
+        let trap_fds = self.host.as_ref().map(|_| fds.clone());
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
@@ -726,7 +742,11 @@ impl<'a> Shell<'a> {
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
                             if !e.fatal {
-                                self.jump = Some(Jump::Exit);
+                                self.jump = Some(if self.editor.is_some() {
+                                    Jump::Unsupported
+                                } else {
+                                    Jump::Exit
+                                });
                             }
                         })?,
                 ),
@@ -777,9 +797,12 @@ impl<'a> Shell<'a> {
                 if self.monitor_foreground() && io.has_relays() {
                     // A stopped foreground process can retain a pipe until a later fg.
                     thread::spawn(move || io.finish());
-                    return self.foreground_child(child, cmd.source).unwrap_or(1);
+                    return self
+                        .foreground_child(child, cmd.source, trap_fds.as_ref())
+                        .unwrap_or(1);
                 }
-                self.foreground_child(child, cmd.source).unwrap_or(1)
+                self.foreground_child(child, cmd.source, trap_fds.as_ref())
+                    .unwrap_or(1)
             }
             Stage::Finished(code) => code,
         };
@@ -1028,6 +1051,11 @@ impl<'a> Shell<'a> {
         self.restore(HashMap::from([("OPTIND".into(), optind)]));
         self.optchar = optchar;
         self.callstack.pop();
+        if self.options.contains("localloops")
+            && matches!(self.jump, Some(Jump::Continue(_) | Jump::Break(_)))
+        {
+            self.jump = None;
+        }
         if self.options.contains("localoptions") {
             self.options = opts;
             self.emulation = emulation;
@@ -1074,6 +1102,9 @@ impl<'a> Shell<'a> {
         if precommand.is_none() && self.functions.contains_key(name) {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
+        }
+        if precommand.is_none() && name == b"command" && !args.is_empty() {
+            return self.simple(args, fds, Some("command"));
         }
         if precommand.is_none() && name.starts_with(b"%") {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);

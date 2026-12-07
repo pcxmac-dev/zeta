@@ -2,7 +2,14 @@
 // See LICENSE.md.
 use super::*;
 use std::{fmt::Write as _, time::Instant};
-fn format_time(format: &str, label: &str, elapsed: f64, user: f64, system: f64) -> String {
+fn format_time(
+    format: &str,
+    label: &str,
+    elapsed: f64,
+    user: f64,
+    system: f64,
+    counters: &BTreeMap<char, i64>,
+) -> String {
     let mut out = String::new();
     let mut chars = format.chars().peekable();
     while let Some(c) = chars.next() {
@@ -67,6 +74,20 @@ fn format_time(format: &str, label: &str, elapsed: f64, user: f64, system: f64) 
                     }
                 }
             }
+            c if counters.contains_key(&c) => {
+                let count = counters[&c];
+                let cpu = user + system;
+                let n = if matches!(c, 'X' | 'D' | 'K') {
+                    if cpu > 0.0 {
+                        (count as f64 / cpu) as i64
+                    } else {
+                        0
+                    }
+                } else {
+                    count
+                };
+                let _ = write!(out, "{n}");
+            }
             c => {
                 out.push('%');
                 out.push(c);
@@ -87,6 +108,11 @@ impl<'a> Shell<'a> {
         } else {
             [0.; 4]
         };
+        let initial_resources = if pipeline.is_some() {
+            platform::resource_counters()?
+        } else {
+            Default::default()
+        };
         if let Some(p) = pipeline {
             self.eval_pipeline(p, fds);
         }
@@ -102,11 +128,26 @@ impl<'a> Shell<'a> {
             .get("TIMEFMT")
             .map(Data::scalar)
             .unwrap_or_else(|| b"%J  %U user %S system %P cpu %*E total".to_vec());
-        let print = |label: &str, user: f64, system: f64| {
+        let mut resources = platform::resource_counters()?;
+        for (row, before) in resources.iter_mut().zip(initial_resources) {
+            for (key, value) in row {
+                if *key != 'M' {
+                    *value -= before.get(key).copied().unwrap_or(0);
+                }
+            }
+        }
+        let print = |label: &str, user: f64, system: f64, counters: &BTreeMap<char, i64>| {
             writeln!(
                 platform::file(fds, 2)?,
                 "{}",
-                format_time(&String::from_utf8_lossy(&fmt), label, elapsed, user, system)
+                format_time(
+                    &String::from_utf8_lossy(&fmt),
+                    label,
+                    elapsed,
+                    user,
+                    system,
+                    counters
+                )
             )
         };
         let shell_only = pipeline.is_none_or(|p| {
@@ -129,19 +170,42 @@ impl<'a> Shell<'a> {
             }
         });
         if shell_only {
-            print("shell", cpu[0], cpu[1])?;
-            print("children", cpu[2], cpu[3])?;
+            print("shell", cpu[0], cpu[1], &resources[0])?;
+            print("children", cpu[2], cpu[3], &resources[1])?;
         } else {
-            print(pipeline.unwrap().source, cpu[0] + cpu[2], cpu[1] + cpu[3])?;
+            print(
+                pipeline.unwrap().source,
+                cpu[0] + cpu[2],
+                cpu[1] + cpu[3],
+                &resources[1],
+            )?;
         }
         Ok(status)
     }
 }
 #[cfg(test)]
 #[test]
+fn timefmt_resource_counts_use_the_timed_cpu_interval() {
+    let counters = BTreeMap::from([('M', 64), ('X', 24), ('D', 12), ('W', 3)]);
+    assert_eq!(
+        format_time("%M %X %D %W %Q", "job", 4., 1., 1., &counters),
+        "64 12 6 3 %Q"
+    );
+    assert_eq!(format_time("%X", "job", 1., 0., 0., &counters), "0");
+}
+
+#[cfg(test)]
+#[test]
 fn timefmt_units_share_one_measurement() {
     assert_eq!(
-        format_time("%J %U %*S %mE %uE %nE %P %% %m%mm", "job", 2., 0.5, 0.25),
+        format_time(
+            "%J %U %*S %mE %uE %nE %P %% %m%mm",
+            "job",
+            2.,
+            0.5,
+            0.25,
+            &BTreeMap::new()
+        ),
         "job 0.50s 0.250 2000ms 2000000us 2000000000ns 37% % %m%mm"
     );
 }

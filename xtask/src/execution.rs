@@ -206,7 +206,13 @@ fn corpus() -> io::Result<Vec<Case>> {
         if let Some(suite) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             name = suite;
         } else if !line.starts_with('#') && !line.is_empty() {
-            selected.entry(name).or_default().push(line);
+            if let Some(title) = line.strip_prefix("@linux ") {
+                if cfg!(target_os = "linux") {
+                    selected.entry(name).or_default().push(title);
+                }
+            } else {
+                selected.entry(name).or_default().push(line);
+            }
         }
     }
     let mut cases = vec![];
@@ -324,14 +330,15 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
     if case.title == "Basic ksharray substitution" {
         setup.push_str("array1=(the first array); array2=(the second array);");
     }
-    let wrapped = if suite.ends_with(".ztst") && !suite.starts_with('A') {
-        setup.push_str("eval '");
-        setup.push_str(&case.code.replace('\'', "'\\''"));
-        setup.push('\'');
-        setup.as_str()
-    } else {
-        &case.code
-    };
+    let wrapped =
+        if suite.ends_with(".ztst") && (!suite.starts_with('A') || case.title == "CLOBBER_EMPTY") {
+            setup.push_str("eval '");
+            setup.push_str(&case.code.replace('\'', "'\\''"));
+            setup.push('\'');
+            setup.as_str()
+        } else {
+            &case.code
+        };
     cmd.current_dir(cwd).args(["-c", wrapped]);
     if case.title == "FUNCTION_ARGZERO option" {
         cmd.arg("(anon)");

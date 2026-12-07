@@ -1,6 +1,7 @@
 # Complete %test chunks selected by their upstream descriptions.
 # Each title selects a complete upstream test and its stream records.
 [A01grammar.ztst]
+Basic coprocess handling
 Basic pipeline handling
 Exit status of pipeline with builtins (true)
 Exit status of pipeline with builtins (false)
@@ -21,6 +22,9 @@ semicolon is equivalent to newline
 ! inverts the status of implicit return
 ! does not affect return status of explicit return
 [A04redirect.ztst]
+'>&p' and '<&p' redirection
+CLOBBER_EMPTY
+Regression test for here document with fd declarator
 '>' and '<' redirection
 '<>' redirection
 '>|' redirection
@@ -65,7 +69,25 @@ add array to existing array
 `time' for-loop with arithmetic condition
 `time' of failed builtin with errexit
 
+[B12limit.ztst]
+@linux Check if there is unknown resource(s) in the system
+@linux check if limit option letters are unique
+@linux bad option letter
+@linux missing number after -N
+@linux invalid number after -N
+@linux resource option combined with -a
+
 [C03traps.ztst]
+@linux waiting for trapped signal
+EXIT trap not called in LHS of pipeline: Shell construct on LHS
+EXIT trap not called in LHS of pipeline: External command on LHS
+Explicit exit in exit trap overrides status
+Progated exit status through exit trap
+Explicit exit in exit trap overrides implicit exit status
+Explicit exit status 0 in exit trap overrides implicit non-zero status
+Exit status from exit trap, script-like path
+Explicit exit status overrides implicit: script-like code path
+'exit' in trap causes calling function to return
 Nested `trap ... EXIT'
 Nested TRAPEXIT
 Nested `trap - EXIT' on `trap ... EXIT'
@@ -548,5 +570,15 @@ spec quoting indicators, -Q vs -q
 -q: min-width specifier ignores extra %s
 -q: max-width specifier ignores extra %s
 -q: ternary width test ignores extra %s
+[K01nameref.ztst]
+remove nameref attribute
+nameref expansion, no braces
+nameref expansion, braces
+nameref array expansion, no braces
+nameref array expansion, braces
+nameref hash expansion, no braces
+nameref hash expansion, braces
+assign/typeset existing scalar via nameref
+
 [X06termquery.ztst]
 Noninteractive shells do not emit OSC 133 markers after loading ZLE

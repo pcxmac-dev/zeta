@@ -330,6 +330,7 @@ impl Shell<'_> {
             }
             let words = self.get("words").unwrap_or_default().fields();
             let current = self.setting("CURRENT", "1").parse::<usize>().unwrap_or(1);
+            let mut next_position = 1;
             for rule in a {
                 let s = text(rule)?;
                 if s == ":" || s.is_empty() {
@@ -340,6 +341,7 @@ impl Shell<'_> {
                 } else {
                     s
                 };
+                let repeated = s.starts_with('*');
                 let s = s.trim_start_matches('*');
                 if values || s.starts_with(['-', '+']) {
                     let end = s.find(['[', ':']).unwrap_or(s.len());
@@ -388,9 +390,16 @@ impl Shell<'_> {
                 } else {
                     let mut fields = s.splitn(3, ':');
                     let pos = fields.next().unwrap_or("");
-                    if pos.is_empty()
-                        || pos.parse::<usize>().ok() == Some(current.saturating_sub(1))
-                    {
+                    let position = if pos.is_empty() {
+                        next_position
+                    } else if let Ok(n) = pos.parse() {
+                        n
+                    } else {
+                        continue;
+                    };
+                    next_position = usize::saturating_add(position, 1);
+                    let requested = current.saturating_sub(1);
+                    if position == requested || repeated && requested >= position {
                         spec.actions.push((
                             fields.next().unwrap_or("").into(),
                             fields.next().unwrap_or("").into(),

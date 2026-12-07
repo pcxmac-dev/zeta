@@ -28,6 +28,21 @@ pub(crate) struct Redirections {
     pub changed: std::collections::BTreeSet<i32>,
     workers: Vec<thread::JoinHandle<io::Result<()>>>,
 }
+fn open_exclusive(path: &std::path::Path, allow_empty: bool) -> io::Result<File> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Err(exists) if exists.kind() == io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new().write(true).open(path)?;
+            let meta = file.metadata()?;
+            if meta.is_file() && !(allow_empty && meta.len() == 0) {
+                Err(exists)
+            } else {
+                Ok(file)
+            }
+        }
+        result => result,
+    }
+}
+
 impl Redirections {
     pub fn new(fds: Descriptors, connected: Connected) -> Self {
         Self {
@@ -50,6 +65,17 @@ impl Redirections {
                             .filter(|n| *n >= 0)
                             .ok_or_else(|| Fault::error("invalid descriptor parameter"))?
                     } else {
+                        if !shell.options.contains("clobber")
+                            && let Some(n) = shell.get(key).and_then(|v| {
+                                String::from_utf8(v.scalar()).ok()?.parse::<i32>().ok()
+                            })
+                            && n >= 10
+                            && self.fds.get(&n).is_some_and(Option::is_some)
+                        {
+                            return Err(Fault::error(format!(
+                                "can't clobber parameter {key} containing file descriptor {n}"
+                            )));
+                        }
                         let fd = (10..)
                             .find(|i| self.fds.get(i).is_none_or(Option::is_none))
                             .unwrap();
@@ -143,6 +169,7 @@ impl Redirections {
                         file.rewind()?;
                         Arc::new(file)
                     }
+                    ">&" | "<&" if name == "p" => shell.coprocess_fd(!input)?,
                     ">&" | "<&" if name == "-" => {
                         self.fds.insert(fd, None);
                         self.connected.remove(&fd);
@@ -161,7 +188,10 @@ impl Redirections {
                         match redir.operator {
                             "<" => opts.read(true),
                             "<>" => opts.read(true).write(true).create(true),
-                            "&>>" | ">>" | ">>|" | ">>!" => opts.append(true).create(true),
+                            "&>>" | ">>" => {
+                                opts.append(true).create(shell.options.contains("clobber"))
+                            }
+                            ">>|" | ">>!" => opts.append(true).create(true),
                             _ => opts.write(true).truncate(true).create(true),
                         };
                         #[cfg(windows)]
@@ -172,7 +202,14 @@ impl Redirections {
                         };
                         #[cfg(unix)]
                         let path = shell.cwd.join(word::native(&bytes)?);
-                        Arc::new(opts.open(path).map_err(|e| Fault::path(&name, e))?)
+                        let file = if matches!(redir.operator, ">" | ">&" | "&>")
+                            && !shell.options.contains("clobber")
+                        {
+                            open_exclusive(&path, shell.options.contains("clobberempty"))
+                        } else {
+                            opts.open(path)
+                        };
+                        Arc::new(file.map_err(|e| Fault::path(&name, e))?)
                     }
                     op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
                 }

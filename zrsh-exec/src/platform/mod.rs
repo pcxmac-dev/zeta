@@ -22,8 +22,10 @@ mod windows;
 use windows as os;
 
 pub(crate) use os::Pty;
-pub(crate) use os::cpu_times;
 pub(crate) use os::{Child, pipe, read_event};
+pub(crate) use os::{cpu_times, resource_counters};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{get_limit, set_limit};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
@@ -120,19 +122,31 @@ pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 
 // Subshells and upstream pipeline stages inherit a snapshot. Writes are local
 // to that shell until it passes the environment block to an external child.
-#[derive(Clone)]
-pub(crate) struct Environment(Arc<BTreeMap<OsString, OsString>>);
+#[derive(Clone, Default)]
+pub(crate) struct Environment {
+    values: Arc<BTreeMap<OsString, OsString>>,
+    #[cfg(target_os = "linux")]
+    pub limits: BTreeMap<u32, [u64; 2]>,
+    #[cfg(target_os = "linux")]
+    pub limit_worker: Option<PathBuf>,
+}
 impl Environment {
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().filter_map(|k| k.to_str())
+        self.values.keys().filter_map(|k| k.to_str())
     }
     pub fn inherited() -> Self {
-        Self(Arc::new(env::vars_os().collect()))
+        Self {
+            values: Arc::new(env::vars_os().collect()),
+            #[cfg(target_os = "linux")]
+            limits: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            limit_worker: None,
+        }
     }
     fn key(&self, name: &str) -> OsString {
         #[cfg(windows)]
         if let Some(key) = self
-            .0
+            .values
             .keys()
             .find(|k| k.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes()))
         {
@@ -141,15 +155,15 @@ impl Environment {
         name.into()
     }
     pub fn get(&self, name: &str) -> Option<&OsStr> {
-        self.0.get(&self.key(name)).map(OsString::as_os_str)
+        self.values.get(&self.key(name)).map(OsString::as_os_str)
     }
     pub fn set(&mut self, name: &str, value: &OsStr) {
         let key = self.key(name);
-        Arc::make_mut(&mut self.0).insert(key, value.into());
+        Arc::make_mut(&mut self.values).insert(key, value.into());
     }
     pub fn remove(&mut self, name: &str) {
         let key = self.key(name);
-        Arc::make_mut(&mut self.0).remove(&key);
+        Arc::make_mut(&mut self.values).remove(&key);
     }
     // ARGV0 changes the child's first argument without changing lookup.
     // zsh consumes it before the child sees the exported environment.
@@ -163,7 +177,7 @@ impl Environment {
         }
     }
     fn entries(&self) -> impl Iterator<Item = OsString> + '_ {
-        self.0.iter().map(|(k, v)| {
+        self.values.iter().map(|(k, v)| {
             let mut entry = k.clone();
             entry.push("=");
             entry.push(v);
@@ -175,7 +189,7 @@ impl Environment {
 #[cfg(test)]
 #[test]
 fn argv0_is_consumed_only_in_the_child() {
-    let mut env = Environment(Arc::new(BTreeMap::new()));
+    let mut env = Environment::default();
     let exe = OsStr::new("zrsh");
     assert_eq!(env.child_command(exe).0, exe);
     env.set("ARGV0", OsStr::new("sh"));
@@ -259,6 +273,39 @@ pub(crate) fn spawn(
                 continue;
             }
             Ok(_) => {}
+        }
+        #[cfg(target_os = "linux")]
+        if !environment.limits.is_empty() {
+            if !executable(&candidate, environment) {
+                denied = Some(io::ErrorKind::PermissionDenied.into());
+                continue;
+            }
+            let worker = environment
+                .limit_worker
+                .as_ref()
+                .ok_or_else(|| io::Error::other("resource limits require a zrsh worker"))?;
+            let limits = environment
+                .limits
+                .iter()
+                .map(|(id, [soft, hard])| format!("{id},{soft},{hard}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            let mut wrapped = vec![
+                OsStr::new("--zrsh-limited-exec"),
+                OsStr::new(&limits),
+                candidate.as_os_str(),
+                argzero,
+            ];
+            wrapped.extend_from_slice(args);
+            return os::spawn(
+                worker,
+                worker.as_os_str(),
+                &wrapped,
+                cwd,
+                fds,
+                &child_environment,
+                launch,
+            );
         }
         match os::spawn(
             &candidate,

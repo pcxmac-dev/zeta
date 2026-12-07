@@ -488,6 +488,9 @@ impl JobBackend for Child {
             CHILD_USER.fetch_add(user, std::sync::atomic::Ordering::Relaxed);
             CHILD_KERNEL.fetch_add(kernel, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Ok(peak) = peak_working_set(handle.as_raw_handle()) {
+            CHILD_PEAK_KIB.fetch_max(peak, std::sync::atomic::Ordering::Relaxed);
+        }
         // STATUS_CONTROL_C_EXIT is the Windows console interrupt termination.
         Ok(Some(JobState::Done(if code == 0xc000013a {
             130
@@ -529,6 +532,31 @@ pub(crate) struct TerminalModes;
 use std::sync::atomic::AtomicU64;
 static CHILD_USER: AtomicU64 = AtomicU64::new(0);
 static CHILD_KERNEL: AtomicU64 = AtomicU64::new(0);
+static CHILD_PEAK_KIB: AtomicU64 = AtomicU64::new(0);
+fn peak_working_set(handle: HANDLE) -> io::Result<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
+    // SAFETY: handle belongs to our process or a child we own. counters is writable for size bytes.
+    if unsafe { K32GetProcessMemoryInfo(handle, &mut counters, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((counters.PeakWorkingSetSize / 1024) as u64)
+}
+pub(crate) fn resource_counters() -> io::Result<[BTreeMap<char, i64>; 2]> {
+    let own = peak_working_set(unsafe { GetCurrentProcess() })?;
+    Ok([
+        own,
+        CHILD_PEAK_KIB.load(std::sync::atomic::Ordering::Relaxed),
+    ]
+    .map(|peak| BTreeMap::from([('M', peak as i64)])))
+}
+
 fn process_times(handle: HANDLE) -> io::Result<[u64; 2]> {
     use windows_sys::Win32::Foundation::FILETIME;
     let [mut create, mut end, mut kernel, mut user] = [FILETIME::default(); 4];

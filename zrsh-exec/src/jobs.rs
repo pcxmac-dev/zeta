@@ -251,12 +251,19 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     drop(file);
     let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
     #[cfg(windows)]
-    if mode != 0 {
+    if matches!(mode, 1 | 2) {
         platform::pty_stdio(&mut fds, mode == 2)?;
     }
-    #[cfg(unix)]
-    let _ = mode;
     let mut bytes = bytes;
+    let pipeline_result = if mode == 3 {
+        Some(
+            fds.remove(&(read_number(&mut bytes)? as i32))
+                .flatten()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+    } else {
+        None
+    };
     let shell_pid = read_number(&mut bytes)?;
     let last_pid = read_number(&mut bytes)?;
     let status = read_number(&mut bytes)? as i32;
@@ -283,6 +290,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
+    shell.pipeline_result = pipeline_result;
     shell.argzero = argzero.into();
     shell.last = status;
     shell.shell_pid = shell_pid;
@@ -332,7 +340,7 @@ impl Shell<'_> {
             .insert(String::new(), Box::new(child), JobState::Running);
     }
     pub(super) fn warn_jobs(&mut self, fds: &Descriptors) -> Result<bool> {
-        if self.checked_jobs
+        if self.job_warning_delay > 0
             || !self.options.contains("interactive")
             || !self.options.contains("checkjobs")
         {
@@ -344,8 +352,8 @@ impl Shell<'_> {
                 JobState::Running if self.options.contains("checkrunningjobs") => "running",
                 _ => continue,
             };
-            writeln!(platform::file(fds, 2)?, "zrsh: you have {what} jobs.")?;
-            self.checked_jobs = true;
+            writeln!(platform::file(fds, 2)?, "zsh: you have {what} jobs.")?;
+            self.job_warning_delay = 2;
             return Ok(true);
         }
         Ok(false)
@@ -434,18 +442,35 @@ impl Shell<'_> {
     pub(super) fn spawn_worker(
         &self,
         source: &[u8],
+        child_fds: Descriptors,
+        launch: platform::Launch<'_>,
+    ) -> Result<platform::Child> {
+        self.spawn_stage(source, child_fds, launch, None)
+    }
+
+    fn spawn_stage(
+        &self,
+        source: &[u8],
         mut child_fds: Descriptors,
         launch: platform::Launch<'_>,
+        pipeline_result: Option<&Arc<std::fs::File>>,
     ) -> Result<platform::Child> {
         let exe = self
             .worker
             .as_ref()
             .ok_or_else(|| Fault::error("no zrsh worker executable configured"))?;
         let mut file = tempfile::tempfile()?;
-        file.write_all(&[match launch {
-            platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
-            _ => 0,
-        }])?;
+        if let Some(result) = pipeline_result {
+            let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+            child_fds.insert(fd, Some(result.clone()));
+            file.write_all(&[3])?;
+            file.write_all(&fd.to_le_bytes())?;
+        } else {
+            file.write_all(&[match launch {
+                platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
+                _ => 0,
+            }])?;
+        }
         for n in [self.shell_pid, self.last_pid, self.last as u32] {
             file.write_all(&n.to_le_bytes())?;
         }
@@ -545,7 +570,7 @@ impl Shell<'_> {
             self.jobs = Table::default();
             self.inherited_jobs = false;
         }
-        self.checked_jobs = false;
+        self.job_warning_delay = 0;
         let id = self
             .jobs
             .insert(item.source.into(), child, JobState::Running);
@@ -560,11 +585,23 @@ impl Shell<'_> {
         &mut self,
         child: platform::Child,
         text: &str,
+        trap_fds: Option<&Descriptors>,
     ) -> io::Result<i32> {
         if !self.monitor_foreground() {
-            return child.wait();
+            let Some(fds) = trap_fds else {
+                return child.wait();
+            };
+            loop {
+                if let Some(JobState::Done(code)) = child.event(false)? {
+                    return Ok(code);
+                }
+                if signals::pending() {
+                    self.pending_signals(fds);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
         }
-        self.foreground(child, text, |_, state| match state {
+        self.foreground(child, text, trap_fds, |_, state| match state {
             JobState::Done(code) => code,
             JobState::Stopped(sig) => 128 + sig,
             JobState::Running => unreachable!(),
@@ -574,6 +611,7 @@ impl Shell<'_> {
         &mut self,
         child: C,
         text: &str,
+        trap_fds: Option<&Descriptors>,
         result: impl FnOnce(&C, JobState) -> T,
     ) -> io::Result<T> {
         let mut tty = None;
@@ -583,9 +621,15 @@ impl Shell<'_> {
             child.signal(18)?;
             loop {
                 if let Some(state @ (JobState::Done(_) | JobState::Stopped(_))) =
-                    child.event(true)?
+                    child.event(trap_fds.is_none())?
                 {
                     return Ok(state);
+                }
+                if let Some(fds) = trap_fds {
+                    if signals::pending() {
+                        self.pending_signals(fds);
+                    }
+                    thread::sleep(Duration::from_millis(5));
                 }
             }
         })();
@@ -662,6 +706,9 @@ impl Shell<'_> {
             };
             platform::set_title(s)?;
             return Ok(0);
+        }
+        if name == "jobs" {
+            self.job_warning_delay = 2;
         }
         let ids = if !args.is_empty() {
             let mut ids = vec![];
@@ -965,10 +1012,12 @@ mod tests {
         }
         assert!(shell.warn_jobs(fds).unwrap());
         assert!(!shell.warn_jobs(fds).unwrap());
+        shell.job_warning_delay = 0;
         assert_eq!(
             shell.job_builtin("jobs", &[b"-s".to_vec()], fds).unwrap(),
             0
         );
+        assert!(!shell.warn_jobs(fds).unwrap());
         let mut output = String::new();
         let mut file = platform::file(fds, 1).unwrap();
         file.rewind().unwrap();

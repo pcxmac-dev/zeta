@@ -6,6 +6,10 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 static PENDING: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn pending() -> bool {
+    PENDING.load(Ordering::Relaxed) != 0
+}
+
 pub(crate) fn queue(sig: i32) {
     if (1..32).contains(&sig) {
         PENDING.fetch_or(1 << sig, Ordering::Relaxed);
@@ -197,6 +201,9 @@ impl Shell<'_> {
         let mut caught = None;
         for (n, &sig) in NAMES.iter().enumerate().skip(1) {
             if bits & (1 << n) == 0 {
+                continue;
+            }
+            if self.traps.get(sig).is_some_and(Vec::is_empty) {
                 continue;
             }
             if self.dispatch_trap(sig, fds) {

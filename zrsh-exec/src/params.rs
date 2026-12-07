@@ -61,6 +61,7 @@ pub(crate) struct Parameter {
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
     pub hide_special: bool,
+    pub reference_depth: Option<usize>,
 }
 
 fn integer_text(value: i64, base: u32) -> String {
@@ -109,7 +110,63 @@ pub(crate) fn identifier(name: &str) -> bool {
 }
 
 impl Shell<'_> {
+    // A local declared after the reference can hide its referent. The saved
+    // binding in the first intervening scope is the one visible to the alias.
+    pub(super) fn with_reference<T>(
+        &mut self,
+        name: &str,
+        operation: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        let mut name = name.to_owned();
+        let mut depth = self.scopes.len();
+        let mut seen = HashSet::new();
+        loop {
+            let slot = (depth..self.scopes.len()).find(|&i| self.scopes[i].contains_key(&name));
+            let p = match slot {
+                Some(i) => self.scopes[i][&name].parameter.as_ref(),
+                None => self.variables.get(&name),
+            };
+            if let Some((level, target)) =
+                p.and_then(|p| Some((p.reference_depth?, p.data.clone().scalar())))
+                && !target.is_empty()
+            {
+                if !seen.insert((name, slot)) {
+                    return Err(Fault::error("invalid self reference"));
+                }
+                name = String::from_utf8(target)
+                    .map_err(|_| Fault::error("invalid named reference"))?;
+                depth = level.min(self.scopes.len());
+                continue;
+            }
+            let Some(i) = slot else {
+                return operation(self, &name);
+            };
+            let active = self.snapshot(&name);
+            let saved = self.scopes[i][&name].clone();
+            self.restore(HashMap::from([(name.clone(), saved)]));
+            let result = operation(self, &name);
+            let updated = self.snapshot(&name);
+            self.scopes[i].insert(name.clone(), updated);
+            self.restore(HashMap::from([(name, active)]));
+            return result;
+        }
+    }
+
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
+        if self
+            .variables
+            .get(name)
+            .is_some_and(|p| p.reference_depth.is_some())
+        {
+            return self
+                .with_reference(name, |s, n| Ok(s.get_direct(n)))
+                .ok()
+                .flatten();
+        }
+        self.get_direct(name)
+    }
+
+    fn get_direct(&mut self, name: &str) -> Option<Data> {
         if let Some(editor) = &self.editor
             && !self.variables.get(name).is_some_and(|p| p.hide_special)
         {
@@ -361,6 +418,54 @@ impl Shell<'_> {
     }
 
     pub fn assign(
+        &mut self,
+        target: &str,
+        data: Data,
+        append: bool,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let base = target.split('[').next().unwrap();
+        if self
+            .variables
+            .get(base)
+            .is_some_and(|p| p.reference_depth.is_some())
+        {
+            return self.with_reference(base, |s, n| {
+                if s.variables
+                    .get(n)
+                    .is_some_and(|p| p.reference_depth.is_some())
+                {
+                    return s.set_reference(n, data, s.current(n));
+                }
+                s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
+            });
+        }
+        self.assign_direct(target, data, append, fds)
+    }
+
+    pub(super) fn set_reference(
+        &mut self,
+        name: &str,
+        value: Data,
+        mut p: Parameter,
+    ) -> Result<()> {
+        let Data::Scalar(target) = &value else {
+            return Err(Fault::error("invalid named reference"));
+        };
+        if !target.is_empty() && !std::str::from_utf8(target).is_ok_and(identifier) {
+            return Err(Fault::error("invalid named reference"));
+        }
+        p.data = value;
+        let saved = self.snapshot(name);
+        self.store_param(name, p)?;
+        if let Err(e) = self.with_reference(name, |_, _| Ok(())) {
+            self.restore(HashMap::from([(name.into(), saved)]));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn assign_direct(
         &mut self,
         target: &str,
         mut data: Data,
@@ -823,6 +928,9 @@ impl Parameter {
             Data::Array(_) => flags.push('a'),
             Data::Association(_) => flags.push('A'),
             _ => {}
+        }
+        if self.reference_depth.is_some() {
+            flags.push('n');
         }
         if self.readonly {
             flags.push('r');

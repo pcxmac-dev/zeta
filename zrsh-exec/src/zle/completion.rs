@@ -90,6 +90,209 @@ impl super::Editor {
         }
     }
 }
+#[derive(Default)]
+struct Matchers {
+    // The first matching rule determines which spelling is inserted.
+    pairs: Vec<(char, char, bool)>,
+    anchors: Vec<(pattern::Pattern, bool)>,
+    skip_left: bool,
+    empty_matches: Vec<(char, bool)>,
+    leading: Vec<(pattern::Pattern, bool)>,
+}
+
+fn letters(raw: &str) -> Option<Vec<char>> {
+    let mut chars = raw.chars().peekable();
+    let mut out = Vec::new();
+    while let Some(c) = chars.next() {
+        if chars.peek() == Some(&'-') {
+            chars.next();
+            let last = chars.next()?;
+            if last < c || last as u32 - c as u32 > 1024 {
+                return None;
+            }
+            out.extend(c..=last);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+impl Matchers {
+    fn add(&mut self, shell: &Shell<'_>, spec: &str) -> Result<()> {
+        let invalid = || Fault::error(format!("unsupported match specification: {spec}"));
+        let Some((kind, patterns)) = spec.split_once(':') else {
+            return Err(invalid());
+        };
+        if !matches!(
+            kind,
+            "m" | "M" | "r" | "R" | "l" | "L" | "b" | "B" | "e" | "E"
+        ) {
+            let c = kind.chars().next().unwrap_or(':');
+            return Err(Fault::error(format!(
+                "unknown match specification character `{c}'"
+            )));
+        }
+        if patterns.is_empty() {
+            return Err(Fault::error("missing patterns"));
+        }
+        if patterns
+            .split('=')
+            .any(|p| p.starts_with('{') && !p.ends_with('}'))
+        {
+            return Err(Fault::error("unterminated character class"));
+        }
+        if !patterns.contains('=') {
+            return Err(Fault::error("missing word pattern"));
+        }
+        if let Some(rule) = spec.strip_prefix("m:").or_else(|| spec.strip_prefix("M:")) {
+            let (left, right) = rule.split_once('=').ok_or_else(invalid)?;
+            if right.is_empty() && left.chars().count() == 1 {
+                self.empty_matches
+                    .push((left.chars().next().unwrap(), kind == "M"));
+                return Ok(());
+            }
+            let chars = |s: &str| {
+                let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+                letters(inner)
+            };
+            let (a, b) = if left.starts_with('{') || right.starts_with('{') {
+                (
+                    chars(left).ok_or_else(invalid)?,
+                    chars(right).ok_or_else(invalid)?,
+                )
+            } else {
+                if left.chars().count() != 1 || right.chars().count() != 1 {
+                    return Err(invalid());
+                }
+                (left.chars().collect(), right.chars().collect())
+            };
+            if a.len() != b.len() || a.is_empty() {
+                return Err(invalid());
+            }
+            self.pairs.extend(
+                a.into_iter()
+                    .zip(b)
+                    .map(|(l, r)| (l, r, spec.starts_with('M'))),
+            );
+        } else if matches!(kind, "l" | "L") && patterns.starts_with('|') && patterns.ends_with('=')
+        {
+            self.leading.push((
+                shell.compile_pattern(&patterns.as_bytes()[1..patterns.len() - 1])?,
+                kind == "L",
+            ));
+        } else if spec == "l:|=*" {
+            self.skip_left = true;
+        } else if let Some((pat, stars)) = spec.strip_prefix("r:|").and_then(|s| s.rsplit_once('='))
+        {
+            if !matches!(stars, "*" | "**") {
+                return Err(invalid());
+            }
+            if !pat.is_empty() {
+                self.anchors
+                    .push((shell.compile_pattern(pat.as_bytes())?, stars == "**"));
+            }
+        } else {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn spelling(&self, line: char, word: char) -> Option<char> {
+        if line == word {
+            return Some(word);
+        }
+        self.pairs
+            .iter()
+            .find(|&&(l, r, _)| l == line && r == word)
+            .map(|&(_, _, keep)| if keep { line } else { word })
+    }
+
+    fn complete(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
+        if let Some(result) = self.complete_body(prefix, suffix, word) {
+            return Some(result);
+        }
+        for (pattern, keep) in &self.leading {
+            for (i, c) in prefix.char_indices().rev() {
+                let (start, rest) = prefix.split_at(i + c.len_utf8());
+                if pattern.matches(start.as_bytes())
+                    && let Some(value) = self.complete_body(rest, suffix, word)
+                {
+                    return Some(if *keep {
+                        format!("{start}{value}")
+                    } else {
+                        value
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn complete_body(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
+        let mut rest = word;
+        let mut result = String::new();
+        for (index, line) in prefix.chars().enumerate() {
+            let mut found = None;
+            for (i, c) in rest.char_indices() {
+                if let Some(spelling) = self.spelling(line, c) {
+                    found = Some((i, c, spelling));
+                    break;
+                }
+                let accepts = |p: &pattern::Pattern, c: char| {
+                    p.matches(c.encode_utf8(&mut [0; 4]).as_bytes())
+                };
+                if !(index == 0 && self.skip_left
+                    || self
+                        .anchors
+                        .iter()
+                        .any(|(p, many)| accepts(p, line) && (*many || !accepts(p, c))))
+                {
+                    break;
+                }
+            }
+            if found.is_none()
+                && let Some((_, keep)) = self.empty_matches.iter().find(|(c, _)| *c == line)
+            {
+                if *keep {
+                    result.push(line);
+                }
+                continue;
+            }
+            let (i, c, spelling) = found?;
+            result.push_str(&rest[..i]);
+            result.push(spelling);
+            rest = &rest[i + c.len_utf8()..];
+        }
+        let mut ending = Vec::new();
+        for line in suffix.chars().rev() {
+            let c = rest.chars().next_back()?;
+            ending.push(self.spelling(line, c)?);
+            rest = &rest[..rest.len() - c.len_utf8()];
+        }
+        result.push_str(rest);
+        result.extend(ending.into_iter().rev());
+        Some(result)
+    }
+}
+
+fn common_prefix(words: &[String]) -> &str {
+    let Some((first, rest)) = words.split_first() else {
+        return "";
+    };
+    let mut common = first.as_str();
+    for word in rest {
+        let len = common
+            .chars()
+            .zip(word.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        common = &common[..len];
+    }
+    common
+}
+
 struct Context {
     words: Vec<String>,
     current: usize,
@@ -476,16 +679,7 @@ impl Shell<'_> {
         let word = if unique || cycling {
             matches[index].clone()
         } else {
-            let mut common = matches[0].clone();
-            for w in &matches[1..] {
-                let len = common
-                    .chars()
-                    .zip(w.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(c, _)| c.len_utf8())
-                    .sum();
-                common.truncate(len);
-            }
+            let common = common_prefix(&matches).to_owned();
             if common.len() <= ctx.prefix.len() {
                 editor.message = matches.join("  ");
                 return Ok(0);
@@ -665,9 +859,9 @@ impl Shell<'_> {
         let mut arrays = false;
         let mut keys = false;
         let mut prequoted = false;
+        let mut explanation = None;
         let mut matching = true;
-        let mut fold = false;
-        let mut anchors = Vec::new();
+        let mut matchers = Matchers::default();
         let mut match_prefix = String::new();
         let mut match_suffix = String::new();
         let mut before = self.setting("IPREFIX", "");
@@ -704,22 +898,10 @@ impl Shell<'_> {
                         match f {
                             b'M' => {
                                 for spec in s.split_ascii_whitespace() {
-                                    if matches!(
-                                        spec,
-                                        "m:{a-z}={A-Z}" | "m:{a-zA-Z}={A-Za-z}" | "m:{A-Z}={a-z}"
-                                    ) {
-                                        fold = true;
-                                    } else if let Some(pat) =
-                                        spec.strip_prefix("r:|").and_then(|s| s.strip_suffix("=*"))
-                                    {
-                                        if !pat.is_empty() {
-                                            anchors.push(self.compile_pattern(pat.as_bytes())?);
-                                        }
-                                    } else {
-                                        return Err(Fault::error(format!(
-                                            "unsupported match specification: {spec}"
-                                        )));
-                                    }
+                                    matchers.add(self, spec).map_err(|e| Fault {
+                                        builtin: Some("compadd"),
+                                        ..e
+                                    })?;
                                 }
                             }
                             b'p' => {
@@ -733,6 +915,7 @@ impl Shell<'_> {
                             b'P' | b'i' => before.push_str(&s),
                             b'S' | b'I' => after.insert_str(0, &s),
                             b'A' | b'O' | b'D' => output = Some(s.into_owned()),
+                            b'x' | b'X' => explanation = Some((s.into_owned(), f == b'x')),
                             _ => {}
                         }
                     }
@@ -754,10 +937,6 @@ impl Shell<'_> {
                 values.push(v.clone());
             }
         }
-        if fold {
-            prefix = prefix.to_lowercase();
-            suffix = suffix.to_lowercase();
-        }
         let mut added = vec![];
         for v in values {
             let word = String::from_utf8_lossy(&v);
@@ -766,36 +945,38 @@ impl Shell<'_> {
             } else {
                 word
             };
-            let mut compare = format!("{match_prefix}{word}{match_suffix}");
-            if fold {
-                compare = compare.to_lowercase();
-            }
-            let mut rest = compare.as_str();
-            let anchored = |c: char| {
-                let mut bytes = [0; 4];
-                anchors
-                    .iter()
-                    .any(|p| p.matches(c.encode_utf8(&mut bytes).as_bytes()))
-            };
-            let prefix_matches = prefix.chars().all(|typed| {
-                if let Some(tail) = rest.strip_prefix(typed) {
-                    rest = tail;
-                    return true;
-                }
-                if anchored(typed)
-                    && let Some((i, c)) = rest.char_indices().find(|(_, c)| anchored(*c))
-                    && c == typed
-                {
-                    rest = &rest[i + c.len_utf8()..];
-                    return true;
-                }
-                false
-            });
-            if !matching || prefix_matches && rest.ends_with(&suffix) {
+            if !matching {
                 added.push(format!("{before}{word}{after}"));
+            } else if let Some(rendered) = matchers.complete(
+                &prefix,
+                &suffix,
+                &format!("{match_prefix}{word}{match_suffix}"),
+            ) {
+                let start = match_prefix.chars().count();
+                let core: String = rendered
+                    .chars()
+                    .skip(start)
+                    .take(
+                        rendered
+                            .chars()
+                            .count()
+                            .saturating_sub(start + match_suffix.chars().count()),
+                    )
+                    .collect();
+                added.push(format!("{before}{core}{after}"));
             }
         }
         let status = i32::from(added.is_empty());
+        if output.is_none()
+            && let Some((text, always)) = explanation
+            && (always || added.len() > 1)
+        {
+            let message = &mut self.editor.as_mut().unwrap().message;
+            if !message.is_empty() && !message.ends_with('\n') {
+                message.push('\n');
+            }
+            message.push_str(&text);
+        }
         if let Some(p) = output {
             self.assign(
                 &p,
@@ -804,9 +985,19 @@ impl Shell<'_> {
                 fds,
             )?;
         } else {
-            let m = self.editor.as_mut().unwrap().matches.as_mut().unwrap();
+            let editor = self.editor.as_mut().unwrap();
+            let m = editor.matches.as_mut().unwrap();
             m.extend(added);
             let n = m.len().to_string();
+            if !m.is_empty() {
+                let pos = Context::new(&editor.line).range.start + common_prefix(m).chars().count();
+                self.assign(
+                    "compstate[insert_positions]",
+                    Data::Scalar(pos.to_string().into_bytes()),
+                    false,
+                    fds,
+                )?;
+            }
             self.assign(
                 "compstate[nmatches]",
                 Data::Scalar(n.into_bytes()),

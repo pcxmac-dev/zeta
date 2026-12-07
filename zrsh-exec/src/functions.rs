@@ -288,7 +288,7 @@ impl Shell<'_> {
             self.options
                 .retain(|v| matches!(v.as_str(), "interactive" | "norcs" | "zle"));
             self.options.extend(
-                ["aliases", "appendhistory", "banghist"]
+                ["aliases", "appendhistory", "banghist", "clobber"]
                     .into_iter()
                     .map(str::to_owned),
             );

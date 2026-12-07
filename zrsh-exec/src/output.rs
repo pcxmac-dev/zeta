@@ -193,6 +193,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let mut fd = 1;
+        let mut coprocess = None;
         let mut mode = vec![];
         let mut fmt = None;
         let mut sort = false;
@@ -236,6 +237,7 @@ impl Shell<'_> {
                     match flag {
                         b'n' | b'l' | b'r' => mode.push(flag),
                         b'R' => mode.push(b'r'),
+                        b'p' => coprocess = Some(self.coprocess_fd(true)?),
                         b'N' => nul = true,
                         b's' => history = true,
                         b'z' => editor_stack = true,
@@ -247,6 +249,7 @@ impl Shell<'_> {
                         b'i' => insensitive = true,
                         b'D' => abbreviate = true,
                         b'u' => {
+                            coprocess = None;
                             let remaining = &flags[i + 1..];
                             let digits = if !remaining.is_empty() {
                                 remaining
@@ -338,7 +341,10 @@ impl Shell<'_> {
             let result = self.printf(fmt, &values, fds, &mut bytes);
             if let Err(e) = result {
                 if destination.is_none() {
-                    platform::file(fds, fd)?.write_all(&bytes)?;
+                    coprocess
+                        .as_deref()
+                        .map_or_else(|| platform::file(fds, fd), Ok)?
+                        .write_all(&bytes)?;
                 }
                 return Err(e);
             }
@@ -385,7 +391,10 @@ impl Shell<'_> {
             } else if let Some(key) = destination {
                 self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
             }
-        } else if let Ok(mut out) = platform::file(fds, fd) {
+        } else if let Ok(mut out) = coprocess
+            .as_deref()
+            .map_or_else(|| platform::file(fds, fd), Ok)
+        {
             out.write_all(&bytes)?;
         }
         Ok(0)

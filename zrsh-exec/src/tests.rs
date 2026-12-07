@@ -32,6 +32,196 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn named_references_follow_the_declaring_scope() {
+    expect(
+        "v=outer; f() { local v=inner; local -nu ref=v; ref+=x; print $ref $v }; f; typeset -n a=v; typeset -n b=a; b+=y; print $v",
+        0,
+        "outerx inner\nouterxy\n",
+    );
+    expect(
+        "typeset -n item=words; item=(one two); item[2]=end; print $words",
+        0,
+        "one end\n",
+    );
+    let (_, _, err) = eval("typeset -n a=b; typeset -n b=a");
+    assert!(err.contains("self reference"));
+}
+
+#[test]
+fn match_lengths_and_clobber_overrides() {
+    expect(
+        "s=abcde; print ${(N)s#ab*} ${(N)s##ab*} ${(N)s%*de} ${(N)s%zz}",
+        0,
+        "2 5 2 0\n",
+    );
+    let (s, out, err) = eval(
+        "setopt NO_CLOBBER; print one >f; print bad >f; read v <f; print $v; print two >|f; read v <f; print $v; print three >!f; read v <f; print $v",
+    );
+    assert_eq!(s.last, 0);
+    assert_eq!(out, "one\ntwo\nthree\n");
+    assert!(err.contains("file exists: f"), "{err}");
+}
+
+#[test]
+fn unset_and_keyed_assignment_through_named_references() {
+    expect(
+        "typeset -A h; typeset -n r=h; r=([tag]=blue); print $h[tag]; unset 'r[tag]'; print ${#h}; r=([tag]=green); unset -n r; print $h[tag]",
+        0,
+        "blue\n0\ngreen\n",
+    );
+    expect(
+        "v=outer; f() { local v=inner; local -nu r=v; unset r; print $v }; f; print ${v:-gone}",
+        0,
+        "inner\ngone\n",
+    );
+}
+
+#[test]
+fn read_timeout_trap_and_coprocess_channels() {
+    let dir = tempdir().unwrap();
+    let (input, mut sender) = platform::pipe().unwrap();
+    let (mut receiver, output) = platform::pipe().unwrap();
+    let fds: Descriptors = (0..3)
+        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    let mut s = Interactive::with_io(dir.path().into(), fds, false).unwrap();
+    let fds = s.fds.clone();
+    s.shell.coprocess = Some([Arc::new(input), Arc::new(output)]);
+    assert_eq!(
+        s.shell
+            .builtin(b"read", &[b"-pt0".to_vec()], &fds)
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    s.shell.host = Some(Default::default());
+    s.shell.traps.insert("TERM".into(), b"handled=yes".to_vec());
+    sender.write_all(b"answer\n").unwrap();
+    signals::queue(15);
+    let code = s
+        .shell
+        .builtin(b"read", &[b"-p".to_vec(), b"reply".to_vec()], &fds)
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(s.shell.get("handled").unwrap().scalar(), b"yes");
+    assert_eq!(s.shell.get("reply").unwrap().scalar(), b"answer");
+    s.shell
+        .builtin(b"print", &[b"-p".to_vec(), b"done".to_vec()], &fds)
+        .unwrap()
+        .unwrap();
+    let mut check = [0; 5];
+    receiver.read_exact(&mut check).unwrap();
+    assert_eq!(&check, b"done\n");
+}
+
+#[test]
+fn compound_foreground_tails_only_copy_back_supported_state() {
+    let dir = tempdir().unwrap();
+    let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    s.shell.worker = Some("zrsh".into());
+    s.shell
+        .evaluate(
+            b"consume() { read value; echo \"$value\"; }; recurse() { recurse; };",
+            "test",
+            &s.fds,
+            None,
+        )
+        .unwrap();
+    for (code, supported) in [
+        ("cat | { read v; print -- \"$v\"; }", true),
+        ("cat | while read -r line; do echo \"$line\"; done", true),
+        ("cat | { read v; answer=$v; grep x; }", true),
+        ("cat | { read v; cd elsewhere; }", false),
+        ("cat | { print -v changed word; }", false),
+        ("cat | ( cd elsewhere )", true),
+        ("cat | consume", true),
+        ("cat | recurse", false),
+    ] {
+        let script = zrsh_parse::parse(code).unwrap();
+        assert_eq!(
+            s.shell
+                .group_tail(script.list[0].first.commands.last().unwrap()),
+            supported,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn pipeline_assignments_survive_the_worker_boundary() {
+    let dir = tempdir().unwrap();
+    let fds = (0..3)
+        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    let mut parent = Interactive::with_io(dir.path().into(), fds, false).unwrap();
+    let mut worker = parent.shell.clone();
+    let mut packet = tempfile().unwrap();
+    packet.write_all(&[1]).unwrap();
+    let packet = Arc::new(packet);
+    worker.pipeline_result = Some(packet.clone());
+    worker
+        .evaluate(
+            b"value=one; read -A list <<< 'x y'; ( value=private ); final=$value",
+            "test",
+            &parent.fds,
+            None,
+        )
+        .unwrap();
+    packet.as_ref().write_all(&80u32.to_le_bytes()).unwrap();
+    packet.as_ref().write_all(b"partial").unwrap();
+    parent
+        .shell
+        .restore_pipeline_result(&packet, &parent.fds)
+        .unwrap();
+    assert_eq!(parent.shell.get("value").unwrap().scalar(), b"one");
+    assert_eq!(parent.shell.get("list").unwrap().fields(), [b"x", b"y"]);
+    assert_eq!(parent.shell.get("final").unwrap().scalar(), b"one");
+}
+
+#[test]
+fn times_reports_both_pairs_of_cpu_times() {
+    let (status, out, err) = eval("times");
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let rows = out
+        .lines()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.len(), 2);
+        for time in row {
+            let (mins, seconds) = time.strip_suffix('s').unwrap().split_once('m').unwrap();
+            assert!(mins.parse::<u64>().is_ok() && seconds.parse::<f64>().is_ok());
+        }
+    }
+}
+
+#[test]
+fn timefmt_reports_peak_resident_memory_for_the_shell() {
+    let (status, _, err) = eval("TIMEFMT='%J %M'; time");
+    assert_eq!(status.last, 0);
+    let peak = err.lines().next().unwrap().strip_prefix("shell ").unwrap();
+    assert!(peak.parse::<u64>().unwrap() > 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_limits_remain_local_to_the_shell_scope() {
+    let hard = platform::get_limit(libc::RLIMIT_NOFILE).unwrap()[1];
+    let (status, out, err) = eval(
+        "ulimit -n 8; (ulimit -Sn 4; ulimit -Sn); ulimit -Sn; ulimit -Hn; limit descriptors; limit -s; unlimit descriptors; ulimit -Sn",
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let hard = if hard == libc::RLIM_INFINITY {
+        "unlimited".into()
+    } else {
+        hard.to_string()
+    };
+    assert_eq!(out, format!("4\n8\n{hard}\ndescriptors     8\n{hard}\n"));
+}
+
+#[test]
 fn named_fds_and_dump_substitutions() {
     expect(
         r#"a=(suggest accept); b=(.\* _\* ${a/#/autosuggest-}); w=(autosuggest-suggest self-insert _helper .builtin); print -l -- ${w:#${(j:|:)~b}}; print ${a/%/!}"#,

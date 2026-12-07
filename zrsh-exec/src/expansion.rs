@@ -718,7 +718,7 @@ impl Shell<'_> {
                     } else {
                         split = Some(sep);
                     }
-                } else if "AULfFkv@qQPoit%OnMzVu~pa".contains(c)
+                } else if "AULfFkv@qQPoit%OnMNzVu~pae".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -892,22 +892,37 @@ impl Shell<'_> {
                     .filter(|v| values.contains(v) == rest.starts_with(":*"))
                     .collect(),
             );
-        } else if let Some(raw) = rest.strip_prefix(":s").filter(|r| r.len() > 1) {
-            let delim = raw.chars().next().unwrap();
-            let mut parts = raw[delim.len_utf8()..].split(delim);
-            let from = parts.next().unwrap_or("");
-            let to = parts
-                .next()
-                .ok_or_else(|| Fault::error("invalid substitution modifier"))?;
-            let from = self.scalar(from, fds)?;
-            let to = self.scalar(to, fds)?;
+        } else if rest.starts_with(":gs") || rest.starts_with(":s") && rest.len() > 2 {
+            let mut modifiers = rest;
             let array = matches!(data, Data::Array(_));
             let mut fields = data.fields();
-            for value in &mut fields {
-                if !from.is_empty()
-                    && let Some(start) = value.windows(from.len()).position(|v| v == from)
-                {
-                    value.splice(start..start + from.len(), to.iter().copied());
+            while !modifiers.is_empty() {
+                let global = modifiers.starts_with(":gs");
+                let raw = modifiers
+                    .strip_prefix(if global { ":gs" } else { ":s" })
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Fault::error("unrecognized modifier"))?;
+                let delim = raw.chars().next().unwrap();
+                let mut parts = raw[delim.len_utf8()..].splitn(3, delim);
+                let from = parts.next().unwrap_or("");
+                let to = parts
+                    .next()
+                    .ok_or_else(|| Fault::error("invalid substitution modifier"))?;
+                let from = self.scalar(from, fds)?;
+                let to = self.scalar(to, fds)?;
+                modifiers = parts.next().unwrap_or("");
+                for value in &mut fields {
+                    let mut pos = 0;
+                    while !from.is_empty()
+                        && let Some(at) = value[pos..].windows(from.len()).position(|v| v == from)
+                    {
+                        let at = pos + at;
+                        value.splice(at..at + from.len(), to.iter().copied());
+                        if !global {
+                            break;
+                        }
+                        pos = at + to.len();
+                    }
                 }
             }
             data = if array {
@@ -1125,7 +1140,10 @@ impl Shell<'_> {
                     } else {
                         pattern::End::Shortest
                     };
-                    if let Some(end) = self.match_at(&pat, &subject, 0, end, fds)? {
+                    let matched = self.match_at(&pat, &subject, 0, end, fds)?;
+                    if flags.contains('N') {
+                        *value = matched.unwrap_or(0).to_string().into_bytes();
+                    } else if let Some(end) = matched {
                         *value = subject
                             .slice(if flags.contains('M') {
                                 0..end
@@ -1135,15 +1153,30 @@ impl Shell<'_> {
                             .to_vec();
                     }
                 } else {
+                    let mut matched = None;
                     for step in 0..=count {
                         let start = if longest { step } else { count - step };
                         if self
                             .match_at(&pat, &subject, start, pattern::End::Full, fds)?
                             .is_some()
                         {
-                            value.truncate(subject.slice(0..start).len());
+                            matched = Some(start);
                             break;
                         }
+                    }
+                    if flags.contains('N') {
+                        *value = matched
+                            .map_or(0, |start| count - start)
+                            .to_string()
+                            .into_bytes();
+                    } else if let Some(start) = matched {
+                        *value = subject
+                            .slice(if flags.contains('M') {
+                                start..count
+                            } else {
+                                0..start
+                            })
+                            .to_vec();
                     }
                 }
             }
@@ -1259,6 +1292,9 @@ impl Shell<'_> {
                     .replace("%N", self.name)
                     .replace("%x", self.name)
                     .into_bytes();
+            }
+            if flags.contains('e') {
+                *field = self.scalar(&String::from_utf8_lossy(field), fds)?;
             }
             if flags.contains('U') {
                 *field = String::from_utf8_lossy(field).to_uppercase().into_bytes();

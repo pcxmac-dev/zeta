@@ -41,6 +41,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "continue",
     "getopts",
     "trap",
+    "times",
     "jobs",
     "wait",
     "fg",
@@ -162,6 +163,50 @@ impl Shell<'_> {
             append,
         })
     }
+    fn unset_parameter(
+        &mut self,
+        name: &str,
+        index: Option<&str>,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let mut p = self.current(name);
+        if p.readonly {
+            return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        if let Some(index) = index {
+            match &mut p.data {
+                Data::Association(map) => {
+                    map.remove(&self.scalar(index, fds)?);
+                }
+                Data::Array(values) => {
+                    let i = self.math(index)?.integer();
+                    let i = if i < 0 {
+                        values.len() as i64 + i
+                    } else {
+                        i - 1
+                    };
+                    if let Ok(i) = usize::try_from(i)
+                        && i < values.len()
+                    {
+                        values.remove(i);
+                    }
+                }
+                _ => {}
+            }
+            self.store_param(name, p)?;
+        } else {
+            if name == "OLDPWD" {
+                self.old_cwd = None;
+            }
+            if name == "argv" {
+                self.positional.clear();
+            }
+            self.variables.remove(name);
+            self.environment.remove(name);
+        }
+        Ok(())
+    }
+
     fn initialize(
         &mut self,
         name: &str,
@@ -170,9 +215,19 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<()> {
         let items = match data {
+            Initializer::Value(data) if !append => return self.pipeline_assign(name, data, fds),
             Initializer::Value(data) => return self.assign(name, data, append, fds),
             Initializer::Indexed(items) => items,
         };
+        self.with_reference(name, |s, n| s.initialize_indexed(n, items, append))
+    }
+
+    fn initialize_indexed(
+        &mut self,
+        name: &str,
+        items: Vec<ArrayItem>,
+        append: bool,
+    ) -> Result<()> {
         let mut p = self.current(name);
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
@@ -393,7 +448,7 @@ impl Shell<'_> {
                             .min(1000);
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfmhHUT-".contains(f) {
+                        if !"aAixrFgEulpfmhHUTn-".contains(f) {
                             return Err(Fault::error(format!("{kind}: bad option: {f}")));
                         }
                     }
@@ -463,6 +518,7 @@ impl Shell<'_> {
             for (name, p) in &self.variables {
                 if (!flags.contains('x') && kind != "export" || p.exported)
                     && (!flags.contains('r') && kind != "readonly" || p.readonly)
+                    && (!flags.contains('n') || p.reference_depth.is_some())
                 {
                     writeln!(
                         platform::file(fds, 1)?,
@@ -508,6 +564,24 @@ impl Shell<'_> {
             }
             if p.readonly && (value.is_some() || remove.contains('r')) {
                 return Err(Fault::error(format!("read-only variable: {name}")));
+            }
+            if flags.contains('n') {
+                if target != name || flags.chars().any(|c| !"nghHru".contains(c)) {
+                    return Err(Fault::error("invalid named reference"));
+                }
+                let depth = self.scopes.len();
+                p.reference_depth = Some(depth.saturating_sub(usize::from(flags.contains('u'))));
+                p.readonly |= flags.contains('r');
+                let data = match value {
+                    None => p.data.clone(),
+                    Some((Initializer::Value(v), false)) => v,
+                    _ => return Err(Fault::error("invalid named reference")),
+                };
+                self.set_reference(name, data, p)?;
+                continue;
+            }
+            if remove.contains('n') {
+                p.reference_depth = None;
             }
             if let Some((scalar, array, sep)) = &tie {
                 if name == array {
@@ -613,6 +687,30 @@ impl Shell<'_> {
             "jobs" | "wait" | "fg" | "bg" | "disown" | "kill" | "suspend" => {
                 self.job_builtin(name, args, fds)
             }
+            #[cfg(target_os = "linux")]
+            "ulimit" | "limit" | "unlimit" => {
+                self.resource_builtin(name, args, fds).map_err(|e| Fault {
+                    builtin: Some(match name {
+                        "ulimit" => "ulimit",
+                        "limit" => "limit",
+                        _ => "unlimit",
+                    }),
+                    ..e
+                })
+            }
+            "times" if args.is_empty() => {
+                let times = platform::cpu_times()?;
+                let clock = |seconds: f64| {
+                    let cs = (seconds * 100.0) as u64;
+                    format!("{}m{}.{:02}s", cs / 6000, cs / 100 % 60, cs % 100)
+                };
+                let mut out = platform::file(fds, 1)?;
+                for pair in times.as_chunks::<2>().0 {
+                    writeln!(out, "{} {}", clock(pair[0]), clock(pair[1]))?;
+                }
+                Ok(0)
+            }
+            "times" => Err(Fault::error("too many arguments")),
             "trap" => self.trap_builtin(args, fds),
             "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
             "enable" => Err(Fault::error("unsupported arguments")),
@@ -670,48 +768,29 @@ impl Shell<'_> {
             "read" => self.read(args, fds),
             "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
             "unset" => {
-                for arg in args {
-                    if arg == b"--" || arg == b"-v" {
-                        continue;
+                let mut indirect = true;
+                let mut args = args;
+                while let Some((flag, rest)) = args.split_first() {
+                    match flag.as_slice() {
+                        b"-n" => indirect = false,
+                        b"-v" => {}
+                        b"--" => {
+                            args = rest;
+                            break;
+                        }
+                        _ => break,
                     }
+                    args = rest;
+                }
+                for arg in args {
                     let n = String::from_utf8_lossy(arg);
                     let (name, index) = n
                         .split_once('[')
                         .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
-                    let mut p = self.current(name);
-                    if p.readonly {
-                        return Err(Fault::error(format!("read-only variable: {name}")));
-                    }
-                    if let Some(index) = index {
-                        match &mut p.data {
-                            Data::Association(map) => {
-                                map.remove(&self.scalar(index, fds)?);
-                            }
-                            Data::Array(values) => {
-                                let i = self.math(index)?.integer();
-                                let i = if i < 0 {
-                                    values.len() as i64 + i
-                                } else {
-                                    i - 1
-                                };
-                                if let Ok(i) = usize::try_from(i)
-                                    && i < values.len()
-                                {
-                                    values.remove(i);
-                                }
-                            }
-                            _ => {}
-                        }
-                        self.store_param(name, p)?;
+                    if indirect {
+                        self.with_reference(name, |s, n| s.unset_parameter(n, index, fds))?;
                     } else {
-                        if name == "OLDPWD" {
-                            self.old_cwd = None;
-                        }
-                        if name == "argv" {
-                            self.positional.clear();
-                        }
-                        self.variables.remove(name);
-                        self.environment.remove(name);
+                        self.unset_parameter(name, index, fds)?;
                     }
                 }
                 Ok(0)
@@ -1102,9 +1181,12 @@ impl Shell<'_> {
                 | "cprecedences"
                 | "octalzeroes"
                 | "localoptions"
+                | "localloops"
                 | "functionargzero"
                 | "allexport"
                 | "multios"
+                | "clobber"
+                | "clobberempty"
                 | "pipefail"
                 | "bsdecho"
                 | "norcs"
@@ -1295,6 +1377,48 @@ impl Shell<'_> {
         }
     }
 
+    // When monitored, a read stage shares the pipeline's process group. The
+    // foreground shell adopts assignments only if the job never stopped.
+    fn pipeline_assign(&mut self, name: &str, value: Data, fds: &Descriptors) -> Result<()> {
+        let Some(file) = self.pipeline_result.clone() else {
+            return self.assign(name, value, false, fds);
+        };
+        #[cfg(unix)]
+        {
+            let mut active = [0];
+            std::os::unix::fs::FileExt::read_exact_at(file.as_ref(), &mut active, 0)?;
+            if active == [0] {
+                self.pipeline_result = None;
+                return self.assign(name, value, false, fds);
+            }
+        }
+        self.assign(name, value.clone(), false, fds)?;
+        let mut file = file.as_ref();
+        let mut record = Vec::new();
+        let field = |record: &mut Vec<u8>, bytes: &[u8]| -> io::Result<()> {
+            let n = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+            record.extend(n.to_le_bytes());
+            record.extend(bytes);
+            Ok(())
+        };
+        field(&mut record, name.as_bytes())?;
+        let count = match &value {
+            Data::Array(v) => u32::try_from(v.len()).map_err(io::Error::other)?,
+            Data::Scalar(_) => u32::MAX,
+            Data::Association(_) => {
+                return Err(Fault::error("unexpected associative pipeline assignment"));
+            }
+        };
+        record.extend(count.to_le_bytes());
+        for bytes in value.fields() {
+            field(&mut record, &bytes)?;
+        }
+        let length = u32::try_from(record.len()).map_err(io::Error::other)?;
+        file.write_all(&length.to_le_bytes())?;
+        file.write_all(&record)?;
+        Ok(())
+    }
+
     fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut timeout = None;
         let (mut fd, mut delim, mut count) = (0, b'\n', None);
@@ -1313,6 +1437,7 @@ impl Shell<'_> {
                 match f {
                     b'r' => raw = true,
                     b'A' => array = true,
+                    b'p' => fd = -1,
                     b'E' => echo = true,
                     b'e' => {
                         echo = true;
@@ -1367,7 +1492,9 @@ impl Shell<'_> {
                             b'u' => {
                                 fd = String::from_utf8_lossy(val)
                                     .parse()
-                                    .map_err(|_| Fault::error("invalid descriptor"))?
+                                    .ok()
+                                    .filter(|&n| n >= 0)
+                                    .ok_or_else(|| Fault::error("invalid descriptor"))?
                             }
                             _ => {
                                 count = Some(
@@ -1390,21 +1517,46 @@ impl Shell<'_> {
         {
             platform::file(fds, 2)?.write_all(prompt)?;
         }
-        let mut input = platform::file(fds, fd)?;
-        if let Some(timeout) = timeout
-            && !platform::ready(input, timeout)?
-        {
-            return Ok(1);
-        }
+        let coprocess;
+        let mut input = if fd == -1 {
+            coprocess = self.coprocess_fd(false)?;
+            coprocess.as_ref()
+        } else {
+            platform::file(fds, fd)?
+        };
+        let started = std::time::Instant::now();
         let mut protected = vec![];
         let mut bytes = vec![];
         let mut ended = false;
         let mut escaped = false;
         while count.is_none_or(|n| bytes.len() < n) {
             let mut b = [0];
-            if input.read(&mut b)? == 0 {
-                ended = true;
-                break;
+            if self.host.is_some() || timeout.is_some() {
+                if signals::pending() {
+                    self.pending_signals(fds);
+                    if self.jump.is_some() {
+                        return Ok(self.last);
+                    }
+                }
+                // zsh's -t checks availability before consuming the first byte.
+                let remaining = timeout.map(|d| d.saturating_sub(started.elapsed()));
+                let quantum = std::time::Duration::from_millis(25);
+                match platform::ready(input, remaining.map_or(quantum, |d| d.min(quantum))) {
+                    Ok(true) => {}
+                    Ok(false) if timeout.is_some_and(|d| started.elapsed() >= d) => return Ok(1),
+                    Ok(false) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            match input.read(&mut b) {
+                Ok(0) => {
+                    ended = true;
+                    break;
+                }
+                Ok(_) => timeout = None,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
             }
             let c = b[0];
             if count.is_none() && !escaped && c == delim {
@@ -1456,10 +1608,9 @@ impl Shell<'_> {
                 }
             }
             if assign {
-                self.assign(
+                self.pipeline_assign(
                     &names[0],
                     Data::Array(parts.into_iter().map(|r| bytes[r].to_vec()).collect()),
-                    false,
                     fds,
                 )?;
             }
@@ -1489,7 +1640,7 @@ impl Shell<'_> {
                     writeln!(out)?;
                 }
                 if assign {
-                    self.assign(name, Data::Scalar(v), false, fds)?;
+                    self.pipeline_assign(name, Data::Scalar(v), fds)?;
                 }
             }
         }

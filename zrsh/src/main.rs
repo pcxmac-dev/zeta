@@ -155,6 +155,9 @@ fn run(
         };
         (1, format!("{prefix}: {}", err.message))
     })?;
+    if check {
+        zrsh_exec::check_noexec(&ast).map_err(|e| (1, format!("{name}: {e}")))?;
+    }
     if dump {
         writeln!(stdout, "{}", ast.dump()).map_err(io_error)?
     }
@@ -171,6 +174,14 @@ fn run(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|flag| flag == "--zrsh-limited-exec")
+    {
+        eprintln!("zrsh: {}", zrsh_exec::limited_exec(&args[1..]));
+        std::process::exit(126);
+    }
     if let [flag, fd] = args.as_slice()
         && flag == "--zrsh-worker"
     {

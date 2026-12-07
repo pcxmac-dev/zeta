@@ -323,6 +323,7 @@ impl Interactive {
         };
         nested.active_event = event;
         nested.list(&script.list, &self.fds);
+        nested.job_warning_delay = nested.job_warning_delay.saturating_sub(1);
         nested.finish_history_event();
         sh.state = nested.state;
         sh.update_descriptors(revision, &mut self.fds);

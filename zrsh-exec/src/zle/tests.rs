@@ -159,6 +159,35 @@ fn completion_edits_commands_files_parameters_and_cycles_menu() {
     }
 }
 #[test]
+fn combined_matchers_keep_typed_case_and_complete_at_anchors() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"_item() { compadd -M 'M:{a-z}={A-Z}' -M 'r:|[-]=*' -- FOO-Bar; }; zle -C item .complete-word _item; bindkey '^I' item"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"pick f-b\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "pick fOO-bar ");
+    eval(
+        &mut s,
+        r#"_item() { compadd -M 'L:|[nN][oO]= M:_= M:{A-Z}={a-z}' -- listbeep; }"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"pick NOList_Bee\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "pick NOList_Beep ");
+}
+
+#[test]
+fn interrupt_character_dispatches_trap_in_raw_mode() {
+    let mut s = session();
+    eval(&mut s, "trap 'answer=handled' INT");
+    let mut t = Scripted::default();
+    t.keys(b"x\x03");
+    play(&mut s, &mut t, false);
+    assert_eq!(s.shell.get("answer").unwrap().scalar(), b"handled");
+}
+
+#[test]
 fn completion_function_receives_context_and_filters_its_own_matches() {
     let mut s = session();
     eval(

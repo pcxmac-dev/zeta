@@ -333,6 +333,7 @@ fn perform(
     decoder: &mut Decoder,
     wait: Option<Duration>,
 ) -> io::Result<()> {
+    decoder.signal_aware = shell.host.is_some();
     shell.pending_signals(fds);
     if shell.jump == Some(Jump::Return) {
         shell.jump = None;
@@ -475,12 +476,17 @@ fn perform(
             "self-insert" | "magic-space" => {
                 search.query.push_str(&String::from_utf8_lossy(&e.keys))
             }
-            "bracketed-paste" => search.query.push_str(&decoder.paste(t)?),
+            "bracketed-paste" => search.query.push_str(&decoder.paste(t, &e.keys)?),
             "quoted-insert" | "vi-quoted-insert" => {
-                if let Input::Byte(b) = decoder.raw(t, None)? {
-                    search
-                        .query
-                        .push_str(&String::from_utf8_lossy(&decoder.character(t, b, wait)?));
+                if let Input::Byte(b) = decoder
+                    .raw(t, None)
+                    .inspect_err(|_| decoder.push(&e.keys))?
+                {
+                    search.query.push_str(&String::from_utf8_lossy(
+                        &decoder
+                            .character(t, b, wait)
+                            .inspect_err(|_| decoder.push(&e.keys))?,
+                    ));
                 }
             }
             "backward-delete-char" | "vi-backward-delete-char" => {
@@ -588,14 +594,21 @@ fn perform(
         return Ok(());
     }
     e.record_keys(&w);
+    if w == "send-break" && e.keys == [3] {
+        shell.dispatch_trap("INT", fds);
+    }
     let status = shell.last;
     let pipeline = shell.pipeline.clone();
     if w == "bracketed-paste" && !shell.widgets.contains_key(&w) {
-        let text = decoder.paste(t)?;
+        let keys = shell.editor.as_ref().unwrap().keys.clone();
+        let text = decoder.paste(t, &keys)?;
         shell.editor.as_mut().unwrap().insert(&text);
     } else {
         let result = shell.invoke(&w, &[], fds);
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
+        if shell.jump == Some(Jump::Unsupported) {
+            shell.jump = None;
+        }
         shell.editor.as_mut().unwrap().finish_change(code == 0);
         if code != 0 {
             t.write(b"\x07")?;
@@ -713,7 +726,11 @@ impl Interactive {
                         break;
                     }
                     self.shell.update_descriptors(0, &mut self.fds);
-                    perform(&mut self.shell, &self.fds, term, &mut decoder, wait)?;
+                    if let Err(e) = perform(&mut self.shell, &self.fds, term, &mut decoder, wait)
+                        && e.kind() != io::ErrorKind::Interrupted
+                    {
+                        return Err(e);
+                    }
                 }
                 self.shell.editor_hook("zle-line-finish", &self.fds);
                 display.finish(term)

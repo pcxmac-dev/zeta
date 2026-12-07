@@ -323,6 +323,62 @@ pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
         }
     }
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn get_limit(id: u32) -> io::Result<[u64; 2]> {
+    let mut limit = MaybeUninit::uninit();
+    // SAFETY: getrlimit fills the structure on success.
+    if unsafe { libc::getrlimit(id, limit.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let limit = unsafe { limit.assume_init() };
+    Ok([limit.rlim_cur, limit.rlim_max])
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_limit(id: u32, [soft, hard]: [u64; 2]) -> io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: soft,
+        rlim_max: hard,
+    };
+    // SAFETY: only the dedicated child applies limits, before replacing its image.
+    if unsafe { libc::setrlimit(id, &limit) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn resource_counters() -> io::Result<[BTreeMap<char, i64>; 2]> {
+    let mut counters = [BTreeMap::new(), BTreeMap::new()];
+    for (values, who) in counters
+        .iter_mut()
+        .zip([libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN])
+    {
+        let mut usage = MaybeUninit::uninit();
+        // SAFETY: getrusage initializes usage on success.
+        if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { usage.assume_init() };
+        values.extend([
+            ('M', r.ru_maxrss),
+            ('F', r.ru_majflt),
+            ('R', r.ru_minflt),
+            ('W', r.ru_nswap),
+            ('I', r.ru_inblock),
+            ('O', r.ru_oublock),
+            ('r', r.ru_msgrcv),
+            ('s', r.ru_msgsnd),
+            ('k', r.ru_nsignals),
+            ('w', r.ru_nvcsw),
+            ('c', r.ru_nivcsw),
+            ('X', r.ru_ixrss),
+            ('D', r.ru_idrss + r.ru_isrss),
+            ('K', r.ru_ixrss + r.ru_idrss + r.ru_isrss),
+        ]);
+    }
+    Ok(counters)
+}
+
 pub(crate) fn cpu_times() -> io::Result<[f64; 4]> {
     let mut values = [0.; 4];
     for (i, who) in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN]

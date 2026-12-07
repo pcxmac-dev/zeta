@@ -16,13 +16,21 @@ pub(super) struct Session {
     partial: Vec<u8>,
 }
 impl Session {
-    fn copy_output(&mut self, mut out: &std::fs::File, test: bool) -> io::Result<bool> {
+    fn copy_output(
+        &mut self,
+        mut out: &std::fs::File,
+        test: bool,
+        interruptible: bool,
+    ) -> io::Result<bool> {
         let mut wrote = !self.partial.is_empty();
         out.write_all(&self.partial)?;
         self.partial.clear();
         let once = test || self.nonblocking;
         let mut buf = [0; 8192];
         loop {
+            if interruptible && signals::pending() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let running = self.running()?;
             let timeout = if once {
                 Duration::ZERO
@@ -64,19 +72,29 @@ impl Session {
         test: bool,
         line: bool,
         pattern: Option<&pattern::Pattern>,
+        interruptible: bool,
     ) -> io::Result<(Vec<u8>, bool)> {
         let mut bytes = std::mem::take(&mut self.partial);
         loop {
+            if interruptible && signals::pending() {
+                self.partial = bytes;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let running = self.running()?;
             let once = self.nonblocking || test;
-            if !platform::ready(
+            let ready = platform::ready(
                 &self.output,
                 if once {
                     Duration::ZERO
                 } else {
                     Duration::from_millis(25)
                 },
-            )? {
+            );
+            if matches!(&ready, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+                self.partial = bytes;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if !ready? {
                 if once || !running {
                     if self.nonblocking && running && pattern.is_some() && !test {
                         self.partial = bytes;
@@ -90,7 +108,10 @@ impl Session {
             match self.output.as_ref().read(&mut b) {
                 Ok(0) => break,
                 Err(e) if pty_eof(&e) => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.partial = bytes;
+                    return Err(e);
+                }
                 Ok(_) => bytes.push(b[0]),
             }
             if let Some(p) = pattern {
@@ -139,11 +160,11 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
     };
     let p = pattern::Pattern::compile(b"*prompt>", false, Default::default()).unwrap();
     assert_eq!(
-        s.read(true, true, Some(&p)).unwrap(),
+        s.read(true, true, Some(&p), false).unwrap(),
         (b"prompt>".to_vec(), true)
     );
-    assert_eq!(s.read(true, true, None).unwrap().0, b"next\n");
-    assert_eq!(s.read(true, true, None).unwrap().0, b"");
+    assert_eq!(s.read(true, true, None, false).unwrap().0, b"next\n");
+    assert_eq!(s.read(true, true, None, false).unwrap().0, b"");
 }
 impl Shell<'_> {
     pub(super) fn zpty(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
@@ -227,8 +248,8 @@ impl Shell<'_> {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| Fault::error("no such pty command"))?;
-            let mut p = p.lock().unwrap();
             if has('w') {
+                let mut p = p.lock().unwrap();
                 if args.is_empty() {
                     io::copy(&mut platform::file(fds, 0)?, &mut p.input)?;
                 } else {
@@ -250,29 +271,53 @@ impl Shell<'_> {
                 return Ok(0);
             }
             if !has('r') {
-                return Ok(i32::from(!p.running()?));
+                return Ok(i32::from(!p.lock().unwrap().running()?));
             }
             if args.len() > 2 || has('m') && args.len() != 2 {
                 return Err(Fault::error("zpty -r expects [parameter [pattern]]"));
             }
-            if args.is_empty() {
-                if p.copy_output(platform::file(fds, 1)?, has('t'))? {
-                    return Ok(0);
-                }
-                return Ok(if p.running()? { 1 } else { 2 });
-            }
             let pattern = args.get(1).map(|s| self.compile_pattern(s)).transpose()?;
-            let (bytes, matched) = p.read(has('t'), !args.is_empty(), pattern.as_ref())?;
-            if bytes.is_empty() || has('m') && !matched {
-                return Ok(if p.running()? { 1 } else { 2 });
+            let interruptible = self.host.is_some() && !self.in_trap;
+            loop {
+                let mut session = p.lock().unwrap();
+                let result = if args.is_empty() {
+                    session.copy_output(platform::file(fds, 1)?, has('t'), interruptible)
+                } else {
+                    match session.read(has('t'), true, pattern.as_ref(), interruptible) {
+                        Ok((bytes, matched)) if !bytes.is_empty() && (!has('m') || matched) => {
+                            drop(session);
+                            self.assign(
+                                &String::from_utf8_lossy(&args[0]),
+                                Data::Scalar(bytes),
+                                false,
+                                fds,
+                            )?;
+                            return Ok(0);
+                        }
+                        Ok(_) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                };
+                match result {
+                    Ok(true) => return Ok(0),
+                    Ok(false) => return Ok(if session.running()? { 1 } else { 2 }),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        drop(session);
+                        self.pending_signals(fds);
+                        if self.jump.is_some() {
+                            return Ok(self.last);
+                        }
+                        if !self
+                            .ptys
+                            .get(name)
+                            .is_some_and(|current| Arc::ptr_eq(current, &p))
+                        {
+                            return Ok(2);
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-            self.assign(
-                &String::from_utf8_lossy(&args[0]),
-                Data::Scalar(bytes),
-                false,
-                fds,
-            )?;
-            return Ok(0);
         }
         if args.is_empty() || self.ptys.contains_key(name) {
             return Err(Fault::error("missing command or duplicate pty name"));

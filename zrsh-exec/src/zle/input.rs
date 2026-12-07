@@ -10,6 +10,7 @@ use std::{collections::VecDeque, io, time::Duration};
 pub(super) struct Decoder {
     queue: VecDeque<u8>,
     macros: usize,
+    pub signal_aware: bool,
 }
 pub(super) enum Key {
     Bound(Vec<u8>, Binding),
@@ -36,7 +37,27 @@ impl Decoder {
         if let Some(b) = self.queue.pop_front() {
             return Ok(Input::Byte(b));
         }
-        let input = t.read(wait)?;
+        let start = std::time::Instant::now();
+        let input = loop {
+            let slice = if self.signal_aware {
+                if crate::signals::pending() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let quantum = Duration::from_millis(25);
+                Some(wait.map_or(quantum, |d| d.saturating_sub(start.elapsed()).min(quantum)))
+            } else {
+                wait
+            };
+            match t.read(slice) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Input::Timeout)
+                    if self.signal_aware && wait.is_none_or(|d| start.elapsed() < d) =>
+                {
+                    continue;
+                }
+                result => break result?,
+            }
+        };
         if matches!(input, Input::Byte(_)) {
             self.macros = 0;
         }
@@ -64,7 +85,8 @@ impl Decoder {
             _ => 1,
         };
         while bytes.len() < n {
-            if let Input::Byte(c) = self.raw(t, wait)? {
+            let next = self.raw(t, wait).inspect_err(|_| self.push(&bytes))?;
+            if let Input::Byte(c) = next {
                 if c & 0xc0 != 0x80 {
                     self.queue.push_front(c);
                     break;
@@ -76,10 +98,13 @@ impl Decoder {
         }
         Ok(bytes)
     }
-    pub fn paste(&mut self, t: &mut impl Terminal) -> io::Result<String> {
+    pub fn paste(&mut self, t: &mut impl Terminal, trigger: &[u8]) -> io::Result<String> {
         let mut data = Vec::new();
         loop {
-            match self.raw(t, None)? {
+            match self.raw(t, None).inspect_err(|_| {
+                self.push(&data);
+                self.push(trigger);
+            })? {
                 Input::Byte(b) => {
                     data.push(b);
                     if data.ends_with(b"\x1b[201~") {
@@ -133,14 +158,17 @@ impl Decoder {
             if !longer(base) && !local.is_some_and(longer) && !(csi && seq.len() < 128) {
                 break;
             }
-            match self.raw(
-                t,
-                if best.is_some() || seq[0] == 27 {
-                    wait
-                } else {
-                    None
-                },
-            )? {
+            match self
+                .raw(
+                    t,
+                    if best.is_some() || seq[0] == 27 {
+                        wait
+                    } else {
+                        None
+                    },
+                )
+                .inspect_err(|_| self.push(&seq))?
+            {
                 Input::Byte(b) => seq.push(b),
                 _ => break,
             }

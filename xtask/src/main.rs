@@ -1,4 +1,5 @@
 mod execution;
+mod terminal;
 use std::{
     env,
     ffi::OsString,
@@ -47,11 +48,24 @@ enum Oracle {
     Cases(PathBuf),
     Exec(Option<PathBuf>),
     ExecCorpus,
+    Suites { compare: bool, names: Vec<String> },
 }
 
 impl Oracle {
     fn from_args(args: &[OsString]) -> io::Result<Self> {
         match args {
+            [cmd, flag, names] if cmd == "exec-corpus" && flag == "--suites" => Ok(Self::Suites {
+                compare: false,
+                names: terminal::names(names)?,
+            }),
+            [cmd, exec, flag, names]
+                if cmd == "oracle" && exec == "--exec" && flag == "--suites" =>
+            {
+                Ok(Self::Suites {
+                    compare: true,
+                    names: terminal::names(names)?,
+                })
+            }
             [cmd] if cmd == "exec-corpus" => Ok(Self::ExecCorpus),
             [cmd, flag] if cmd == "oracle" && flag == "--exec" => Ok(Self::Exec(None)),
             [cmd, flag, cases, path]
@@ -64,7 +78,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {exec-corpus | oracle [--exec] [--cases FILE]}",
+                "usage: cargo run -p xtask -- {exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites W02jobs,...}",
             )),
         }
     }
@@ -92,6 +106,7 @@ fn build_bins(fixtures: bool) -> io::Result<PathBuf> {
 }
 fn oracle(mode: Oracle) -> io::Result<bool> {
     let chunks = match &mode {
+        Oracle::Suites { compare, names } => return terminal::run(*compare, names),
         Oracle::Exec(custom) => return execution::run(true, custom.clone()),
         Oracle::ExecCorpus => return execution::run(false, None),
         Oracle::Upstream => corpus()?,
@@ -113,7 +128,7 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
         zsh.arg("-fn");
         let a = check(zsh, &chunk.code)?;
         let mut port = Command::new(&zrsh);
-        port.arg("-n");
+        port.env("LC_ALL", "C").arg("-fn");
         let b = check(port, &chunk.code)?;
         if !mode.agrees(&a, &b) {
             differences += 1;
@@ -134,6 +149,15 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
 }
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.as_slice() == [OsString::from("conpty-job-output")] {
+        return match terminal::filter() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = Oracle::from_args(&args).and_then(oracle);
     match result {
         Ok(true) => ExitCode::SUCCESS,
