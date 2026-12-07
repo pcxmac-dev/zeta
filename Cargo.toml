@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["zrsh-lex"]
+members = ["zrsh-lex", "zrsh-parse", "zrsh"]
 
 [workspace.package]
 edition = "2024"

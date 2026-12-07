@@ -1,0 +1,11 @@
+[package]
+name = "zrsh"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zrsh-parse = { path = "../zrsh-parse" }

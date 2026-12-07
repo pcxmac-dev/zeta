@@ -1,0 +1,432 @@
+// Follows zsh Src/parse.c; zsh's licence applies, see LICENSE.md.
+pub mod ast;
+use ast::*;
+use zrsh_lex::{
+    Context,
+    Context::{Argument, Assignment, Command, Delimiter},
+    Kind, Lexer, Token, assignment,
+    heredoc::HereDoc,
+};
+pub use zrsh_lex::{Error, Options, Result};
+
+pub fn parse(source: &str) -> Result<Script<'_>> {
+    parse_with(source, Options::default())
+}
+pub fn parse_with(source: &str, options: Options) -> Result<Script<'_>> {
+    let mut p = Parser::new(source, 0, options, 0);
+    let list = p.list(&[])?;
+    let t = p.peek(Command)?;
+    if t.kind != Kind::End {
+        return Err(unexpected(t));
+    }
+    Ok(Script {
+        list,
+        documents: p.documents,
+    })
+}
+
+fn substitution(source: &str, pos: usize, options: Options, depth: usize) -> Result<usize> {
+    let mut p = Parser::new(source, pos, options, depth);
+    p.list(&[")"])?;
+    p.expect(Command, ")")?;
+    Ok(p.lex.pos)
+}
+
+fn unexpected(t: Token<'_>) -> Error {
+    let raw = t.raw.split('\n').next().unwrap_or("");
+    let mut near: String = raw.chars().take(20).collect();
+    if near.chars().count() == 20 {
+        near.push_str("...")
+    }
+    if near.is_empty() {
+        near = "\\n".into()
+    }
+    Error::new(t.start, format!("parse error near `{near}'"))
+}
+
+struct Parser<'a> {
+    lex: Lexer<'a>,
+    cache: Option<(Context, Token<'a>)>,
+    documents: Vec<HereDoc>,
+    pending: Vec<usize>,
+}
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, pos: usize, options: Options, depth: usize) -> Self {
+        Self {
+            lex: Lexer {
+                source,
+                pos,
+                options,
+                depth,
+                substitution,
+            },
+            cache: None,
+            documents: vec![],
+            pending: vec![],
+        }
+    }
+    fn peek(&mut self, c: Context) -> Result<Token<'a>> {
+        if let Some((context, t)) = self.cache
+            && context == c
+        {
+            return Ok(t);
+        }
+        let t = {
+            let mut lex = self.lex;
+            lex.next(c)?
+        };
+        self.cache = Some((c, t));
+        Ok(t)
+    }
+    fn pop(&mut self, c: Context) -> Result<Token<'a>> {
+        let t = self.peek(c)?;
+        self.lex.pos = t.end;
+        self.cache = None;
+        if t.kind == Kind::Newline {
+            for i in self.pending.drain(..) {
+                self.lex.pos = self.documents[i].read(self.lex.source, self.lex.pos);
+            }
+        }
+        Ok(t)
+    }
+    fn eat(&mut self, c: Context, raw: &str) -> Result<bool> {
+        if self.peek(c)?.raw == raw {
+            self.pop(c)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    fn expect(&mut self, c: Context, raw: &str) -> Result<()> {
+        let t = self.pop(c)?;
+        if t.raw == raw {
+            Ok(())
+        } else {
+            Err(unexpected(t))
+        }
+    }
+    fn word(&mut self, c: Context) -> Result<&'a str> {
+        let t = self.pop(c)?;
+        if t.kind == Kind::Word {
+            Ok(t.raw)
+        } else {
+            Err(unexpected(t))
+        }
+    }
+    fn separators(&mut self) -> Result<()> {
+        while matches!(self.peek(Command)?.raw, "\n" | ";") {
+            self.pop(Command)?;
+        }
+        Ok(())
+    }
+    fn list(&mut self, stops: &[&str]) -> Result<List<'a>> {
+        self.lex.depth += 1;
+        if self.lex.depth > 64 {
+            return Err(Error::new(self.lex.pos, "nesting too deep"));
+        }
+        let mut list = vec![];
+        loop {
+            self.separators()?;
+            let t = self.peek(Command)?;
+            if t.kind == Kind::End || stops.contains(&t.raw) {
+                break;
+            }
+            let mut item = self.sublist()?;
+            let end = self.peek(Command)?.raw;
+            item.end = match end {
+                "&" => Terminator::Async,
+                "&!" | "&|" => Terminator::Disown,
+                _ => Terminator::Sync,
+            };
+            list.push(item);
+            if !matches!(end, "&" | "&!" | "&|" | ";" | "\n") {
+                break;
+            }
+            self.pop(Command)?;
+        }
+        self.lex.depth -= 1;
+        Ok(list)
+    }
+    fn sublist(&mut self) -> Result<ListItem<'a>> {
+        let first = self.pipeline()?;
+        let mut rest = vec![];
+        while matches!(self.peek(Command)?.raw, "&&" | "||") {
+            let op = self.pop(Command)?;
+            self.separators()?;
+            let t = self.peek(Command)?;
+            if t.kind == Kind::End || matches!(t.raw, ")" | "}") {
+                break;
+            }
+            rest.push((
+                if op.raw == "&&" {
+                    Logic::And
+                } else {
+                    Logic::Or
+                },
+                self.pipeline()?,
+            ));
+        }
+        Ok(ListItem {
+            first,
+            rest,
+            end: Terminator::Sync,
+        })
+    }
+    fn pipeline(&mut self) -> Result<Pipeline<'a>> {
+        let prefix = match self.peek(Command)?.raw {
+            "!" => Some(Prefix::Not),
+            "coproc" => Some(Prefix::Coproc),
+            _ => None,
+        };
+        if prefix.is_some() {
+            self.pop(Command)?;
+        }
+        let mut commands = vec![];
+        let mut pipes = vec![];
+        let t = self.peek(Command)?;
+        if prefix.is_none() || !(t.kind == Kind::End || matches!(t.raw, ";" | "\n" | ")" | "}")) {
+            commands.push(self.command()?);
+            while matches!(self.peek(Command)?.raw, "|" | "|&") {
+                pipes.push(if self.pop(Command)?.raw == "|" {
+                    Pipe::Stdout
+                } else {
+                    Pipe::StdoutStderr
+                });
+                self.separators()?;
+                commands.push(self.command()?);
+            }
+        }
+        Ok(Pipeline {
+            prefix,
+            commands,
+            pipes,
+        })
+    }
+    fn command(&mut self) -> Result<ast::Command<'a>> {
+        self.lex.depth += 1;
+        if self.lex.depth > 64 {
+            return Err(Error::new(self.lex.pos, "nesting too deep"));
+        }
+        let mut redirections = vec![];
+        while self.peek(Command)?.kind == Kind::Redirection {
+            redirections.push(self.redirect(Command)?);
+        }
+        let t = self.peek(Command)?;
+        let form = match t.raw {
+            "(" => {
+                self.pop(Command)?;
+                let list = self.list(&[")"])?;
+                self.expect(Command, ")")?;
+                Form::Subshell(list)
+            }
+            "{" => {
+                let body = self.braces()?;
+                if self.eat(Command, "always")? {
+                    Form::Always {
+                        body,
+                        cleanup: self.braces()?,
+                    }
+                } else {
+                    Form::Group(body)
+                }
+            }
+            "time" => {
+                self.pop(Command)?;
+                Form::Time(Box::new(self.pipeline()?))
+            }
+            "function" => {
+                self.pop(Command)?;
+                self.function(None)?
+            }
+            "()" => {
+                self.pop(Command)?;
+                self.function(Some(vec![]))?
+            }
+            _ if t.kind == Kind::Arithmetic => {
+                self.pop(Command)?;
+                Form::Arithmetic(&t.raw[2..t.raw.len() - 2])
+            }
+            _ => self.simple(&mut redirections)?,
+        };
+        while self.peek(Argument)?.kind == Kind::Redirection {
+            redirections.push(self.redirect(Argument)?);
+        }
+        self.lex.depth -= 1;
+        Ok(ast::Command { form, redirections })
+    }
+    fn braces(&mut self) -> Result<List<'a>> {
+        self.expect(Command, "{")?;
+        let body = self.list(&["}"])?;
+        self.expect(Command, "}")?;
+        Ok(body)
+    }
+    fn redirect(&mut self, c: Context) -> Result<Redirect<'a>> {
+        let t = self.pop(c)?;
+        let i = t.raw.find(['<', '>', '&']).unwrap();
+        let operator = &t.raw[i..];
+        let target = self.word(if matches!(operator, "<<" | "<<-") {
+            Delimiter
+        } else {
+            Argument
+        })?;
+        let document = if matches!(operator, "<<" | "<<-") {
+            let i = self.documents.len();
+            self.documents.push(HereDoc::new(target, operator == "<<-"));
+            self.pending.push(i);
+            Some(i)
+        } else {
+            None
+        };
+        Ok(Redirect {
+            fd: (i != 0).then_some(&t.raw[..i]),
+            operator,
+            target,
+            document,
+        })
+    }
+    fn words(&mut self, newlines: bool) -> Result<Vec<&'a str>> {
+        let mut words = vec![];
+        loop {
+            let t = self.peek(Argument)?;
+            if newlines && t.kind == Kind::Newline {
+                self.pop(Argument)?;
+            } else if t.kind == Kind::Word {
+                words.push(self.pop(Argument)?.raw);
+            } else {
+                break;
+            }
+        }
+        Ok(words)
+    }
+    fn function(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
+        let mut traced = false;
+        let names = if let Some(names) = names {
+            names
+        } else {
+            traced = self.eat(Argument, "-T")?;
+            self.eat(Argument, "--")?;
+            let mut names = vec![];
+            while self.peek(Argument)?.kind == Kind::Word && self.peek(Argument)?.raw != "{" {
+                names.push(self.pop(Argument)?.raw);
+            }
+            self.eat(Argument, "()")?;
+            names
+        };
+        self.separators()?;
+        let body = if self.peek(Command)?.raw == "{" {
+            self.braces()?
+        } else if self.lex.options.short_loops {
+            vec![self.sublist()?]
+        } else {
+            return Err(unexpected(self.peek(Command)?));
+        };
+        let arguments = if names.is_empty() {
+            self.words(false)?
+        } else {
+            vec![]
+        };
+        Ok(Form::Function {
+            names,
+            traced,
+            body,
+            arguments,
+        })
+    }
+    fn simple(&mut self, redirections: &mut Vec<Redirect<'a>>) -> Result<Form<'a>> {
+        let mut parts = vec![];
+        let mut head = true;
+        let mut declaration = false;
+        loop {
+            let c = if head {
+                Command
+            } else if declaration {
+                Assignment
+            } else {
+                Argument
+            };
+            let t = self.peek(c)?;
+            if t.kind == Kind::Redirection {
+                redirections.push(self.redirect(c)?);
+                continue;
+            }
+            if t.raw == "()" {
+                if !parts.iter().all(|p| matches!(p, Part::Word(_)))
+                    || (!self.lex.options.multi_func_def && parts.len() > 1)
+                {
+                    return Err(unexpected(t));
+                }
+                self.pop(c)?;
+                return self.function(Some(
+                    parts
+                        .into_iter()
+                        .filter_map(|p| if let Part::Word(w) = p { Some(w) } else { None })
+                        .collect(),
+                ));
+            }
+            if t.kind == Kind::Array {
+                self.pop(c)?;
+                let (name, append, _) = assignment(&t.raw[..t.raw.len() - 1]).unwrap();
+                let words = self.words(true)?;
+                self.expect(Argument, ")")?;
+                parts.push(Part::Assignment {
+                    name,
+                    append,
+                    value: Value::Array(words),
+                });
+                continue;
+            }
+            if t.kind != Kind::Word
+                || (head && reserved_end(t.raw))
+                || (t.raw == "}"
+                    && !self.lex.options.ignore_close_braces
+                    && !self.lex.options.ignore_braces)
+            {
+                break;
+            }
+            if (head || declaration)
+                && let Some((name, append, value)) = assignment(t.raw)
+            {
+                parts.push(Part::Assignment {
+                    name,
+                    append,
+                    value: Value::Scalar(value),
+                });
+            } else if head
+                && matches!(
+                    t.raw,
+                    "nocorrect" | "noglob" | "builtin" | "command" | "exec" | "-"
+                )
+            {
+                parts.push(Part::Precommand(t.raw));
+                // Only nocorrect changes parsing. Other modifiers are builtins.
+                head = t.raw == "nocorrect";
+            } else {
+                if head {
+                    declaration = matches!(
+                        t.raw,
+                        "typeset"
+                            | "local"
+                            | "integer"
+                            | "float"
+                            | "export"
+                            | "readonly"
+                            | "declare"
+                    )
+                }
+                head = false;
+                parts.push(Part::Word(t.raw))
+            }
+            self.pop(c)?;
+        }
+        if parts.is_empty() && redirections.is_empty() {
+            return Err(unexpected(self.peek(Command)?));
+        }
+        Ok(Form::Simple(parts))
+    }
+}
+fn reserved_end(s: &str) -> bool {
+    matches!(
+        s,
+        "then" | "elif" | "else" | "fi" | "do" | "done" | "end" | "esac" | "}"
+    )
+}

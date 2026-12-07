@@ -3,5 +3,19 @@
 version = 4
 
 [[package]]
+name = "zrsh"
+version = "0.1.0"
+dependencies = [
+ "zrsh-parse",
+]
+
+[[package]]
 name = "zrsh-lex"
 version = "0.1.0"
+
+[[package]]
+name = "zrsh-parse"
+version = "0.1.0"
+dependencies = [
+ "zrsh-lex",
+]
