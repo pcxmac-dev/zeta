@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use xtask::corpus;
-use zrsh_parse::{Options, decode_source, parse, parse_with};
+use zrsh_parse::{Options, decode_source, parse_decoded};
 
 #[test]
 fn upstream_chunks() {
@@ -21,7 +21,7 @@ fn upstream_chunks() {
     let (mut positives, mut defaults, mut suite, mut negatives) = (0, 0, 0, 0);
     for chunk in &chunks {
         let source = decode_source(&chunk.code);
-        let result = parse(&source);
+        let result = parse_decoded(&source, Options::default());
         let kind = expected.remove(chunk.id.as_str());
         if kind == Some("reject") {
             negatives += 1;
@@ -35,7 +35,7 @@ fn upstream_chunks() {
         // Some tests deliberately set an option in a preceding *executed*
         // chunk. Test its effect without running setup code in this process.
         let result = if kind == Some("ignore-braces") {
-            parse_with(
+            parse_decoded(
                 &source,
                 Options {
                     ignore_braces: true,

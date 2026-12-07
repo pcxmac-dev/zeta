@@ -10,13 +10,28 @@ use zrsh_lex::{
     Kind, Lexer, Token, assignment,
     heredoc::HereDoc,
 };
-pub use zrsh_lex::{Error, Options, Result, decode_source};
+pub use zrsh_lex::{DecodedSource, Error, Options, Result, SourceEncoding, decode_source};
 
 pub fn parse(source: &str) -> Result<Script<'_>> {
     parse_with(source, Options::default())
 }
 pub fn parse_with(source: &str, options: Options) -> Result<Script<'_>> {
-    let mut p = Parser::new(source, 0, options, 0);
+    parse_source(source, options, SourceEncoding::Utf8)
+}
+
+pub fn parse_decoded<'a>(source: &'a DecodedSource<'_>, options: Options) -> Result<Script<'a>> {
+    parse_source(source, options, source.encoding())
+}
+
+fn parse_source(source: &str, options: Options, encoding: SourceEncoding) -> Result<Script<'_>> {
+    let mut p = Parser::new(Lexer {
+        source,
+        pos: 0,
+        options,
+        depth: 0,
+        encoding,
+        substitution,
+    });
     let list = p.list(&[])?;
     let t = p.peek(Command)?;
     if t.kind != Kind::End {
@@ -28,8 +43,8 @@ pub fn parse_with(source: &str, options: Options) -> Result<Script<'_>> {
     })
 }
 
-fn substitution(source: &str, pos: usize, options: Options, depth: usize) -> Result<usize> {
-    let mut p = Parser::new(source, pos, options, depth);
+fn substitution(lex: Lexer<'_>) -> Result<usize> {
+    let mut p = Parser::new(lex);
     p.list(&[")"])?;
     p.expect(Command, ")")?;
     Ok(p.lex.pos)
@@ -55,15 +70,9 @@ struct Parser<'a> {
     pending: Vec<usize>,
 }
 impl<'a> Parser<'a> {
-    fn new(source: &'a str, pos: usize, options: Options, depth: usize) -> Self {
+    fn new(lex: Lexer<'a>) -> Self {
         Self {
-            lex: Lexer {
-                source,
-                pos,
-                options,
-                depth,
-                substitution,
-            },
+            lex,
             cache: None,
             in_time: false,
             documents: vec![],
@@ -360,10 +369,11 @@ impl<'a> Parser<'a> {
         let target = target.raw;
         let document = if matches!(operator, "<<" | "<<-") {
             let i = self.documents.len();
-            self.documents.push(HereDoc::new(
+            self.documents.push(HereDoc::with_encoding(
                 target,
                 operator == "<<-",
                 self.lex.options.rc_quotes,
+                self.lex.encoding,
             ));
             self.pending.push(i);
             Some(i)

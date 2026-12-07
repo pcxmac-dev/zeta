@@ -2,10 +2,11 @@ use super::*;
 fn scan(s: &str, c: Context, o: Options) -> Result<Vec<(Kind, &str)>> {
     let mut l = Lexer {
         source: s,
+        encoding: SourceEncoding::Utf8,
         pos: 0,
         options: o,
         depth: 0,
-        substitution: |_, _, _, _| unreachable!(),
+        substitution: |_| unreachable!(),
     };
     let mut tokens = Vec::new();
     loop {

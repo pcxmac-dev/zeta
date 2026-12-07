@@ -60,8 +60,10 @@ impl Lexer<'_> {
     }
     fn command_sub(&mut self, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
-        self.pos =
-            (self.substitution)(self.source, self.pos, self.options, self.depth + depth + 1)?;
+        self.pos = (self.substitution)(Lexer {
+            depth: self.depth + depth + 1,
+            ..*self
+        })?;
         Ok(())
     }
     fn dollar(&mut self, depth: usize, context: DollarContext) -> Result<()> {

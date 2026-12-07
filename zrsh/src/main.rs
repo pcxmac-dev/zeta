@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     process::ExitCode,
 };
-use zrsh_parse::{decode_source, parse};
+use zrsh_parse::{Options, decode_source, parse_decoded};
 
 fn run(
     mut args: &[OsString],
@@ -49,7 +49,7 @@ fn run(
         _ => return Err(usage()),
     };
     let source = decode_source(&bytes);
-    let ast = parse(&source).map_err(|err| {
+    let ast = parse_decoded(&source, Options::default()).map_err(|err| {
         let prefix = if args.is_empty() {
             name.into_owned()
         } else {
@@ -99,6 +99,24 @@ mod tests {
             (1, "zsh: unmatched '".into())
         );
         assert_eq!(check(&["-n", "-c"], b"").unwrap_err().0, 2);
+    }
+    #[test]
+    fn compares_cooked_delimiters_to_the_original_body_bytes() {
+        // An unmatched delimiter consumes the apparent syntax error as body text.
+        let input = b"cat <<$'\\xe9'\n\xc3\xa9\n)\n";
+        assert!(check(&["-n"], input).is_ok());
+        let ast = check(&["--dump-ast"], input).unwrap();
+        assert!(ast.contains(r#"(heredoc << quoted "é" "é\n)\n")"#));
+
+        for input in [
+            &b"#\xff\ncat <<$'\xc3\xa9'\n\xc3\xa9\n)\n"[..],
+            b"#\xff\ncat <<$'\\u00e9'\n\xc3\xa9\n)\n",
+            b"cat <<$'\\xe9'\n\xe9\n)\n",
+            b"#\xff\necho $(cat <<$'\\u00e9'\n\xc3\xa9\n|)\n",
+        ] {
+            assert_eq!(check(&["-n"], input).unwrap_err().0, 1);
+        }
+        assert!(check(&["-n"], b"#\xff\ncat <<$'\\u00e9'\n\xe9\n)\n").is_ok());
     }
     #[test]
     fn stable_output() {

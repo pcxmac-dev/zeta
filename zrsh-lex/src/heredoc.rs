@@ -1,7 +1,11 @@
 // Follows zsh Src/exec.c (gethere) and Src/utils.c (getkeystring); zsh's licence applies, see LICENSE.md.
+use super::SourceEncoding;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct HereDoc {
     pub delimiter: String,
+    delimiter_bytes: Vec<u8>,
+    encoding: SourceEncoding,
     pub quoted: bool,
     pub strip_tabs: bool,
     pub text: String,
@@ -9,6 +13,15 @@ pub struct HereDoc {
 
 impl HereDoc {
     pub fn new(raw: &str, strip_tabs: bool, rc_quotes: bool) -> Self {
+        Self::with_encoding(raw, strip_tabs, rc_quotes, SourceEncoding::Utf8)
+    }
+
+    pub fn with_encoding(
+        raw: &str,
+        strip_tabs: bool,
+        rc_quotes: bool,
+        encoding: SourceEncoding,
+    ) -> Self {
         let mut delimiter = Vec::new();
         let mut quote = None;
         let mut quoted = false;
@@ -28,7 +41,7 @@ impl HereDoc {
                     quoted = true;
                     quote = Some('\'');
                 }
-                (Some('\''), '\\') if ansi => ansi_escape(&mut chars, &mut delimiter),
+                (Some('\''), '\\') if ansi => ansi_escape(&mut chars, &mut delimiter, encoding),
                 (None, '\'' | '"') => {
                     quote = Some(c);
                     quoted = true;
@@ -37,25 +50,27 @@ impl HereDoc {
                     if let Some(c) = chars.next()
                         && c != '\n'
                     {
-                        push_char(&mut delimiter, c);
+                        push_char(&mut delimiter, c, encoding);
                         quoted = true;
                     }
                 }
                 (Some('"'), '\\') if chars.peek().is_some_and(|c| "$`\"\\\n".contains(*c)) => {
                     let escaped = chars.next().unwrap();
                     if escaped != '\n' {
-                        push_char(&mut delimiter, escaped)
+                        push_char(&mut delimiter, escaped, encoding)
                     }
                 }
-                _ => push_char(&mut delimiter, c),
+                _ => push_char(&mut delimiter, c, encoding),
             }
         }
-        let mut delimiter = super::decode_source(&delimiter).into_owned();
         if strip_tabs {
-            delimiter.drain(..delimiter.len() - delimiter.trim_start_matches('\t').len());
+            let tabs = delimiter.iter().take_while(|b| **b == b'\t').count();
+            delimiter.drain(..tabs);
         }
         Self {
-            delimiter,
+            delimiter: super::decode_source(&delimiter).to_string(),
+            delimiter_bytes: delimiter,
+            encoding,
             quoted,
             strip_tabs,
             text: String::new(),
@@ -85,7 +100,14 @@ impl HereDoc {
                 line.pop();
                 continue;
             }
-            if line == self.delimiter {
+            let matches = match self.encoding {
+                SourceEncoding::Utf8 => line.as_bytes() == self.delimiter_bytes,
+                SourceEncoding::SingleByte => line
+                    .chars()
+                    .map(|c| c as u8)
+                    .eq(self.delimiter_bytes.iter().copied()),
+            };
+            if matches {
                 return pos;
             }
             self.text.push_str(&line);
@@ -100,11 +122,18 @@ impl HereDoc {
     }
 }
 
-fn push_char(bytes: &mut Vec<u8>, c: char) {
-    bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes())
+fn push_char(bytes: &mut Vec<u8>, c: char, encoding: SourceEncoding) {
+    match encoding {
+        SourceEncoding::Utf8 => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        SourceEncoding::SingleByte => bytes.push(c as u8),
+    }
 }
 
-fn ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut Vec<u8>) {
+fn ansi_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut Vec<u8>,
+    encoding: SourceEncoding,
+) {
     let Some(mut c) = chars.next() else { return };
     let (mut control, mut meta) = (false, false);
     while matches!(c, 'C' | 'M') {
@@ -159,7 +188,16 @@ fn ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut V
         }
         _ => c,
     };
-    push_char(out, value);
+    // Unicode escapes produce UTF-8 bytes even when the source contains legacy bytes.
+    push_char(
+        out,
+        value,
+        if matches!(c, 'u' | 'U') {
+            SourceEncoding::Utf8
+        } else {
+            encoding
+        },
+    );
     apply_modifiers(out, control, meta)
 }
 

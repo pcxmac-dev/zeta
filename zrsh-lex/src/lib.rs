@@ -140,11 +140,12 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 /// Parse through the matching right parenthesis, returning the next byte offset.
-pub type Substitution = fn(&str, usize, Options, usize) -> Result<usize>;
+pub type Substitution = fn(Lexer<'_>) -> Result<usize>;
 
 #[derive(Clone, Copy)]
 pub struct Lexer<'a> {
     pub source: &'a str,
+    pub encoding: SourceEncoding,
     pub pos: usize,
     pub options: Options,
     pub depth: usize,
@@ -328,15 +329,39 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceEncoding {
+    Utf8,
+    SingleByte,
+}
+
+pub struct DecodedSource<'a>(std::borrow::Cow<'a, str>);
+
+impl std::ops::Deref for DecodedSource<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl DecodedSource<'_> {
+    pub fn encoding(&self) -> SourceEncoding {
+        match &self.0 {
+            std::borrow::Cow::Borrowed(_) => SourceEncoding::Utf8,
+            std::borrow::Cow::Owned(_) => SourceEncoding::SingleByte,
+        }
+    }
+}
+
 /// Shell syntax is ASCII. For legacy single-byte scripts preserve every byte
 /// as a distinct character when the file has no valid UTF-8 representation.
-pub fn decode_source(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    match std::str::from_utf8(bytes) {
+pub fn decode_source(bytes: &[u8]) -> DecodedSource<'_> {
+    DecodedSource(match std::str::from_utf8(bytes) {
         Ok(s) => s.into(),
         Err(_) => bytes
             .iter()
             .map(|&b| char::from(b))
             .collect::<String>()
             .into(),
-    }
+    })
 }
