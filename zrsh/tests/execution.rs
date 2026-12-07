@@ -79,12 +79,12 @@ fn unsupported_arguments_fail_before_truncating_output() {
     fs::write(dir.path().join("keep"), b"original").unwrap();
     let out = Command::new(SHELL)
         .current_dir(dir.path())
-        .args(["-c", "echo $x >keep; echo lost"])
+        .args(["-c", "echo ${x:?missing value} >keep; echo lost"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not yet supported"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing value"));
     assert_eq!(fs::read(dir.path().join("keep")).unwrap(), b"original");
 }
 
@@ -189,5 +189,72 @@ fn native_cmd_receives_ordinary_switches_and_exit_arguments() {
             .unwrap(),
         37,
         b"",
+    );
+}
+
+#[test]
+fn exported_values_follow_the_dynamic_function_scope_into_a_nested_shell() {
+    let dir = tempdir().unwrap();
+    let code = r#"export T62CHILD=outer; f() { local -x T62CHILD='two words'; zrsh -c 'print -r -- "$T62CHILD"; exit 41'; }; f; print $?; zrsh -c 'print -r -- "$T62CHILD"'; unset T62CHILD; zrsh -c 'print ${T62CHILD:-absent}'"#;
+    let bin = std::path::Path::new(SHELL).parent().unwrap();
+    check(
+        Command::new(SHELL)
+            .args(["-c", code])
+            .current_dir(dir.path())
+            .env("PATH", bin)
+            .output()
+            .unwrap(),
+        0,
+        b"two words\n41\nouter\nabsent\n",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_forwards_tricky_arguments_and_native_status() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("argv.zsh"),
+        b"print -rl -- \"$@\"\nexit 38\n",
+    )
+    .unwrap();
+    let paths =
+        std::env::join_paths([dir.path(), std::path::Path::new(SHELL).parent().unwrap()]).unwrap();
+    for ext in ["bat", "cmd"] {
+        fs::write(
+            dir.path().join(format!("args.{ext}")),
+            b"@echo off\r\nzrsh.exe argv.zsh %*\r\nexit /b %errorlevel%\r\n",
+        )
+        .unwrap();
+        let code = format!(
+            r#"args.{ext} 'two words' 'x"y' 'a&b' '%T62VALUE%' 'a^b' '' >out; print $?; <out"#
+        );
+        check(
+            Command::new(SHELL)
+                .args(["-c", &code])
+                .env("PATH", &paths)
+                .env("T62VALUE", "expanded")
+                .current_dir(dir.path())
+                .output()
+                .unwrap(),
+            0,
+            b"38\ntwo words\nx\"y\na&b\n%T62VALUE%\na^b\n\n",
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_pipes_redirects_and_returns_its_status() {
+    let dir = tempdir().unwrap();
+    let script = r#"print -n 'shell input' | powershell -NoProfile -Command '[Console]::Out.Write([Console]::In.ReadToEnd().ToUpperInvariant()); exit 37' >result; print $pipestatus; powershell -NoProfile -Command '[Console]::Out.Write([Console]::In.ReadToEnd()); exit 29' <result | { <&0; }; print " $pipestatus""#;
+    check(
+        Command::new(SHELL)
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap(),
+        0,
+        b"0 37\nSHELL INPUT 29 0\n",
     );
 }
