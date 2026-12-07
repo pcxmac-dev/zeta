@@ -258,3 +258,19 @@ fn powershell_pipes_redirects_and_returns_its_status() {
         b"0 37\nSHELL INPUT 29 0\n",
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn native_exit_codes_survive_pipelines_and_the_cli() {
+    check(
+        Command::new(SHELL)
+            .args([
+                "-c",
+                "cmd /d /c exit 513 | true; print $pipestatus; cmd /d /c exit 514",
+            ])
+            .output()
+            .unwrap(),
+        514,
+        b"513 0\n",
+    );
+}

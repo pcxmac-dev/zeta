@@ -391,7 +391,7 @@ impl<'a> Shell<'a> {
                     let mut child = self.clone();
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let code = child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
-                        (i32::from(code as u8), child.jump)
+                        (platform::process_status(code), child.jump)
                     })?);
                 } else {
                     last = self.command(cmd, fds, connected, false);
@@ -482,7 +482,7 @@ impl<'a> Shell<'a> {
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;
                 }
-                Ok(i32::from(code as u8))
+                Ok(platform::process_status(code))
             }
             Form::If {
                 branches,
@@ -849,8 +849,12 @@ impl<'a> Shell<'a> {
                 let (code, message) = if e.kind() == io::ErrorKind::NotFound {
                     let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {
                         Fault::path(&name, e).message
+                    } else if name.contains(['*', '?', '[']) {
+                        format!(
+                            "command not found: {name} (NO_GLOB keeps filename patterns literal)"
+                        )
                     } else {
-                        if name.contains(['*','?','[']) {format!("command not found: {name} (NO_GLOB keeps filename patterns literal)")}else{format!("command not found: {name}")}
+                        format!("command not found: {name}")
                     };
                     (127, message)
                 } else {

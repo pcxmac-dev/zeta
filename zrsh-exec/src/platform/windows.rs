@@ -380,11 +380,7 @@ impl Child {
             }
         }
         // STATUS_CONTROL_C_EXIT is the Windows console interrupt termination.
-        Ok(if code == 0xc000013a {
-            130
-        } else {
-            i32::from(code as u8)
-        })
+        Ok(if code == 0xc000013a { 130 } else { code as i32 })
     }
 }
 

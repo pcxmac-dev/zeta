@@ -64,6 +64,15 @@ impl Environment {
     }
 }
 
+// Unix wait status exposes eight exit bits. A Windows process returns a DWORD.
+pub(crate) fn process_status(code: i32) -> i32 {
+    if cfg!(windows) {
+        code
+    } else {
+        i32::from(code as u8)
+    }
+}
+
 pub(crate) fn inherited() -> io::Result<Descriptors> {
     os::inherited()
 }

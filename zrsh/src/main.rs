@@ -3,7 +3,6 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
-    process::ExitCode,
 };
 use zrsh_parse::{decode_source, parse};
 
@@ -11,7 +10,7 @@ fn run(
     mut args: &[OsString],
     mut stdin: impl Read,
     mut stdout: impl Write,
-) -> Result<u8, (u8, String)> {
+) -> Result<i32, (u8, String)> {
     let mut check = false;
     let mut dump = false;
     while let Some((arg, tail)) = args.split_first() {
@@ -68,18 +67,18 @@ fn run(
         Ok(
             zrsh_exec::execute_with_args(&ast, &source, &name, positional)
                 .map_err(io_error)?
-                .last as u8,
+                .last,
         )
     }
 }
 
-fn main() -> ExitCode {
+fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match run(&args, io::stdin(), io::stdout()) {
-        Ok(status) => ExitCode::from(status),
+        Ok(status) => std::process::exit(status),
         Err((code, msg)) => {
             eprintln!("{msg}");
-            ExitCode::from(code)
+            std::process::exit(i32::from(code))
         }
     }
 }
