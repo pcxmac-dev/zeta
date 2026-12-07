@@ -119,6 +119,8 @@ Behaviour of -A and -e combination
 read with test first
 read with timeout (no waiting should occur)
 [C01arith.ztst]
+Another tricky case that is actually a command substitution
+Same on a single line
 basic integer arithmetic
 basic floating point arithmetic
 Test floating point modulo function
@@ -162,6 +164,9 @@ Null string in arithmetic evaluation after command substitution
 ## without following character
 ## followed by a space
 [D04parameter.ztst]
+(users/28784) substituting a single-quoted backslash, part #1: slash
+(users/28784) substituting a single-quoted backslash, part #2: single quote
+(users/28784 inspired this) substituting a single-quoted backslash, part #3: control
 Basic scalar parameter substitution
 Basic array parameter substitution
 Basic shwordsplit option handling
@@ -240,6 +245,13 @@ Ksh array indexing
 Ksh array indexing (ii)
 Ksh array indexing (iii)
 [D06subscript.ztst]
+Scalar pattern subscripts with wildcards
+Scalar subscripting using a pattern subscript to get the index
+Array pattern subscripts with multiple backslashes
+Associative array lookup (direct subscripting)
+Associative array lookup (pattern subscripting)
+Associative array lookup (reverse subscripting)
+Illegal associative array assignment
 Scalar pattern subscripts without wildcards
 Scalar pattern subscripts that do not match
 Negative index applied to substitution result from empty array

@@ -166,6 +166,8 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
         "D05array.ztst" => "foo=(a b c d e f g); arr=(foo bar baz);",
         "D06subscript.ztst" => concat!(
             "s='Twinkle, twinkle, little *, [how] I [wonder] what?  You are!'; ",
+            r"a=('1' ']' '?' '\2' '\]' '\?' '\\3' '\\]' '\\?' '\\\4' '\\\]' '\\\?'); ",
+            "typeset -g -A A; A=($a); ",
             "typeset -a empty; array=(one two three four); ",
             "string=\"Why, if it isn't Officer Dibble\";",
         ),
