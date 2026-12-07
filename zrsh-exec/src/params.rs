@@ -54,6 +54,7 @@ pub(crate) enum Numeric {
 pub(crate) struct Parameter {
     pub data: Data,
     pub number: Numeric,
+    pub numeric_value: Option<arithmetic::Number>,
     pub exported: bool,
     pub readonly: bool,
     pub case: Option<bool>,
@@ -76,7 +77,24 @@ impl Shell<'_> {
             "0" => return Some(Data::Scalar(self.argzero.clone())),
             "$" => std::process::id().to_string(),
             "!" => "0".into(),
-            "-" => "569X".into(),
+            "-" => {
+                let mut flags = String::from("569F");
+                if self.options.contains("ignorebraces") {
+                    flags.push('I');
+                }
+                flags.push('X');
+                for (key, f) in [
+                    ("allexport", 'a'),
+                    ("norcs", 'f'),
+                    ("nounset", 'u'),
+                    ("shwordsplit", 'y'),
+                ] {
+                    if self.options.contains(key) {
+                        flags.push(f);
+                    }
+                }
+                flags
+            }
             "_" => return Some(Data::Scalar(self.previous_arg.clone())),
             "pipestatus" => {
                 return Some(Data::Array(
@@ -186,10 +204,27 @@ impl Shell<'_> {
         } else {
             (target, None)
         };
+        if index.is_none()
+            && let Ok(i) = name.parse::<usize>()
+        {
+            let v = data.scalar();
+            if i == 0 {
+                self.argzero = v;
+            } else if i <= 1_000_000 {
+                if self.positional.len() < i {
+                    self.positional.resize(i, vec![]);
+                }
+                self.positional[i - 1] = v;
+            } else {
+                return Err(Fault::error("invalid positional parameter"));
+            }
+            return Ok(());
+        }
         if !identifier(name) {
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
         let mut param = self.current(name);
+        param.exported |= self.options.contains("allexport");
         if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
@@ -217,7 +252,19 @@ impl Shell<'_> {
                     } else {
                         vec![]
                     };
-                    let (start, end) = self.indices(index, values.len())?;
+                    let (mut start, end) = self.indices(index, values.len())?;
+                    if start < 0 && end < 0 && index.trim_start().starts_with('-') {
+                        values.splice(0..0, data.fields());
+                        *current = if scalar {
+                            Data::Scalar(values.concat())
+                        } else {
+                            Data::Array(values)
+                        };
+                        return self.store_param(name, param);
+                    }
+                    if index.contains(',') && end >= 0 {
+                        start = start.max(0);
+                    }
                     if !(0..=1_000_000).contains(&start) || end < start {
                         return Err(Fault::error(format!(
                             "{name}: assignment to invalid subscript range"
@@ -267,11 +314,18 @@ impl Shell<'_> {
                 if append {
                     n = n.binary(
                         "+",
-                        self.math(&String::from_utf8_lossy(&param.data.scalar()))?,
+                        param.numeric_value.unwrap_or(arithmetic::Number::Int(0)),
                     )?;
                 }
+                param.numeric_value = Some(match param.number {
+                    Numeric::Integer => arithmetic::Number::Int(n.integer()),
+                    _ => arithmetic::Number::Float(n.float()),
+                });
                 let value = match param.number {
                     Numeric::Integer => n.integer().to_string(),
+                    Numeric::Fixed(_) | Numeric::Scientific(_) if !n.float().is_finite() => {
+                        n.text()
+                    }
                     Numeric::Fixed(p) => format!("{:.*}", p, n.float()),
                     Numeric::Scientific(p) => {
                         let s = format!("{:.*e}", p.saturating_sub(1), n.float());
@@ -328,9 +382,15 @@ impl Shell<'_> {
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
             return Err(Fault::error("invalid subscript"));
         }
+        let ksh = self.options.contains("ksharrays");
+        let zero = self.options.contains("kshzerosubscript");
         let index = |n: i64| {
             if n < 0 {
                 (len as i64).saturating_add(n)
+            } else if ksh {
+                n
+            } else if zero && n == 0 {
+                0
             } else {
                 n - 1
             }
@@ -392,9 +452,20 @@ impl Shell<'_> {
             if flag.is_empty() {
                 return Ok(map.get(&key).cloned().map(Data::Scalar));
             }
+            if flag.eq_ignore_ascii_case("r") {
+                let mut selected = BTreeMap::new();
+                for (k, v) in map {
+                    if crate::expansion::matches(&key, &v) {
+                        selected.insert(k, v);
+                        if flag == "r" {
+                            break;
+                        }
+                    }
+                }
+                return Ok((!selected.is_empty()).then_some(Data::Association(selected)));
+            }
             let mut found = vec![];
-            for (k, v) in map {
-                let field = if flag.eq_ignore_ascii_case("i") { k } else { v };
+            for (field, _) in map {
                 if crate::expansion::matches(&key, &field) {
                     found.push(field);
                     if matches!(flag, "i" | "r") {
@@ -426,6 +497,10 @@ impl Shell<'_> {
             } else {
                 range.into_iter().find(|&i| test(i))
             };
+            let found = found.or_else(|| {
+                (flag == "R" && self.options.contains("kshzerosubscript") && !fields.is_empty())
+                    .then_some(0)
+            });
             return Ok(if flag.eq_ignore_ascii_case("i") {
                 Some(Data::Scalar(
                     found
@@ -457,5 +532,81 @@ impl Shell<'_> {
         } else {
             Data::Array(slice)
         }))
+    }
+}
+
+fn declaration_word(bytes: &[u8]) -> Vec<u8> {
+    if !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:-".contains(b))
+    {
+        return bytes.to_vec();
+    }
+    let mut out = vec![b'\''];
+    for &b in bytes {
+        if b == b'\'' {
+            out.extend(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+impl Parameter {
+    pub fn declaration(&self, name: &str, one_per_line: bool) -> Vec<u8> {
+        let mut flags = String::new();
+        match self.data {
+            Data::Array(_) => flags.push('a'),
+            Data::Association(_) => flags.push('A'),
+            _ => {}
+        }
+        if self.readonly {
+            flags.push('r');
+        }
+        if self.exported {
+            flags.push('x');
+        }
+        if let Some(case) = self.case {
+            flags.push(if case { 'u' } else { 'l' });
+        }
+        match self.number {
+            Numeric::Integer => flags.push('i'),
+            Numeric::Fixed(_) => flags.push('F'),
+            Numeric::Scientific(_) => flags.push('E'),
+            _ => {}
+        }
+        let mut out = b"typeset ".to_vec();
+        if !flags.is_empty() {
+            out.push(b'-');
+            out.extend(flags.bytes());
+            out.push(b' ');
+        }
+        out.extend(name.bytes());
+        out.push(b'=');
+        let items = match &self.data {
+            Data::Scalar(v) => {
+                out.extend(declaration_word(v));
+                return out;
+            }
+            Data::Array(v) => v.iter().map(|v| declaration_word(v)).collect::<Vec<_>>(),
+            Data::Association(map) => map
+                .iter()
+                .map(|(k, v)| {
+                    [&b"["[..], &declaration_word(k), b"]=", &declaration_word(v)].concat()
+                })
+                .collect(),
+        };
+        out.push(b'(');
+        for item in &items {
+            out.extend(if one_per_line { &b"\n  "[..] } else { b" " });
+            out.extend(item);
+        }
+        if !items.is_empty() {
+            out.push(if one_per_line { b'\n' } else { b' ' });
+        }
+        out.push(b')');
+        out
     }
 }

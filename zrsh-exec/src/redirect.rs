@@ -103,12 +103,22 @@ impl Redirections {
                             ">>" | ">>|" | ">>!" => opts.append(true).create(true),
                             _ => opts.write(true).truncate(true).create(true),
                         };
+                        #[cfg(windows)]
+                        let path = if bytes == b"/dev/null" {
+                            std::path::PathBuf::from("NUL")
+                        } else {
+                            shell.cwd.join(word::native(&bytes)?)
+                        };
+                        #[cfg(unix)]
                         let path = shell.cwd.join(word::native(&bytes)?);
                         Arc::new(opts.open(path).map_err(|e| Fault::path(&name, e))?)
                     }
                     op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
                 }
             };
+            if !shell.options.contains("multios") {
+                self.connected.remove(&fd);
+            }
             self.connect(
                 fd,
                 file,

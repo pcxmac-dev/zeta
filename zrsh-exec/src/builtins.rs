@@ -8,9 +8,33 @@ const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
 ];
 const BUILTINS: &[&str] = &[
-    ":", "true", "false", "echo", "print", "printf", "read", "set", "setopt", "unsetopt", "shift",
-    "test", "[", "let", "eval", "source", ".", "type", "which", "whence", "pwd", "cd", "exit",
-    "return", "unset",
+    ":",
+    "true",
+    "false",
+    "echo",
+    "print",
+    "printf",
+    "read",
+    "set",
+    "setopt",
+    "unsetopt",
+    "shift",
+    "test",
+    "[",
+    "let",
+    "eval",
+    "source",
+    ".",
+    "type",
+    "which",
+    "whence",
+    "pwd",
+    "cd",
+    "exit",
+    "return",
+    "unset",
+    "break",
+    "unfunction",
 ];
 enum Initializer {
     Value(Data),
@@ -123,7 +147,9 @@ impl Shell<'_> {
                 if let Some((key, cat)) = item.key {
                     let key = String::from_utf8_lossy(&key);
                     let n = self.math(&key)?.integer();
-                    next = if n > 0 {
+                    next = if self.options.contains("ksharrays") && n >= 0 {
+                        n as usize
+                    } else if n > 0 {
                         (n - 1) as usize
                     } else if n < 0 {
                         (values.len() as i64 + n) as usize
@@ -301,11 +327,9 @@ impl Shell<'_> {
             }
             let mut p = self.current(name);
             if flags.contains('p') {
-                writeln!(
-                    platform::file(fds, 1)?,
-                    "typeset {name}={}",
-                    String::from_utf8_lossy(&p.data.scalar())
-                )?;
+                let mut out = platform::file(fds, 1)?;
+                out.write_all(&p.declaration(name, precision == 1))?;
+                writeln!(out)?;
                 continue;
             }
             if !self.scopes.is_empty() && !flags.contains('g') && kind != "export" {
@@ -380,9 +404,22 @@ impl Shell<'_> {
             return None;
         }
         Some((|| match name {
+            "break" => {
+                self.jump = Some(Jump::Break);
+                Ok(0)
+            }
+            "unfunction" => {
+                let mut status = 0;
+                for name in args {
+                    if self.functions.remove(name).is_none() {
+                        status = 1;
+                    }
+                }
+                Ok(status)
+            }
             "pwd" => {
                 let path = if args.first().is_some_and(|s| s == b"-P") {
-                    self.cwd.canonicalize()?
+                    platform::physical_directory(&self.cwd)?
                 } else {
                     self.cwd.clone()
                 };
@@ -427,6 +464,12 @@ impl Shell<'_> {
                         }
                         self.store_param(name, p)?;
                     } else {
+                        if name == "OLDPWD" {
+                            self.old_cwd = None;
+                        }
+                        if name == "argv" {
+                            self.positional.clear();
+                        }
                         self.variables.remove(name);
                         self.environment.remove(name);
                     }
@@ -471,7 +514,11 @@ impl Shell<'_> {
                 let path = if direct.is_file() {
                     direct
                 } else {
-                    self.find_command(native).unwrap_or(direct)
+                    let path = self.environment.get("PATH").unwrap_or_default();
+                    env::split_paths(path)
+                        .map(|p| self.cwd.join(p).join(native))
+                        .find(|p| p.is_file())
+                        .unwrap_or(direct)
                 };
                 let code =
                     std::fs::read(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
@@ -480,7 +527,12 @@ impl Shell<'_> {
                 } else {
                     Some(std::mem::replace(&mut self.positional, argv.to_vec()))
                 };
+                let zero = self.argzero.clone();
+                if self.options.contains("functionargzero") {
+                    self.argzero = file.clone();
+                }
                 let result = self.evaluate(&code, &path.to_string_lossy(), fds, None);
+                self.argzero = zero;
                 if let Some(old) = old {
                     self.positional = old;
                 }
@@ -609,7 +661,10 @@ impl Shell<'_> {
                         self.option(
                             match f {
                                 'u' => "nounset",
-                                'f' => "noglob",
+                                'F' => "noglob",
+                                'I' => "ignorebraces",
+                                'y' => "shwordsplit",
+                                'f' => "norcs",
                                 'a' => "allexport",
                                 _ => return Err(Fault::error(format!("bad option: {f}"))),
                             },
@@ -631,6 +686,7 @@ impl Shell<'_> {
             "nounset" => ("nounset", false),
             "unset" => ("nounset", true),
             "noglob" => ("glob", true),
+            "norcs" => ("norcs", false),
             s if s.starts_with("no") => (&s[2..], true),
             s => (s, false),
         };
@@ -654,6 +710,11 @@ impl Shell<'_> {
                 | "multios"
                 | "pipefail"
                 | "bsdecho"
+                | "norcs"
+                | "forcefloat"
+                | "ksharrays"
+                | "kshzerosubscript"
+                | "cdsilent"
         ) {
             return Err(Fault::error(format!("no such option: {name}")));
         }
@@ -663,6 +724,56 @@ impl Shell<'_> {
             self.options.remove(key);
         }
         Ok(())
+    }
+    pub(super) fn condition(&mut self, cond: &Condition<'_>, fds: &Descriptors) -> Result<bool> {
+        match cond {
+            Condition::Not(v) => Ok(!self.condition(v, fds)?),
+            Condition::And(list) => {
+                for v in list {
+                    if !self.condition(v, fds)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Condition::Or(list) => {
+                for v in list {
+                    if self.condition(v, fds)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Condition::Word(w) => Ok(!self.scalar(w, fds)?.is_empty()),
+            Condition::Prefix {
+                operator,
+                arguments,
+            } => {
+                let mut args = vec![operator.as_bytes().into()];
+                for w in arguments {
+                    args.push(self.scalar(w, fds)?);
+                }
+                self.test(&args)
+            }
+            Condition::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                let left = self.scalar(left, fds)?;
+                let value = self.scalar(right, fds)?;
+                if matches!(*operator, "=" | "==" | "!=") {
+                    let hit = if right.contains(['\'', '"', '\\']) {
+                        left == value
+                    } else {
+                        expansion::matches(&value, &left)
+                    };
+                    Ok(hit != (*operator == "!="))
+                } else {
+                    self.test(&[left, operator.as_bytes().into(), value])
+                }
+            }
+        }
     }
     fn test(&mut self, args: &[Vec<u8>]) -> Result<bool> {
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
@@ -682,6 +793,10 @@ impl Shell<'_> {
                     b"-L" | b"-h" => path.is_symlink(),
                     b"-r" => std::fs::File::open(path).is_ok(),
                     b"-w" => path.metadata().is_ok_and(|m| !m.permissions().readonly()),
+                    b"-o" => {
+                        let key = text(v).to_ascii_lowercase().replace('_', "");
+                        self.options.contains(&key)
+                    }
                     b"-v" => self.get(&text(v)).is_some(),
                     _ => return Err(Fault::error(format!("unknown condition: {}", text(op)))),
                 })
@@ -733,6 +848,7 @@ impl Shell<'_> {
     }
 
     fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut timeout = None;
         let (mut fd, mut delim, mut count) = (0, b'\n', None);
         let (mut raw, mut array, mut echo, mut assign, mut query) =
             (false, false, false, true, false);
@@ -753,6 +869,30 @@ impl Shell<'_> {
                     b'e' => {
                         echo = true;
                         assign = false;
+                    }
+                    b't' => {
+                        let value = if !rest.is_empty() {
+                            Some(rest)
+                        } else if let Some((v, t)) = args.split_first()
+                            && v.first().is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+                        {
+                            args = t;
+                            Some(v.as_slice())
+                        } else {
+                            None
+                        };
+                        let seconds = if let Some(v) = value {
+                            String::from_utf8_lossy(v)
+                                .parse::<f64>()
+                                .map_err(|_| Fault::error("invalid timeout"))?
+                        } else {
+                            0.0
+                        };
+                        timeout = Some(
+                            std::time::Duration::try_from_secs_f64(seconds)
+                                .map_err(|_| Fault::error("invalid timeout"))?,
+                        );
+                        break;
                     }
                     b'q' => {
                         query = true;
@@ -796,6 +936,12 @@ impl Shell<'_> {
             }
         }
         let mut input = platform::file(fds, fd)?;
+        if let Some(timeout) = timeout
+            && !platform::ready(input, timeout)?
+        {
+            return Ok(1);
+        }
+        let mut protected = vec![];
         let mut bytes = vec![];
         let mut ended = false;
         let mut escaped = false;
@@ -815,6 +961,7 @@ impl Shell<'_> {
             }
             if !escaped || c != b'\n' {
                 bytes.push(c);
+                protected.push(escaped);
             }
             escaped = false;
         }
@@ -831,26 +978,43 @@ impl Shell<'_> {
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect()
         };
-        let parts = self.split_fields(&bytes);
+        let ifs = self.ifs();
+        let parts = expansion::field_ranges(&bytes, &ifs, &protected);
         if array {
             if echo {
                 for v in &parts {
                     let mut out = platform::file(fds, 1)?;
-                    out.write_all(v)?;
+                    out.write_all(&bytes[v.clone()])?;
                     writeln!(out)?;
                 }
             }
             if assign {
-                self.assign(&names[0], Data::Array(parts), false, fds)?;
+                self.assign(
+                    &names[0],
+                    Data::Array(parts.into_iter().map(|r| bytes[r].to_vec()).collect()),
+                    false,
+                    fds,
+                )?;
             }
         } else {
             for (i, name) in names.iter().enumerate() {
-                let v = if names.len() == 1 {
+                let v = if count.is_some() {
                     bytes.clone()
                 } else if i + 1 == names.len() {
-                    parts.get(i..).unwrap_or_default().join(&b' ')
+                    let start = parts.get(i).map_or(bytes.len(), |r| r.start);
+                    let mut end = bytes.len();
+                    while end > start
+                        && !protected[end - 1]
+                        && matches!(bytes[end - 1], b' ' | b'\t' | b'\n')
+                        && ifs.contains(&bytes[end - 1])
+                    {
+                        end -= 1;
+                    }
+                    bytes[start..end].to_vec()
                 } else {
-                    parts.get(i).cloned().unwrap_or_default()
+                    parts
+                        .get(i)
+                        .map_or_else(Vec::new, |r| bytes[r.clone()].to_vec())
                 };
                 if echo {
                     let mut out = platform::file(fds, 1)?;

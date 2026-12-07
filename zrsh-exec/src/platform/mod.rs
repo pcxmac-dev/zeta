@@ -21,7 +21,7 @@ mod windows;
 #[cfg(windows)]
 use windows as os;
 
-pub(crate) use os::{Child, pipe};
+pub(crate) use os::{Child, pipe, ready};
 pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 
 // Subshells and upstream pipeline stages inherit a snapshot. Writes are local
@@ -152,4 +152,35 @@ pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf
     dirs.into_iter()
         .flat_map(|dir| os::candidates(dir.join(path), environment))
         .collect()
+}
+
+pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        unix::user_home(name)
+    }
+    #[cfg(windows)]
+    {
+        let user = env::var_os("USERNAME")?;
+        user.as_encoded_bytes()
+            .eq_ignore_ascii_case(name)
+            .then(|| env::var_os("USERPROFILE"))
+            .flatten()
+            .map(|s| s.as_encoded_bytes().to_vec())
+    }
+}
+
+pub fn physical_directory(path: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    #[cfg(windows)]
+    let path = if let Some(s) = path.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{unc}"))
+        } else {
+            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s))
+        }
+    } else {
+        path
+    };
+    directory(&path)
 }

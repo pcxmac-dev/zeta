@@ -30,6 +30,8 @@ impl Number {
     pub fn text(self) -> String {
         match self {
             Int(i) => i.to_string(),
+            Float(f) if f == f64::INFINITY => "Inf".into(),
+            Float(f) if f == f64::NEG_INFINITY => "-Inf".into(),
             Float(f) if f.is_finite() && f.fract() == 0.0 => format!("{f}."),
             Float(f) => f.to_string(),
         }
@@ -48,7 +50,7 @@ impl Number {
             "+" if ints => Int(a.wrapping_add(b)),
             "-" if ints => Int(a.wrapping_sub(b)),
             "*" if ints => Int(a.wrapping_mul(b)),
-            "/" | "%" if !rhs.truth() => return Err(Fault::error("division by zero")),
+            "/" | "%" if ints && !rhs.truth() => return Err(Fault::error("division by zero")),
             "/" if ints => Int(a.wrapping_div(b)),
             "%" if ints => Int(a.wrapping_rem(b)),
             "**" if ints && b >= 0 => {
@@ -218,7 +220,16 @@ impl<'a> Parser<'a, '_, '_> {
                 let (name, index) = name
                     .split_once('[')
                     .map_or((name.as_ref(), None), |(n, i)| (n, i.strip_suffix(']')));
-                let mut value = self.shell.get(name).unwrap_or_default();
+                if index.is_none()
+                    && let Some(n) = self.shell.current(name).numeric_value
+                {
+                    return Ok(n);
+                }
+                let parameter = self.shell.get(name);
+                if parameter.is_none() && self.shell.options.contains("nounset") {
+                    return Err(Fault::error(format!("{name}: parameter not set")));
+                }
+                let mut value = parameter.unwrap_or_default();
                 if let Some(sub) = index {
                     value = self
                         .shell
@@ -235,6 +246,14 @@ impl<'a> Parser<'a, '_, '_> {
             return Err(bad("lvalue required"));
         };
         if active {
+            if !name.contains('[') && self.shell.get(name).is_none() {
+                let mut p = self.shell.current(name);
+                p.number = match n {
+                    Int(_) => params::Numeric::Integer,
+                    Float(_) => params::Numeric::Scientific(10),
+                };
+                self.shell.store_param(name, p)?;
+            }
             self.shell.assign(
                 name,
                 Data::Scalar(n.text().into_bytes()),
@@ -252,7 +271,33 @@ impl<'a> Parser<'a, '_, '_> {
             return Err(bad("expression nested too deeply"));
         }
         self.rest = self.rest.trim_start();
-        let mut lhs = if let Some(tail) = self.rest.strip_prefix('(') {
+        let mut lhs = if let Some(tail) = self.rest.strip_prefix("##") {
+            let mut chars = tail.chars();
+            let c = chars
+                .next()
+                .ok_or_else(|| bad("character missing after ##"))?;
+            self.rest = chars.as_str();
+            Operand::Number(Int(i64::from(c as u32)))
+        } else if let Some(tail) = self.rest.strip_prefix('#') {
+            let n = tail
+                .find(|c: char| !(c == '_' || c.is_alphanumeric()))
+                .unwrap_or(tail.len());
+            if n == 0 {
+                return Err(bad("parameter name expected"));
+            }
+            self.rest = &tail[n..];
+            let bytes = if active {
+                self.shell.get(&tail[..n]).unwrap_or_default().scalar()
+            } else {
+                vec![]
+            };
+            let code = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.chars().next())
+                .map(|c| c as u32)
+                .unwrap_or_else(|| u32::from(bytes.first().copied().unwrap_or(0)));
+            Operand::Number(Int(i64::from(code)))
+        } else if let Some(tail) = self.rest.strip_prefix('(') {
             self.rest = tail;
             let n = self.expr(1, active, depth + 1)?;
             self.rest = self
@@ -303,7 +348,11 @@ impl<'a> Parser<'a, '_, '_> {
                 end += crate::expansion::balanced(&text[end..], '[', ']')?;
             }
             self.rest = &text[end..];
-            if variable {
+            if text[..end].eq_ignore_ascii_case("inf") {
+                Operand::Number(Float(f64::INFINITY))
+            } else if text[..end].eq_ignore_ascii_case("nan") {
+                Operand::Number(Float(f64::NAN))
+            } else if variable {
                 let name = &text[..end];
                 if active
                     && let Some((base, index)) = name.split_once('[')
@@ -360,6 +409,13 @@ impl<'a> Parser<'a, '_, '_> {
                 && !(op.starts_with("&&") && !left.truth() || op.starts_with("||") && left.truth());
             let right = self.expr(if p == 2 { p } else { p + 1 }, evaluate, depth + 1)?;
             let rhs = self.value(&right, evaluate)?;
+            let (left, rhs) = if self.shell.options.contains("forcefloat")
+                && matches!(op, "+" | "-" | "*" | "/" | "%" | "**")
+            {
+                (Float(left.float()), Float(rhs.float()))
+            } else {
+                (left, rhs)
+            };
             let result = if !active {
                 Int(0)
             } else if p == 2 {
@@ -378,6 +434,14 @@ impl<'a> Parser<'a, '_, '_> {
     }
 }
 impl Shell<'_> {
+    pub fn math_word(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
+        if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
+            return self.math(expr);
+        }
+        // Leading space keeps unary '~' in arithmetic context during substitution.
+        let bytes = self.scalar(&format!(" {expr}"), fds)?;
+        self.math(&String::from_utf8_lossy(&bytes))
+    }
     pub fn math(&mut self, text: &str) -> Result<Number> {
         if text.trim().is_empty() {
             return Ok(Int(0));

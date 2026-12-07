@@ -35,6 +35,7 @@ pub struct Status {
 enum Jump {
     Exit,
     Return,
+    Break,
     Unsupported,
 }
 enum Stage {
@@ -65,6 +66,11 @@ impl Fault {
         }
     }
     fn path(path: &str, e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::NotFound && path.contains(['*', '?', '[']) {
+            return Self::error(format!(
+                "no such file or directory: {path} (NO_GLOB keeps filename patterns literal)"
+            ));
+        }
         let msg = match e.kind() {
             io::ErrorKind::NotFound => "no such file or directory".into(),
             io::ErrorKind::PermissionDenied => "permission denied".into(),
@@ -512,6 +518,9 @@ impl<'a> Shell<'a> {
                         break;
                     }
                 }
+                if self.jump == Some(Jump::Break) {
+                    self.jump = None;
+                }
                 Ok(result)
             }
             Form::For {
@@ -534,7 +543,28 @@ impl<'a> Shell<'a> {
                         break;
                     }
                 }
+                if self.jump == Some(Jump::Break) {
+                    self.jump = None;
+                }
                 Ok(code)
+            }
+            Form::For {
+                header: Iteration::Arithmetic([init, test, step]),
+                body,
+            } => {
+                self.math_word(init, fds)?;
+                let mut status = 0;
+                while test.trim().is_empty() || self.math_word(test, fds)?.truth() {
+                    status = self.list(body, fds);
+                    if self.jump.is_some() {
+                        break;
+                    }
+                    self.math_word(step, fds)?;
+                }
+                if self.jump == Some(Jump::Break) {
+                    self.jump = None;
+                }
+                Ok(status)
             }
             Form::Case { subject, arms } => {
                 let subject = self.scalar(subject, fds)?;
@@ -546,7 +576,8 @@ impl<'a> Shell<'a> {
                         if matches {
                             break;
                         }
-                        matches = self.scalar(pattern, fds)? == subject;
+                        matches =
+                            expansion::matches(&self.pattern_argument(pattern, fds)?, &subject);
                     }
                     if matches {
                         result = self.list(&arm.body, fds);
@@ -571,7 +602,9 @@ impl<'a> Shell<'a> {
                 }
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
-                    return self.function_scope(None, &args, |sh| Ok(sh.list(body, fds)));
+                    let status = self.function_scope(None, &args, |sh| Ok(sh.list(body, fds)));
+                    self.previous_arg = args.last().cloned().unwrap_or_default();
+                    return status;
                 }
                 for name in names {
                     let key = self.scalar(name, fds)?;
@@ -583,12 +616,27 @@ impl<'a> Shell<'a> {
                 }
                 Ok(0)
             }
-            Form::Arithmetic(expr) => Ok(i32::from(!self.math(expr)?.truth())),
+            Form::Arithmetic(expr) => self
+                .math_word(expr, fds)
+                .map(|v| i32::from(!v.truth()))
+                .map_err(|e| Fault { code: 2, ..e }),
+            Form::Repeat { count, body } => {
+                let n = self.math_word(count, fds)?.integer();
+                let mut status = 0;
+                for _ in 0..n {
+                    status = self.list(body, fds);
+                    if self.jump.is_some() {
+                        break;
+                    }
+                }
+                if self.jump == Some(Jump::Break) {
+                    self.jump = None;
+                }
+                Ok(status)
+            }
+            Form::Test(cond) => Ok(i32::from(!self.condition(cond, fds)?)),
             other => Err(Fault::unsupported(match other {
-                Form::For { .. } => "non-literal for loop",
                 Form::Select { .. } => "select",
-                Form::Repeat { .. } => "repeat",
-                Form::Test(_) => "[[",
                 Form::Always { .. } => "always",
                 Form::Time(_) => "time",
                 _ => unreachable!(),
@@ -691,11 +739,22 @@ impl<'a> Shell<'a> {
     }
 
     fn cd(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let args = if args.first().is_some_and(|s| s == b"--") {
-            &args[1..]
-        } else {
-            args
-        };
+        let mut args = args;
+        let mut physical = false;
+        let mut quiet = false;
+        while let Some((first, tail)) = args.split_first() {
+            match first.as_slice() {
+                b"--" => {
+                    args = tail;
+                    break;
+                }
+                b"-P" => physical = true,
+                b"-L" => physical = false,
+                b"-q" => quiet = true,
+                _ => break,
+            }
+            args = tail;
+        }
         let dest = match args {
             [] => PathBuf::from(word::native(
                 &self
@@ -710,26 +769,65 @@ impl<'a> Shell<'a> {
             [s] => PathBuf::from(word::native(s)?),
             _ => return Err(Fault::error("too many arguments")),
         };
-        let direct = platform::directory(&self.cwd.join(&dest));
-        let mut searched = false;
-        let path = match direct {
-            Ok(path) => path,
-            Err(e) if dest.is_relative() && !dest.starts_with(".") && !dest.starts_with("..") => {
-                let cdpath = self.get("CDPATH").unwrap_or_default().scalar();
-                let path = env::split_paths(word::native(&cdpath)?)
-                    .find_map(|dir| platform::directory(&self.cwd.join(dir).join(&dest)).ok())
-                    .ok_or_else(|| Fault::path(&dest.to_string_lossy(), e))?;
-                searched = true;
-                path
+        let mut search = vec![];
+        if dest.is_relative() && !dest.starts_with(".") && !dest.starts_with("..") {
+            if let Some(Parameter {
+                data: Data::Array(dirs),
+                ..
+            }) = self.variables.get("cdpath")
+            {
+                for d in dirs {
+                    search.push(PathBuf::from(word::native(d)?));
+                }
+            } else if let Some(value) = self.get("CDPATH") {
+                search.extend(env::split_paths(word::native(&value.scalar())?));
             }
-            Err(e) => return Err(Fault::path(&dest.to_string_lossy(), e)),
-        };
+        }
+        if !search
+            .iter()
+            .any(|p| p.as_os_str().is_empty() || p == std::path::Path::new("."))
+        {
+            search.insert(0, PathBuf::new());
+        }
+        let mut failure = None;
+        let mut selected = None;
+        for dir in search {
+            let candidate = self.cwd.join(&dir).join(&dest);
+            let result = if physical {
+                platform::physical_directory(&candidate)
+            } else {
+                platform::directory(&candidate)
+            };
+            match result {
+                Ok(path) => {
+                    selected = Some((
+                        path,
+                        !dir.as_os_str().is_empty() && dir != std::path::Path::new("."),
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    if failure.is_none() || e.kind() != io::ErrorKind::NotFound {
+                        failure = Some(e);
+                    }
+                }
+            }
+        }
+        let (path, searched) = selected.ok_or_else(|| {
+            Fault::path(
+                &dest.to_string_lossy(),
+                failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()),
+            )
+        })?;
         self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
         let old = self.old_cwd.clone().unwrap();
         let cwd = self.cwd.clone();
         self.environment.set("OLDPWD", old.as_os_str());
         self.environment.set("PWD", cwd.as_os_str());
-        if searched || args.first().is_some_and(|s| s == b"-") {
+        if !quiet
+            && !self.options.contains("cdsilent")
+            && (searched || args.first().is_some_and(|s| s == b"-"))
+        {
             writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
         }
         Ok(0)
@@ -752,7 +850,7 @@ impl<'a> Shell<'a> {
                     let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {
                         Fault::path(&name, e).message
                     } else {
-                        format!("command not found: {name}")
+                        if name.contains(['*','?','[']) {format!("command not found: {name} (NO_GLOB keeps filename patterns literal)")}else{format!("command not found: {name}")}
                     };
                     (127, message)
                 } else {

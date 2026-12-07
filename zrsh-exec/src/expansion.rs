@@ -97,36 +97,60 @@ struct Field {
     keep: bool,
 }
 impl Field {
-    fn expand(self, out: &mut Vec<Vec<u8>>) -> Result<()> {
-        let mut pending = vec![self];
-        while let Some(field) = pending.pop() {
-            let mut opens = vec![];
-            let mut choice = None;
-            for &at in &field.syntax {
-                match field.bytes[at] {
-                    b'{' => opens.push(at),
+    fn part(&self, range: std::ops::Range<usize>) -> Self {
+        let syntax = self
+            .syntax
+            .iter()
+            .copied()
+            .filter(|i| range.contains(i))
+            .map(|i| i - range.start)
+            .collect();
+        Self {
+            bytes: self.bytes[range].to_vec(),
+            syntax,
+            keep: true,
+        }
+    }
+    fn append(&mut self, other: &Field) {
+        self.syntax
+            .extend(other.syntax.iter().map(|i| self.bytes.len() + i));
+        self.bytes.extend(&other.bytes);
+    }
+    fn alternatives(&self) -> Result<Option<(usize, usize, Vec<Field>)>> {
+        // Prefer the outermost choice. A comma in a nested pair belongs to that pair.
+        for (index, &open) in self
+            .syntax
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| self.bytes[**i] == b'{')
+        {
+            let mut depth = 0;
+            let mut commas = vec![];
+            for &at in &self.syntax[index + 1..] {
+                match self.bytes[at] {
+                    b'{' => depth += 1,
+                    b'}' if depth > 0 => depth -= 1,
+                    b',' if depth == 0 => commas.push(at),
                     b'}' => {
-                        if let Some(start) = opens.pop() {
-                            let inner = &field.bytes[start + 1..at];
-                            let commas: Vec<_> = field
-                                .syntax
-                                .iter()
-                                .copied()
-                                .filter(|&i| i > start && i < at && field.bytes[i] == b',')
+                        if !commas.is_empty() {
+                            let mut start = open + 1;
+                            let values = commas
+                                .into_iter()
+                                .chain([at])
+                                .map(|end| {
+                                    let v = self.part(start..end);
+                                    start = end + 1;
+                                    v
+                                })
                                 .collect();
-                            if !commas.is_empty() {
-                                let mut values = vec![];
-                                let mut lo = start + 1;
-                                for hi in commas.into_iter().chain(std::iter::once(at)) {
-                                    values.push(field.bytes[lo..hi].to_vec());
-                                    lo = hi + 1;
-                                }
-                                choice = Some((start, at, values));
-                                break;
-                            }
-                            if let Ok(s) = std::str::from_utf8(inner)
-                                && let Some((a, b)) = s.split_once("..")
-                                && field.syntax.iter().any(|&i| i == start + 1 + a.len())
+                            return Ok(Some((open, at, values)));
+                        }
+                        if let Ok(s) = std::str::from_utf8(&self.bytes[open + 1..at])
+                            && let Some((a, b)) = s.split_once("..")
+                        {
+                            let dot = open + 1 + a.len();
+                            if self.syntax.binary_search(&dot).is_ok()
+                                && self.syntax.binary_search(&(dot + 1)).is_ok()
                                 && let (Ok(lo), Ok(hi)) = (a.parse::<i64>(), b.parse::<i64>())
                             {
                                 let size = lo.abs_diff(hi);
@@ -140,51 +164,67 @@ impl Field {
                                 };
                                 let values = (0..=size)
                                     .map(|n| {
-                                        format!(
-                                            "{:0width$}",
-                                            if lo <= hi {
-                                                lo + n as i64
-                                            } else {
-                                                lo - n as i64
-                                            }
-                                        )
-                                        .into_bytes()
+                                        let i = if lo <= hi {
+                                            lo + n as i64
+                                        } else {
+                                            lo - n as i64
+                                        };
+                                        Field {
+                                            bytes: format!("{i:0width$}").into_bytes(),
+                                            keep: true,
+                                            syntax: vec![],
+                                        }
                                     })
                                     .collect();
-                                choice = Some((start, at, values));
-                                break;
+                                return Ok(Some((open, at, values)));
                             }
                         }
+                        break;
                     }
                     _ => {}
                 }
             }
-            if let Some((lo, hi, values)) = choice {
+        }
+        Ok(None)
+    }
+    fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> {
+        let mut pending = vec![self];
+        while let Some(field) = pending.pop() {
+            if let Some((open, close, values)) = field.alternatives()? {
                 if pending.len() + out.len() + values.len() > 100_000 {
                     return Err(Fault::error("brace expansion too large"));
                 }
-                for v in values.into_iter().rev() {
-                    let syntax = field
-                        .syntax
-                        .iter()
-                        .filter_map(|&i| {
-                            if i < lo {
-                                Some(i)
-                            } else if i > hi {
-                                Some(i - (hi + 1 - lo) + v.len())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    pending.push(Field {
-                        bytes: [&field.bytes[..lo], &v, &field.bytes[hi + 1..]].concat(),
-                        syntax,
-                        keep: true,
-                    });
+                let before = field.part(0..open);
+                let after = field.part(close + 1..field.bytes.len());
+                for value in values.into_iter().rev() {
+                    let mut f = before.clone();
+                    f.append(&value);
+                    f.append(&after);
+                    pending.push(f);
                 }
             } else if field.keep || !field.bytes.is_empty() {
-                out.push(field.bytes);
+                let mut bytes = field.bytes;
+                if bytes.starts_with(b"~") && field.syntax.first() == Some(&0) {
+                    let end = bytes.iter().position(|&b| b == b'/').unwrap_or(bytes.len());
+                    let name = &bytes[1..end];
+                    let home = match name {
+                        b"" => sh.get("HOME"),
+                        b"+" => sh.get("PWD"),
+                        b"-" => sh.get("OLDPWD"),
+                        _ => sh
+                            .get(&String::from_utf8_lossy(name))
+                            .filter(|v| v.clone().scalar().starts_with(b"/"))
+                            .or_else(|| platform::user_home(name).map(Data::Scalar)),
+                    }
+                    .ok_or_else(|| {
+                        Fault::error(format!(
+                            "no such user or named directory: {}",
+                            String::from_utf8_lossy(name)
+                        ))
+                    })?;
+                    bytes.splice(..end, home.scalar());
+                }
+                out.push(bytes);
             }
         }
         Ok(())
@@ -229,27 +269,15 @@ impl Shell<'_> {
     pub fn scalar(&mut self, word: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         Ok(self.expand(word, fds, true)?.join(&b' '))
     }
+    pub fn ifs(&mut self) -> Vec<u8> {
+        self.get("IFS")
+            .map_or_else(|| b" \t\n\0".to_vec(), Data::scalar)
+    }
     pub fn split_fields(&mut self, s: &[u8]) -> Vec<Vec<u8>> {
-        let ifs = self
-            .get("IFS")
-            .map_or_else(|| b" \t\n\0".to_vec(), Data::scalar);
-        if ifs.is_empty() {
-            return vec![s.to_vec()];
-        }
-        let mut fields = vec![];
-        let mut start = 0;
-        for (i, &b) in s.iter().enumerate() {
-            if ifs.contains(&b) {
-                if i > start || !b.is_ascii_whitespace() {
-                    fields.push(s[start..i].to_vec());
-                }
-                start = i + 1;
-            }
-        }
-        if start < s.len() {
-            fields.push(s[start..].to_vec());
-        }
-        fields
+        field_ranges(s, &self.ifs(), &[])
+            .into_iter()
+            .map(|r| s[r].to_vec())
+            .collect()
     }
     fn capture(&mut self, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
         let file = Arc::new(tempfile::tempfile()?);
@@ -281,7 +309,6 @@ impl Shell<'_> {
         let mut quote = None;
         let mut i = 0;
         while i < raw.len() {
-            let start = i;
             let c = raw[i..].chars().next().unwrap();
             i += c.len_utf8();
             let tail = &raw[i..];
@@ -296,7 +323,7 @@ impl Shell<'_> {
             }
             if quote.is_none() && matches!(c, '"' | '\'') {
                 quote = Some(c);
-                if !(tail.starts_with("$@\"") || tail.starts_with("${(@)")) {
+                if tail.starts_with(c) {
                     field.keep = true;
                 }
                 continue;
@@ -345,7 +372,6 @@ impl Shell<'_> {
                     }
                     self.capture(&word::bytes(&code, self.encoding), fds)?
                 } else {
-                    let end = zrsh_parse::command_sub_end(&tail[1..], self.encoding);
                     let arithmetic = tail.starts_with("((")
                         && balanced(tail, '(', ')').ok().is_some_and(|n| {
                             tail[..n].ends_with("))")
@@ -354,12 +380,12 @@ impl Shell<'_> {
                     if arithmetic {
                         let n = balanced(tail, '(', ')')?;
                         i += n;
-                        let expression = self.scalar(&tail[2..n - 2], fds)?;
-                        let value = self.math(&String::from_utf8_lossy(&expression))?;
+                        let value = self.math_word(&tail[2..n - 2], fds)?;
                         field.bytes.extend(value.text().bytes());
                         continue;
                     }
-                    let n = end.map_err(|e| Fault::error(e.message))?;
+                    let n = zrsh_parse::command_sub_end(&tail[1..], self.encoding)
+                        .map_err(|e| Fault::error(e.message))?;
                     i += 1 + n;
                     self.capture(&word::bytes(&tail[1..n], self.encoding), fds)?
                 };
@@ -381,40 +407,20 @@ impl Shell<'_> {
                             && name_len(&tail[1..]) > 0,
                     );
                     let mut n = prefix + name_len(&tail[prefix..]);
-                    if tail[n..].starts_with('[') {
+                    if !self.options.contains("ksharrays") && tail[n..].starts_with('[') {
                         n += balanced(&tail[n..], '[', ']')?;
                     }
                     (&tail[..n], n)
                 };
                 i += n;
                 self.parameter(expr, quoted, fds)?.fields()
-            } else if c == '~' && start == 0 && quote.is_none() {
-                let n = tail.find('/').unwrap_or(tail.len());
-                let key = match &tail[..n] {
-                    "" => "HOME",
-                    "+" => "PWD",
-                    "-" => "OLDPWD",
-                    user => {
-                        return Err(Fault::error(format!(
-                            "no such user or named directory: {user}"
-                        )));
-                    }
-                };
-                i += n;
-                vec![
-                    self.get(key)
-                        .or_else(|| self.get("USERPROFILE"))
-                        .unwrap_or_default()
-                        .scalar(),
-                ]
             } else {
                 if quote.is_none() && matches!(c, '=' | '<' | '>') && tail.starts_with('(') {
                     return Err(Fault::unsupported("process substitution"));
                 }
                 if quote.is_none()
-                    && !single
-                    && "{,}.".contains(c)
-                    && !self.options.contains("ignorebraces")
+                    && (c == '~'
+                        || !single && "{,}.".contains(c) && !self.options.contains("ignorebraces"))
                 {
                     field.syntax.push(field.bytes.len());
                 }
@@ -438,14 +444,58 @@ impl Shell<'_> {
         }
         let mut out = vec![];
         for field in fields {
-            field.expand(&mut out)?;
+            field.expand(self, &mut out)?;
         }
         Ok(out)
     }
 }
 
 impl Shell<'_> {
+    pub fn pattern_argument(&mut self, raw: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        // Preserve literal metacharacters through quote removal. Escaped bytes
+        // are quoted for the parameter matcher, independently of filename globbing.
+        if !raw.contains(['\'', '"', '\\']) {
+            return self.scalar(raw, fds);
+        }
+        let mut out = vec![];
+        let mut start = 0;
+        let mut it = raw.char_indices().peekable();
+        while let Some((i, c)) = it.next() {
+            if !matches!(c, '\'' | '"' | '\\') {
+                continue;
+            }
+            out.extend(self.scalar(&raw[start..i], fds)?);
+            let end = if c == '\\' {
+                it.next().map_or(i + 1, |(j, v)| j + v.len_utf8())
+            } else {
+                let mut end = raw.len();
+                while let Some((j, v)) = it.next() {
+                    if c == '"' && v == '\\' {
+                        it.next();
+                        continue;
+                    }
+                    if v == c {
+                        end = j + 1;
+                        break;
+                    }
+                }
+                end
+            };
+            for b in self.scalar(&raw[i..end], fds)? {
+                if b"*?[\\".contains(&b) {
+                    out.push(b'\\');
+                }
+                out.push(b);
+            }
+            start = end;
+        }
+        out.extend(self.scalar(&raw[start..], fds)?);
+        Ok(out)
+    }
     fn parameter(&mut self, mut expr: &str, quoted: bool, fds: &Descriptors) -> Result<Data> {
+        if self.expand_depth >= 64 {
+            return Err(Fault::error("substitution nested too deeply"));
+        }
         let mut flags = String::new();
         let mut join = None;
         let mut split = None;
@@ -486,12 +536,14 @@ impl Shell<'_> {
                 }
             }
         }
-        let mut split_words = self.options.contains("shwordsplit");
+        let mut split_words = !quoted && self.options.contains("shwordsplit");
+        let mut forced_split = false;
         if let Some(s) = expr.strip_prefix("==") {
             split_words = false;
             expr = s;
         } else if let Some(s) = expr.strip_prefix('=') {
             split_words = true;
+            forced_split = true;
             expr = s;
         }
         let length = expr.starts_with('#') && expr.len() > 1;
@@ -500,27 +552,39 @@ impl Shell<'_> {
             expr = &expr[1..];
         }
         let n = name_len(expr);
+        let command = expr.starts_with("$(");
         let nested = expr.starts_with("${");
-        if n == 0 && !nested {
+        if n == 0 && !nested && !command && !expr.starts_with(":-") {
             return Err(Fault::error("bad substitution"));
         }
         let n = if nested {
             1 + balanced(&expr[1..], '{', '}')?
+        } else if command {
+            2 + zrsh_parse::command_sub_end(&expr[2..], self.encoding)
+                .map_err(|e| Fault::error(e.message))?
         } else {
             n
         };
         let name = &expr[..n];
         let mut rest = &expr[n..];
         let mut value = if nested {
-            Some(self.parameter(&name[2..name.len() - 1], false, fds)?)
+            self.expand_depth += 1;
+            let result = self.parameter(&name[2..name.len() - 1], false, fds);
+            self.expand_depth -= 1;
+            Some(result?)
+        } else if command {
+            Some(Data::Scalar(self.scalar(name, fds)?))
         } else {
             self.get(name)
         };
-        if flags.contains('P') {
-            let key = value.unwrap_or_default().scalar();
-            value = self.get(&String::from_utf8_lossy(&key));
+        let mut separate = name == "@" || flags.contains('@') || forced_split;
+        if !rest.starts_with('[')
+            && self.options.contains("ksharrays")
+            && !matches!(name, "@" | "*")
+            && let Some(Data::Array(v)) = &value
+        {
+            value = v.first().cloned().map(Data::Scalar);
         }
-        let mut separate = name == "@" || flags.contains('@');
         let mut target = name;
         if rest.starts_with('[') {
             let end = balanced(rest, '[', ']')?;
@@ -536,6 +600,21 @@ impl Shell<'_> {
                     .transpose()?
                     .flatten()
             };
+        }
+        if flags.contains('P') {
+            let key = value.unwrap_or_default().scalar();
+            let key = String::from_utf8_lossy(&key);
+            if let Some((k, index)) = key.split_once('[')
+                && let Some(index) = index.strip_suffix(']')
+            {
+                value = self
+                    .get(k)
+                    .map(|v| self.subscript(v, index, fds))
+                    .transpose()?
+                    .flatten();
+            } else {
+                value = self.get(&key);
+            }
         }
         if exists {
             return Ok(Data::Scalar(if value.is_some() {
@@ -622,7 +701,7 @@ impl Shell<'_> {
             } else {
                 (pat, "")
             };
-            let pat = self.scalar(pat, fds)?;
+            let pat = self.pattern_argument(pat, fds)?;
             let repl = self.scalar(repl, fds)?;
             let scalar = matches!(&data, Data::Scalar(_));
             let mut values = data.fields();
@@ -705,10 +784,19 @@ impl Shell<'_> {
             }
             return Ok(Data::Scalar(text.into_bytes()));
         }
+        if matches!(&data, Data::Association(_))
+            && !quoted
+            && !split_words
+            && split.is_none()
+            && join.is_none()
+            && flags.chars().all(|f| f == 'P')
+        {
+            return Ok(data);
+        }
         let array = !matches!(data, Data::Scalar(_)) && join.is_none()
             || split.is_some()
             || flags.contains('f')
-            || (!quoted && split_words);
+            || split_words;
         let mut fields = match data {
             Data::Association(map) if flags.contains('k') => {
                 let mut v = vec![];
@@ -732,6 +820,10 @@ impl Shell<'_> {
             split = Some(vec![b'\n']);
         }
         if let Some(sep) = split {
+            separate = true;
+            if !flags.contains('@') {
+                fields = vec![fields.join(&b' ')];
+            }
             fields = fields
                 .into_iter()
                 .flat_map(|s| {
@@ -748,7 +840,10 @@ impl Shell<'_> {
                     out
                 })
                 .collect();
-        } else if !quoted && split_words {
+            if !flags.contains('@') {
+                fields.retain(|s| !s.is_empty());
+            }
+        } else if split_words {
             fields = fields.iter().flat_map(|v| self.split_fields(v)).collect();
         }
         for field in &mut fields {
@@ -798,4 +893,32 @@ fn unquote(s: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let sep =
+        |i: usize| i < s.len() && !escaped.get(i).copied().unwrap_or(false) && ifs.contains(&s[i]);
+    let white = |i| sep(i) && matches!(s[i], b' ' | b'\t' | b'\n');
+    let mut fields = vec![];
+    let mut i = 0;
+    while white(i) {
+        i += 1;
+    }
+    while i < s.len() {
+        let start = i;
+        while i < s.len() && !sep(i) {
+            i += 1;
+        }
+        fields.push(start..i);
+        while white(i) {
+            i += 1;
+        }
+        if sep(i) {
+            i += 1;
+            while white(i) {
+                i += 1;
+            }
+        }
+    }
+    fields
 }

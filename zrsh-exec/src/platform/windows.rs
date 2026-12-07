@@ -387,3 +387,50 @@ impl Child {
         })
     }
 }
+
+pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BROKEN_PIPE, WAIT_TIMEOUT},
+        System::Pipes::PeekNamedPipe,
+    };
+    let handle = file.as_raw_handle();
+    // SAFETY: file owns the handle. Only the byte count is requested from the pipe.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return match unsafe {
+            WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
+        } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        };
+    }
+    let start = std::time::Instant::now();
+    loop {
+        let mut available = 0;
+        if unsafe {
+            PeekNamedPipe(
+                handle,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        if available > 0 {
+            return Ok(true);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+    }
+}

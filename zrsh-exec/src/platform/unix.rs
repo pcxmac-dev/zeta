@@ -192,3 +192,51 @@ impl Child {
         })
     }
 }
+
+pub(super) fn user_home(name: &[u8]) -> Option<Vec<u8>> {
+    let name = CString::new(name).ok()?;
+    let mut buffer = vec![0; 1024];
+    loop {
+        let mut entry = MaybeUninit::<libc::passwd>::uninit();
+        let mut found = ptr::null_mut();
+        // SAFETY: all pointers are valid for this call. pw_dir points into buffer
+        // on success and is copied before the buffer goes out of scope.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if rc == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() {
+            return None;
+        }
+        return Some(
+            unsafe { std::ffi::CStr::from_ptr((*found).pw_dir) }
+                .to_bytes()
+                .into(),
+        );
+    }
+}
+
+pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: fd refers to the borrowed file and the poll array contains one entry.
+    let result =
+        unsafe { libc::poll(&mut fd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result > 0)
+    }
+}

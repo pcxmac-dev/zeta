@@ -55,6 +55,9 @@ pub(crate) fn output(echo: bool, mut args: &[Vec<u8>]) -> Result<Vec<u8>> {
 }
 
 fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
+    decode_escapes(arg, out, echo, false)
+}
+fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -> bool {
     let mut chars = arg.iter().copied().peekable();
     let (mut control, mut meta) = (false, false);
     while let Some(c) = chars.next() {
@@ -91,7 +94,7 @@ fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
                         b'x' => (16, 2, 0),
                         b'u' => (16, 4, 0),
                         b'U' => (16, 8, 0),
-                        _ if echo => (8, 3, 0),
+                        _ if echo || conversion && c == b'0' => (8, 3, 0),
                         _ => (8, 2, u32::from(c - b'0')),
                     };
                     for _ in 0..max {
@@ -133,6 +136,55 @@ fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
     false
 }
 
+fn format_position(fmt: &[u8], i: &mut usize, available: usize) -> Result<Option<usize>> {
+    let start = *i;
+    let digits = fmt[start..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 || fmt.get(start + digits) != Some(&b'$') {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&fmt[start..start + digits]).unwrap();
+    let n = text.parse::<usize>().unwrap_or(usize::MAX);
+    if n == 0 || n > available {
+        return Err(Fault {
+            builtin: Some("printf"),
+            ..Fault::error(format!("{text}: argument specifier out of range"))
+        });
+    }
+    *i = start + digits + 1;
+    Ok(Some(n - 1))
+}
+fn general_float(f: f64, precision: usize, alternate: bool, upper: bool) -> String {
+    if !f.is_finite() {
+        return if upper {
+            f.to_string().to_uppercase()
+        } else {
+            f.to_string().to_lowercase()
+        };
+    }
+    let precision = precision.max(1);
+    let scientific = format!("{:.*e}", precision - 1, f);
+    let (mantissa, e) = scientific.split_once('e').unwrap();
+    let exp = e.parse::<i32>().unwrap();
+    let compact = |s: String| {
+        if !alternate && s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
+    };
+    if exp < -4 || exp >= precision as i32 {
+        format!(
+            "{}{}{exp:+03}",
+            compact(mantissa.into()),
+            if upper { 'E' } else { 'e' }
+        )
+    } else {
+        compact(format!("{:.*}", (precision as i32 - 1 - exp) as usize, f))
+    }
+}
 impl Shell<'_> {
     pub fn print_formatted(
         &mut self,
@@ -149,7 +201,14 @@ impl Shell<'_> {
         let mut nul = false;
         let mut abbreviate = false;
         let mut pattern = None;
+        let mut destination = None;
         if name == "printf" {
+            if let [flag, key, rest @ ..] = args
+                && flag == b"-v"
+            {
+                destination = Some(key);
+                args = rest;
+            }
             if args.first().is_some_and(|a| a == b"--") {
                 args = &args[1..];
             }
@@ -200,13 +259,16 @@ impl Shell<'_> {
                                 .ok_or_else(|| Fault::error("invalid descriptor"))?;
                             break;
                         }
-                        b'f' | b'm' => {
-                            let (v, t) = args.split_first().ok_or_else(|| {
-                                Fault::error(format!("argument expected: -{}", flag as char))
+                        b'f' | b'm' | b'v' => {
+                            let (v, t) = args.split_first().ok_or_else(|| Fault {
+                                builtin: Some("print"),
+                                ..Fault::error(format!("argument expected: -{}", flag as char))
                             })?;
                             args = t;
                             if flag == b'f' {
                                 fmt = Some(v.as_slice());
+                            } else if flag == b'v' {
+                                destination = Some(v);
                             } else {
                                 pattern = Some(v);
                             }
@@ -225,7 +287,7 @@ impl Shell<'_> {
         if let Some(p) = pattern {
             values.retain(|s| expansion::matches(p, s));
             if values.is_empty() {
-                return Ok(1);
+                return Ok(0);
             }
         }
         if sort {
@@ -250,8 +312,17 @@ impl Shell<'_> {
                 }
             }
         }
+        let mode_no_newline = mode.contains(&b'n');
         let bytes = if let Some(fmt) = fmt {
-            self.printf(fmt, &values, fds)?
+            let mut bytes = vec![];
+            let result = self.printf(fmt, &values, fds, &mut bytes);
+            if let Err(e) = result {
+                if destination.is_none() {
+                    platform::file(fds, fd)?.write_all(&bytes)?;
+                }
+                return Err(e);
+            }
+            bytes
         } else if nul {
             let mut out = vec![];
             for arg in &values {
@@ -276,26 +347,39 @@ impl Shell<'_> {
             argv.extend(values);
             output(false, &argv)?
         };
-        if let Ok(mut out) = platform::file(fds, fd) {
+        if let Some(key) = destination {
+            let mut v = bytes;
+            if fmt.is_none() && !mode_no_newline && v.last() == Some(&b'\n') {
+                v.pop();
+            }
+            self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
+        } else if let Ok(mut out) = platform::file(fds, fd) {
             out.write_all(&bytes)?;
         }
         Ok(0)
     }
-    fn printf(&mut self, fmt: &[u8], args: &[Vec<u8>], fds: &Descriptors) -> Result<Vec<u8>> {
-        let mut out = vec![];
+    fn printf(
+        &mut self,
+        fmt: &[u8],
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let mut offset = 0;
         loop {
             let begin = out.len();
             let mut i = 0;
-            let mut next = offset;
+            let mut next = 0;
+            let mut used = 0;
+            let remaining = &args[offset..];
             while i < fmt.len() {
                 if fmt[i] != b'%' {
                     let n = fmt[i..]
                         .iter()
                         .position(|&b| b == b'%')
                         .unwrap_or(fmt.len() - i);
-                    if escapes(&fmt[i..i + n], &mut out, false) {
-                        return Ok(out);
+                    if escapes(&fmt[i..i + n], out, false) {
+                        return Ok(());
                     }
                     i += n;
                     continue;
@@ -306,6 +390,7 @@ impl Shell<'_> {
                     i += 1;
                     continue;
                 }
+                let position = format_position(fmt, &mut i, remaining.len())?;
                 let mut flags = vec![];
                 while fmt.get(i).is_some_and(|b| b"-+0 #".contains(b)) {
                     flags.push(fmt[i]);
@@ -314,8 +399,10 @@ impl Shell<'_> {
                 let mut size = |i: &mut usize| -> Result<i64> {
                     if fmt.get(*i) == Some(&b'*') {
                         *i += 1;
-                        let value = args.get(next).map_or(&[][..], Vec::as_slice);
-                        next += 1;
+                        let field = format_position(fmt, i, remaining.len())?.unwrap_or(next);
+                        next = field + 1;
+                        used = used.max(field + 1);
+                        let value = remaining.get(field).map_or(&[][..], Vec::as_slice);
                         return self
                             .math(&String::from_utf8_lossy(value))
                             .map(|v| v.integer());
@@ -339,19 +426,24 @@ impl Shell<'_> {
                 if width.unsigned_abs() > 1_000_000 || precision.is_some_and(|p| p > 1_000_000) {
                     return Err(Fault::error("format width or precision too large"));
                 }
-                let spec = *fmt
-                    .get(i)
-                    .ok_or_else(|| Fault::error("incomplete format"))?;
+                let spec = *fmt.get(i).filter(|&&c| c != 0).ok_or_else(|| Fault {
+                    builtin: Some("printf"),
+                    ..Fault::error("%: invalid directive")
+                })?;
                 i += 1;
-                let arg = args.get(next).map_or(&[][..], Vec::as_slice);
-                next += 1;
+                let field = position.unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                });
+                used = used.max(field + 1);
+                let arg = remaining.get(field).map_or(&[][..], Vec::as_slice);
                 let mut stop = false;
                 let mut text = match spec {
                     b's' => arg[..precision.unwrap_or(arg.len()).min(arg.len())].into(),
                     b'q' => expansion::quote_bytes(arg),
                     b'b' => {
                         let mut out = vec![];
-                        stop = escapes(arg, &mut out, false);
+                        stop = decode_escapes(arg, &mut out, false, true);
                         out
                     }
                     b'c' => vec![arg.first().copied().unwrap_or(0)],
@@ -380,7 +472,7 @@ impl Shell<'_> {
                             b'o' => format!("{d:o}"),
                             b'x' => format!("{d:x}"),
                             b'X' => format!("{d:X}"),
-                            b'g' | b'G' => f.to_string(),
+                            b'g' | b'G' => general_float(f, p, flags.contains(&b'#'), spec == b'G'),
                             b'f' | b'F' => format!("{f:.p$}"),
                             _ => {
                                 let s = format!("{f:.p$e}");
@@ -395,6 +487,17 @@ impl Shell<'_> {
                                 }
                             }
                         };
+                        if let Some(p) = precision
+                            && b"diuoxX".contains(&spec)
+                        {
+                            let prefix = usize::from(s.starts_with('-'));
+                            let digits = s.len() - prefix;
+                            if p == 0 && d == 0 {
+                                s.clear();
+                            } else {
+                                s.insert_str(prefix, &"0".repeat(p.saturating_sub(digits)));
+                            }
+                        }
                         if flags.contains(&b'#') && d != 0 {
                             match spec {
                                 b'x' => s.insert_str(0, "0x"),
@@ -413,16 +516,19 @@ impl Shell<'_> {
                         s.into_bytes()
                     }
                     _ => {
-                        return Err(Fault::error(format!(
-                            "%{}: invalid directive",
-                            spec as char
-                        )));
+                        return Err(Fault {
+                            builtin: Some("printf"),
+                            ..Fault::error(format!("%{}: invalid directive", spec as char))
+                        });
                     }
                 };
                 let padding = (width.unsigned_abs() as usize).saturating_sub(text.len());
                 if width < 0 || flags.contains(&b'-') {
                     text.resize(text.len() + padding, b' ');
-                } else if flags.contains(&b'0') && b"diuoxXfFeEgG".contains(&spec) {
+                } else if precision.is_none()
+                    && flags.contains(&b'0')
+                    && b"diuoxXfFeEgG".contains(&spec)
+                {
                     let at = usize::from(text.starts_with(b"-") || text.starts_with(b"+"));
                     text.splice(at..at, std::iter::repeat_n(b'0', padding));
                 } else {
@@ -430,14 +536,14 @@ impl Shell<'_> {
                 }
                 out.extend(text);
                 if stop {
-                    return Ok(out);
+                    return Ok(());
                 }
             }
-            if next == offset || next >= args.len() {
+            if used == 0 || used >= remaining.len() {
                 break;
             }
-            offset = next;
+            offset += used;
         }
-        Ok(out)
+        Ok(())
     }
 }
