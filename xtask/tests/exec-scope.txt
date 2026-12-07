@@ -78,6 +78,8 @@ add array to existing array
 @linux resource option combined with -a
 
 [C03traps.ztst]
+# At line 264 the upstream driver supplies ZTST_fd. In an isolated chunk it
+# is unset. exec-corpus requires the same print -u diagnostic as native zsh.
 @linux waiting for trapped signal
 EXIT trap not called in LHS of pipeline: Shell construct on LHS
 EXIT trap not called in LHS of pipeline: External command on LHS

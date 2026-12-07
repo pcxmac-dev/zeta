@@ -76,26 +76,28 @@ fn compiled_caps(data: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
     Some(caps)
 }
 
+const SPECIAL_PARAMETERS: &[&str] = &[
+    "PWD",
+    "OLDPWD",
+    "HISTCMD",
+    "HISTSIZE",
+    "SAVEHIST",
+    "SECONDS",
+    "RANDOM",
+    "LINENO",
+    "path",
+    "fpath",
+    "argv",
+    "pipestatus",
+];
+
 impl Shell<'_> {
     pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
         self.variables
             .keys()
             .map(String::as_str)
             .chain(self.environment.names())
-            .chain([
-                "PWD",
-                "OLDPWD",
-                "HISTCMD",
-                "HISTSIZE",
-                "SAVEHIST",
-                "SECONDS",
-                "RANDOM",
-                "LINENO",
-                "path",
-                "fpath",
-                "argv",
-                "pipestatus",
-            ])
+            .chain(SPECIAL_PARAMETERS.iter().copied())
             .collect()
     }
     pub(crate) fn command_paths(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -137,19 +139,38 @@ impl Shell<'_> {
                     .collect(),
             ),
             "commands" => Data::Association(self.command_paths()),
-            "parameters" => assoc(self.parameter_names().into_iter().map(|n| {
-                let kind = match self.variables.get(n) {
-                    Some(p) => match (&p.number, &p.data) {
-                        (params::Numeric::Integer(_), _) => "integer",
-                        (params::Numeric::Fixed(_) | params::Numeric::Scientific(_), _) => "float",
-                        (_, Data::Association(_)) => "association",
-                        (_, Data::Array(_)) => "array",
-                        _ => "scalar",
-                    },
-                    None => "scalar",
-                };
-                (n, kind)
-            })),
+            "parameters" => Data::Association(
+                self.parameter_names()
+                    .into_iter()
+                    .map(|n| {
+                        let p = self.variables.get(n);
+                        let kind = match p.map(|p| (&p.number, &p.data)) {
+                            Some((params::Numeric::Integer(_), _)) => "integer",
+                            Some((
+                                params::Numeric::Fixed(_) | params::Numeric::Scientific(_),
+                                _,
+                            )) => "float",
+                            Some((_, Data::Association(_))) => "association",
+                            Some((_, Data::Array(_))) => "array",
+                            None if matches!(n, "path" | "fpath" | "argv" | "pipestatus") => {
+                                "array"
+                            }
+                            _ => "scalar",
+                        };
+                        let mut kind = kind.to_owned();
+                        if self.scopes.iter().any(|s| s.contains_key(n)) {
+                            kind.push_str("-local");
+                        }
+                        if p.is_some_and(|p| p.hide_value) {
+                            kind.push_str("-hideval");
+                        }
+                        if SPECIAL_PARAMETERS.contains(&n) && !p.is_some_and(|p| p.hide_special) {
+                            kind.push_str("-special");
+                        }
+                        (n.as_bytes().into(), kind.into_bytes())
+                    })
+                    .collect(),
+            ),
             "options" => assoc(self.options.iter().map(|s| (s.as_str(), "on"))),
             "builtins" => assoc(
                 builtins::BUILTINS

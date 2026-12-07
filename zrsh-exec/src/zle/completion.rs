@@ -590,9 +590,11 @@ struct Context {
     prefix: String,
     suffix: String,
     quote: Option<char>,
+    redirect: Option<String>,
+    array: Option<String>,
 }
 
-fn unquote(chars: &[char]) -> String {
+fn unquote(chars: &[char], native_paths: bool) -> String {
     let mut result = String::new();
     let mut quote = None;
     let mut chars = chars.iter().copied().peekable();
@@ -604,7 +606,7 @@ fn unquote(chars: &[char]) -> String {
         } else if c == '\\'
             && quote != Some('\'')
             && chars.peek().is_some_and(|c| {
-                !cfg!(windows) || c.is_whitespace() || "'\"\\$*?[]()|;&<>!#".contains(*c)
+                !native_paths || c.is_whitespace() || "'\"\\$*?[]()|;&<>!#~".contains(*c)
             })
         {
             result.push(chars.next().unwrap());
@@ -623,7 +625,15 @@ impl Context {
         let mut quote = None;
         let mut escape = false;
         let mut cmd_start = 0;
-        for (i, &c) in buf.iter().enumerate() {
+        let mut redirect_target = None;
+        let mut array = None;
+        let mut stop = buf.len();
+        let source: String = buf.iter().collect();
+        let mut chars = source.char_indices().enumerate();
+        while let Some((i, (byte, c))) = chars.next() {
+            if i == stop {
+                break;
+            }
             if escape {
                 escape = false;
                 continue;
@@ -638,6 +648,40 @@ impl Context {
                 continue;
             }
             if quote.is_none() {
+                if matches!(c, '<' | '>' | '&')
+                    && let Some(op) = zrsh_lex::redirection_operator(&source[byte..])
+                {
+                    if let Some(s) = start.take()
+                        && !(i == s + 1 && buf[s].is_ascii_digit())
+                    {
+                        ranges.push(s..i);
+                    }
+                    if i + op.len() <= cursor {
+                        redirect_target = Some((ranges.len(), op.to_owned()));
+                    }
+                    for _ in 1..op.len() {
+                        chars.next();
+                    }
+                    continue;
+                }
+                if c == '('
+                    && i < cursor
+                    && let Some(s) = start
+                    && let Some(name) = buf[s..i].iter().collect::<String>().strip_suffix('=')
+                    && params::identifier(name)
+                {
+                    let end = expansion::balanced(&source[byte..], '(', ')')
+                        .map_or(buf.len(), |len| {
+                            i + source[byte..byte + len].chars().count() - 1
+                        });
+                    if cursor <= end {
+                        array = Some(name.to_owned());
+                        cmd_start = ranges.len();
+                        start = None;
+                        stop = end;
+                        continue;
+                    }
+                }
                 if c.is_whitespace() || "|;&".contains(c) {
                     if let Some(s) = start.take() {
                         ranges.push(s..i);
@@ -645,6 +689,7 @@ impl Context {
                     if "|;&\n".contains(c) {
                         if i < cursor {
                             cmd_start = ranges.len();
+                            redirect_target = None;
                         } else {
                             break;
                         }
@@ -658,7 +703,7 @@ impl Context {
             start.get_or_insert(i);
         }
         if let Some(s) = start {
-            ranges.push(s..buf.len());
+            ranges.push(s..stop);
         }
         let mut ranges = ranges.split_off(cmd_start);
         let current = if let Some(idx) = ranges
@@ -674,14 +719,14 @@ impl Context {
         let range = ranges[current].clone();
         let words = ranges
             .iter()
-            .map(|r| unquote(&buf[r.clone()]))
+            .map(|r| buf[r.clone()].iter().collect::<String>())
             .collect::<Vec<_>>();
         let quote = buf
             .get(range.start)
             .copied()
             .filter(|c| matches!(c, '\'' | '"'));
-        let prefix = unquote(&buf[range.start..cursor]);
-        let suffix = unquote(&buf[cursor..range.end]);
+        let prefix = unquote(&buf[range.start..cursor], cfg!(windows));
+        let suffix = unquote(&buf[cursor..range.end], cfg!(windows));
         // zsh's function files split paths on '/'. Windows accepts the same
         // separator when the completed argument is submitted to a child.
         #[cfg(windows)]
@@ -699,18 +744,31 @@ impl Context {
             prefix,
             suffix,
             quote,
+            redirect: redirect_target
+                .filter(|(i, _)| *i == cmd_start + current)
+                .map(|(_, op)| op),
+            array,
         }
     }
-    fn render(&self, s: &str) -> String {
+    fn render(&self, s: &str, prequoted: bool, finished: bool) -> String {
         if let Some(q) = self.quote {
-            let value = if q == '\'' {
+            let value = if prequoted {
+                s.to_owned()
+            } else if q == '\'' {
                 s.replace('\'', "'\\''")
             } else {
                 s.replace('\\', "\\\\")
                     .replace('"', "\\\"")
                     .replace('$', "\\$")
             };
-            return format!("{q}{value}{q}");
+            let mut word = format!("{q}{value}");
+            if finished {
+                word.push(q);
+            }
+            return word;
+        }
+        if prequoted {
+            return s.to_owned();
         }
         let parameter = self.prefix.starts_with('$');
         let mut result = String::new();
@@ -798,7 +856,11 @@ impl Shell<'_> {
                 })
                 .collect();
         }
-        if ctx.current == 0 && !p.contains(['/', '\\']) {
+        if ctx.current == 0
+            && ctx.redirect.is_none()
+            && ctx.array.is_none()
+            && !p.contains(['/', '\\'])
+        {
             let mut cmds: BTreeSet<_> = builtins::BUILTINS
                 .iter()
                 .copied()
@@ -920,6 +982,10 @@ impl Shell<'_> {
                     b"context".to_vec(),
                     if var.is_some() {
                         b"parameter".to_vec()
+                    } else if ctx.redirect.is_some() {
+                        b"redirect".to_vec()
+                    } else if ctx.array.is_some() {
+                        b"array_value".to_vec()
                     } else {
                         b"command".to_vec()
                     },
@@ -943,6 +1009,18 @@ impl Shell<'_> {
                     },
                 ),
                 (b"nmatches".to_vec(), b"0".to_vec()),
+                (
+                    b"redirect".to_vec(),
+                    ctx.redirect.as_deref().unwrap_or("").as_bytes().into(),
+                ),
+                (
+                    b"parameter".to_vec(),
+                    ctx.array.as_deref().unwrap_or("").as_bytes().into(),
+                ),
+                (
+                    b"quote".to_vec(),
+                    ctx.quote.into_iter().collect::<String>().into_bytes(),
+                ),
             ]);
             for (n, data) in [
                 (
@@ -1060,9 +1138,7 @@ impl Shell<'_> {
                 .iter()
                 .cloned()
                 .map(|mut m| {
-                    if !m.quoted {
-                        m.word = ctx.render(&m.word);
-                    }
+                    m.word = ctx.render(&m.word, m.quoted, m.add_space);
                     m
                 })
                 .collect()
@@ -1104,12 +1180,8 @@ impl Shell<'_> {
             }
             common
         };
-        let mut value = if matches[index].quoted {
-            word
-        } else {
-            ctx.render(&word)
-        };
         let add_space = unique && matches[index].add_space;
+        let mut value = ctx.render(&word, matches[index].quoted, add_space);
         if add_space {
             value.push(' ');
         }
@@ -1308,9 +1380,10 @@ impl Shell<'_> {
         let mut explanation = None;
         let mut group = Group::default();
         let mut filenames = false;
-        let mut directory = self.cwd.clone();
+        let mut file_prefix = None;
         let mut displays = vec![];
         let mut filters = vec![];
+        let mut ignored_patterns = vec![];
         let mut explicit_suffix = false;
         let mut matching = true;
         let mut matchers = Matchers::default();
@@ -1392,8 +1465,22 @@ impl Shell<'_> {
                                     .any(|v| !v.is_empty() && "match".starts_with(v));
                             }
                             b'd' => displays = self.get(&s).unwrap_or_default().fields(),
-                            b'W' => directory = self.cwd.join(word::native(&value)?),
+                            b'W' => file_prefix = Some(self.cwd.join(word::native(&value)?)),
                             b'D' => filters.push(s.into_owned()),
+                            b'F' => {
+                                let patterns = if let Some(list) =
+                                    s.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                                {
+                                    list.split_whitespace()
+                                        .map(|p| p.as_bytes().to_vec())
+                                        .collect()
+                                } else {
+                                    self.get(&s).unwrap_or_default().fields()
+                                };
+                                for pattern in patterns {
+                                    ignored_patterns.push(self.compile_pattern(&pattern)?);
+                                }
+                            }
                             b'A' | b'O' => output = Some((f, s.into_owned())),
                             b'x' | b'X' => explanation = Some((s.into_owned(), f == b'x')),
                             _ => {}
@@ -1419,9 +1506,12 @@ impl Shell<'_> {
         }
         let mut indices = vec![];
         for (i, v) in values.iter().enumerate() {
+            if matching && ignored_patterns.iter().any(|p| p.matches(v)) {
+                continue;
+            }
             let word = String::from_utf8_lossy(v);
             let word = if prequoted {
-                std::borrow::Cow::Owned(unquote(&word.chars().collect::<Vec<_>>()))
+                std::borrow::Cow::Owned(unquote(&word.chars().collect::<Vec<_>>(), false))
             } else {
                 word
             };
@@ -1449,7 +1539,7 @@ impl Shell<'_> {
             indices.push(i);
             let source = String::from_utf8_lossy(v);
             let insertion = if prequoted
-                && (!matching || unquote(&source.chars().collect::<Vec<_>>()) == core)
+                && (!matching || unquote(&source.chars().collect::<Vec<_>>(), false) == core)
             {
                 source.as_ref()
             } else {
@@ -1459,7 +1549,10 @@ impl Shell<'_> {
             let mut kind = "no";
             let mut auto_slash = false;
             if filenames {
-                let path = directory.join(format!("{before}{core}"));
+                let path = match &file_prefix {
+                    Some(dir) => dir.join(&core),
+                    None => self.cwd.join(format!("{match_prefix}{core}")),
+                };
                 kind = file_kind(&path);
                 if !explicit_suffix && path.is_dir() && !word.ends_with('/') {
                     word.push('/');
@@ -1516,10 +1609,12 @@ impl Shell<'_> {
         } else {
             group.explanation =
                 explanation.and_then(|(s, always)| (always || status == 0).then_some(s));
+            let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
             let editor = self.editor.as_mut().unwrap();
             let m = editor.matches.as_mut().unwrap();
             m.add(group);
             let n = m.words().count();
+            let lines = m.list_lines(columns);
             if n > 0 {
                 let start = Context::new(&editor.line).range.start;
                 let (_, positions, _) =
@@ -1536,6 +1631,12 @@ impl Shell<'_> {
                     fds,
                 )?;
             }
+            self.assign(
+                "compstate[list_lines]",
+                Data::Scalar(lines.to_string().into_bytes()),
+                false,
+                fds,
+            )?;
             self.assign(
                 "compstate[nmatches]",
                 Data::Scalar(n.to_string().into_bytes()),

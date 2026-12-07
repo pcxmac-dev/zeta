@@ -61,6 +61,7 @@ pub(crate) struct Parameter {
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
     pub hide_special: bool,
+    pub hide_value: bool,
     pub reference_depth: Option<usize>,
 }
 
@@ -107,6 +108,14 @@ pub(crate) fn identifier(name: &str) -> bool {
     !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
         && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+}
+
+pub(super) fn subscript_flag(flag: &str) -> bool {
+    flag.starts_with("ib:")
+        || matches!(
+            flag,
+            "e" | "r" | "re" | "er" | "R" | "Re" | "eR" | "i" | "I" | "k" | "K"
+        )
 }
 
 pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
@@ -263,11 +272,21 @@ impl Shell<'_> {
                 self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
                 ((self.random >> 16) & 32767).to_string()
             }
-            "PWD" => return Some(Data::Scalar(self.cwd.as_os_str().as_encoded_bytes().into())),
-            "OLDPWD" if self.old_cwd.is_some() => {
-                return Some(Data::Scalar(
-                    self.old_cwd.as_ref()?.as_os_str().as_encoded_bytes().into(),
-                ));
+            "PWD" | "OLDPWD" if name == "PWD" || self.old_cwd.is_some() => {
+                let dir = if name == "PWD" {
+                    &self.cwd
+                } else {
+                    self.old_cwd.as_ref()?
+                };
+                let mut path = dir.as_os_str().as_encoded_bytes().to_vec();
+                if cfg!(windows) {
+                    for b in &mut path {
+                        if *b == b'\\' {
+                            *b = b'/';
+                        }
+                    }
+                }
+                return Some(Data::Scalar(path));
             }
             _ if name.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty() => {
                 return self
@@ -722,6 +741,9 @@ impl Shell<'_> {
             let (flag, sub) = flags
                 .split_once(')')
                 .ok_or_else(|| Fault::error("invalid subscript flags"))?;
+            if !flag.is_empty() && !subscript_flag(flag) {
+                return Err(Fault::error("invalid subscript flags"));
+            }
             let flag = match flag {
                 "e" => "",
                 "re" | "er" => {
@@ -734,12 +756,6 @@ impl Shell<'_> {
                 }
                 s => s,
             };
-            if !flag.is_empty()
-                && !flag.starts_with("ib:")
-                && !matches!(flag, "r" | "i" | "R" | "I" | "k" | "K")
-            {
-                return Err(Fault::error("invalid subscript flags"));
-            }
             (flag, sub)
         } else {
             ("", sub)
@@ -915,9 +931,12 @@ fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     if !bytes.is_empty()
         && bytes
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"_./:-".contains(b))
+            .all(|b| !b.is_ascii_control() && !b" \t\n\\'\"`$*?[](){}|;&<>!#~^=".contains(b))
     {
         return bytes.to_vec();
+    }
+    if bytes == b"'" {
+        return b"\\'".into();
     }
     let mut out = vec![b'\''];
     for &b in bytes {
@@ -962,20 +981,45 @@ impl Parameter {
             out.extend(flags.bytes());
             out.push(b' ');
         }
-        out.extend(name.bytes());
+        out.extend(self.assignment_text(name, one_per_line, false));
+        out
+    }
+    pub fn assignment_text(&self, name: &str, one_per_line: bool, display: bool) -> Vec<u8> {
+        let mut out = name.as_bytes().to_vec();
         out.push(b'=');
+        let word = |v: &[u8]| {
+            let quoted = declaration_word(v);
+            if !display {
+                return quoted;
+            }
+            let mut text = vec![];
+            for b in quoted {
+                match b {
+                    b'\t' => text.extend(b"\\t"),
+                    b'\n' => text.extend(b"\\n"),
+                    127 => text.extend(b"^?"),
+                    0..32 => text.extend([b'^', b + 64]),
+                    _ => text.push(b),
+                }
+            }
+            text
+        };
         let items = match &self.data {
             Data::Scalar(v) => {
-                out.extend(declaration_word(v));
+                out.extend(word(v));
                 return out;
             }
-            Data::Array(v) => v.iter().map(|v| declaration_word(v)).collect::<Vec<_>>(),
-            Data::Association(map) => map
-                .iter()
-                .map(|(k, v)| {
-                    [&b"["[..], &declaration_word(k), b"]=", &declaration_word(v)].concat()
-                })
-                .collect(),
+            Data::Array(v) => v.iter().map(|v| word(v)).collect::<Vec<_>>(),
+            Data::Association(map) => {
+                let mut items: Vec<_> = map.iter().collect();
+                if display {
+                    items.sort_by_key(|(k, _)| k.first().is_some_and(u8::is_ascii_control));
+                }
+                items
+                    .into_iter()
+                    .map(|(k, v)| [&b"["[..], &word(k), b"]=", &word(v)].concat())
+                    .collect()
+            }
         };
         out.push(b'(');
         for item in &items {

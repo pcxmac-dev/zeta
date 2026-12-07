@@ -379,6 +379,10 @@ impl<'a> Parser<'a, '_, '_> {
                 let name = &text[..end];
                 if active
                     && let Some((base, index)) = name.split_once('[')
+                    && !index
+                        .strip_prefix('(')
+                        .and_then(|s| s.split_once(')'))
+                        .is_some_and(|(flag, _)| params::subscript_flag(flag))
                     && !matches!(self.shell.get(base), Some(Data::Association(_)))
                 {
                     let index = self.shell.math(&index[..index.len() - 1])?.integer();

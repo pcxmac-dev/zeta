@@ -185,6 +185,16 @@ fn suite(name: &str, data: &[u8], titles: &[&str]) -> io::Result<Vec<Case>> {
             if code.is_empty() {
                 return Err(io::Error::other(format!("missing source for {title}")));
             }
+            // The upstream driver opens ZTST_fd for progress messages. In an
+            // isolated execution chunk it is unset, so native zsh takes the
+            // next print operand as the descriptor and diagnoses it on stderr.
+            if name == "C03traps.ztst"
+                && case.title == "waiting for trapped signal"
+                && case.expected.stderr.is_empty()
+            {
+                case.expected.stderr =
+                    b"(eval):print:1: number expected after -u: Another\n".into();
+            }
             cases.push(case);
         }
         code.clear();
@@ -460,6 +470,19 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_trap_case_requires_the_native_descriptor_diagnostic() {
+        let title = "waiting for trapped signal";
+        let input = format!("%test\n  print -u $ZTST_fd Another message\n0:{title}\n>done\n");
+        let case = suite("C03traps.ztst", input.as_bytes(), &[title])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(case.matches_stderr(b"(eval):print:1: number expected after -u: Another\n"));
+        assert!(!case.matches_stderr(b""));
+        assert_eq!(case.expected.stdout, b"done\n");
+        assert!(suite("other.ztst", input.as_bytes(), &[title]).unwrap()[0].matches_stderr(b""));
+    }
     #[test]
     fn timing_patterns_require_every_record_in_order() {
         let case = suite(

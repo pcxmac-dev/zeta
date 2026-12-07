@@ -529,6 +529,24 @@ impl Shell<'_> {
                 }
             }
         }
+        if flags == "m" && !keys.is_empty() && keys.iter().all(|(_, value)| value.is_none()) {
+            let mut out = platform::file(fds, 1)?;
+            for (spec, _) in keys {
+                let pattern = self.compile_pattern(spec.as_bytes())?;
+                for name in self
+                    .parameter_names()
+                    .into_iter()
+                    .filter(|n| pattern.matches(n.as_bytes()))
+                {
+                    let p = self.current(name);
+                    if !p.hide_value {
+                        out.write_all(&p.assignment_text(name, false, true))?;
+                        out.write_all(b"\n")?;
+                    }
+                }
+            }
+            return Ok(0);
+        }
         let tie = if flags.contains('T') {
             if !(2..=3).contains(&keys.len()) {
                 return Err(Fault::error("typeset -T requires a scalar and an array"));
@@ -594,6 +612,7 @@ impl Shell<'_> {
                 }
             }
             p.hide_special = (p.hide_special || flags.contains('h')) && !remove.contains('h');
+            p.hide_value = (p.hide_value || flags.contains('H')) && !remove.contains('H');
             p.unique |= flags.contains('U');
             if flags.contains('A') {
                 if !matches!(p.data, Data::Association(_)) {

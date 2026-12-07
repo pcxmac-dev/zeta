@@ -67,6 +67,44 @@ fn print_reports_the_invalid_descriptor_operand_in_eval() {
 }
 
 #[test]
+fn completion_expansions_keep_ranges_pattern_quotes_and_variable_separators() {
+    expect(
+        r#"
+        setopt extendedglob
+        xs=({c..a} {α..γ})
+        print -r -- "$xs" "${(M)xs[1]##z*}"
+        sep=, items='left,right,'
+        a=( "${(@ps.$sep.)items}" )
+        print -r -- "$#a|${a[1]}|${a[2]}|${a[3]}"
+        text='A(B)'; [[ $text = ${(b)~text} ]] && print literal
+        set -- x - yes -
+        print $(( argv[(ib:2:)-] ))
+    "#,
+        0,
+        "c b a α β γ \n3|left|right|\nliteral\n2\n",
+    );
+}
+
+#[test]
+fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
+    expect(
+        r#"
+        zmodload zsh/parameter
+        vals=(red blue)
+        typeset -H hidden_label=blue
+        list() {
+            local tmp
+            print -r -- "$parameters[vals] $parameters[hidden_label] $parameters[tmp] $parameters[path]"
+            typeset -m vals hidden_label
+        }
+        list
+    "#,
+        0,
+        "array scalar-hideval scalar-local array-special\nvals=( red blue )\n",
+    );
+}
+
+#[test]
 fn named_references_follow_the_declaring_scope() {
     expect(
         "v=outer; f() { local v=inner; local -nu ref=v; ref+=x; print $ref $v }; f; typeset -n a=v; typeset -n b=a; b+=y; print $v",

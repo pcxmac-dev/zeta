@@ -230,6 +230,18 @@ const REDIRS: &[&str] = &[
     "<<-", ">>", ">&", ">!", ">|", "&>", "<<", "<&", "<>", "<", ">",
 ];
 
+/// Redirection operator at a token boundary, excluding process substitutions
+/// and numeric glob ranges. The caller handles an optional descriptor.
+pub fn redirection_operator(s: &str) -> Option<&str> {
+    if s.starts_with("<(") || s.starts_with(">(") || number_range(s).is_some() {
+        return None;
+    }
+    if s.starts_with("<<(") || s.starts_with(">>(") {
+        return Some(&s[..1]);
+    }
+    REDIRS.iter().copied().find(|op| s.starts_with(op))
+}
+
 fn number_range(s: &str) -> Option<usize> {
     let lower = s
         .strip_prefix('<')?
@@ -299,17 +311,8 @@ impl<'a> Lexer<'a> {
             0
         };
         let rest = &s[fd..];
-        if !rest.starts_with("<(")
-            && !rest.starts_with(">(")
-            && number_range(rest).is_none()
-            && let Some(op) = REDIRS.iter().find(|op| rest.starts_with(**op))
-        {
-            let len = if rest.starts_with("<<(") || rest.starts_with(">>(") {
-                1
-            } else {
-                op.len()
-            };
-            return Ok(self.take(start, fd + len, Kind::Redirection));
+        if let Some(op) = redirection_operator(rest) {
+            return Ok(self.take(start, fd + op.len(), Kind::Redirection));
         }
         if s.starts_with("((") && context == Context::Command && self.try_arithmetic(1)? {
             return Ok(self.token(start, Kind::Arithmetic));

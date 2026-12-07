@@ -347,6 +347,65 @@ fn completion_function_receives_context_and_filters_its_own_matches() {
     assert_eq!(output(&s, 1), "pick|2|=ap|\n");
     assert_eq!(s.shell.get("PREFIX").unwrap().scalar(), b"outer");
 }
+
+#[test]
+fn completion_preserves_redirection_array_and_raw_argument_contexts() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        observe() {
+            print -r -- "$compstate[context]|$compstate[redirect]|$compstate[parameter]|$PREFIX|$words[2]"
+        }
+        zle -C observe-word complete-word observe
+        bindkey '^I' observe-word
+    "#,
+    );
+    for keys in [
+        b"for f in xs; do < file\x02\x02\x02\x02\x02\t".as_slice(),
+        b"x=() files=(abc def\t",
+        b"cmd \\2 \t",
+    ] {
+        let mut t = Scripted::default();
+        t.keys(keys);
+        play(&mut s, &mut t, false);
+    }
+    assert_eq!(
+        output(&s, 1),
+        "redirect|<|||\narray_value||files|def|def\ncommand||||\\2\n"
+    );
+}
+
+#[test]
+fn file_listing_sorts_literal_names_before_display_quoting() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        names=(bfoo '|foo' '\foo' '!foo' Afoo '~foo' '#foo')
+        ZLS_COLORS='lc=[:rc=]:ec=;:fi=file'
+        offer() {
+            local -a quoted=("$names[@]" hidden) omit=(hid\*)
+            compquote quoted
+            compadd -Qlf -F omit -a quoted
+            rows=$compstate[list_lines]
+        }
+        zle -C show-files list-choices offer
+        bindkey '^I' show-files
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b": \t\r\x04");
+    s.edit(&mut t).unwrap();
+    let screen = String::from_utf8(t.output).unwrap().replace('\r', "");
+    assert_eq!(s.shell.get("rows").unwrap().scalar(), b"7");
+    let rows = [
+        r"\!foo", r"\#foo", "Afoo", r"\\foo", "bfoo", r"\|foo", r"\~foo",
+    ]
+    .map(|s| format!("[file]{s};"))
+    .join("\n");
+    assert!(screen.contains(&rows), "{screen:?}");
+}
 #[test]
 fn plugin_entry_points_from_the_sibling_checkouts() {
     let testdir = xtask::test_dir().canonicalize().unwrap();
@@ -479,12 +538,19 @@ fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
     fs::write(tmp.path().join("fixture-note.txt"), b"").unwrap();
     eval(&mut s, "zrsh_cmdprobe() { : }; zrsh_varprobe=1");
     fs::write(tmp.path().join("two words.txt"), b"").unwrap();
+    fs::create_dir_all(tmp.path().join("draft(v2)/chapter")).unwrap();
+    eval(
+        &mut s,
+        r#"_pair() { _arguments '-p:first: :second' ':value:{compadd -Q - $opt_args[-p]}' }; compdef _pair pair"#,
+    );
 
     for (keys, expected) in [
         (b"zrsh_cmdp\t".as_slice(), "zrsh_cmdprobe "),
         (b"print $zrsh_varp\t", "print $zrsh_varprobe "),
         (b"cat fixture-no\t", "cat fixture-note.txt "),
         (b"cat two\t", "cat two\\ words.txt "),
+        (b"pair -p a:b \\1 \t", r"pair -p a:b \1 a\:b:\\1 "),
+        (b"cd \"draft(v2)\t\t", "cd \"draft(v2)/chapter/"),
     ] {
         let mut t = Scripted::default();
         t.keys(keys);

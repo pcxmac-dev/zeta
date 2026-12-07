@@ -22,6 +22,20 @@ pub(super) struct Candidate {
     pub auto_slash: bool,
 }
 
+pub(super) fn quote_filename(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, &c) in value.iter().enumerate() {
+        if c.is_ascii_whitespace()
+            || b"\\'\"`$*?[](){}|;&<>!#".contains(&c)
+            || i == 0 && b"~=".contains(&c)
+        {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub(super) fn file_kind(path: &Path) -> &'static str {
     let Ok(meta) = path.symlink_metadata() else {
         return "fi";
@@ -94,6 +108,33 @@ impl Matches {
             .iter()
             .flat_map(|g| g.entries.iter().map(|m| m.word.as_str()))
     }
+    pub fn list_lines(&self, columns: usize) -> usize {
+        self.groups
+            .iter()
+            .map(|g| {
+                let explanation = g.explanation.as_ref().map_or(0, |s| s.lines().count());
+                if g.hidden {
+                    return explanation;
+                }
+                let entries: std::collections::HashSet<_> = g
+                    .entries
+                    .iter()
+                    .map(|m| (&m.display, m.explicit_display.then_some(&m.word)))
+                    .collect();
+                let width = entries
+                    .iter()
+                    .map(|(s, _)| unicode_width::UnicodeWidthStr::width(s.as_str()))
+                    .max()
+                    .unwrap_or(0);
+                let per_row = if g.lines {
+                    1
+                } else {
+                    (columns.saturating_add(2) / (width + 2)).max(1)
+                };
+                explanation + entries.len().div_ceil(per_row)
+            })
+            .sum()
+    }
     pub fn finish(
         &mut self,
         colors: &str,
@@ -147,13 +188,20 @@ impl Matches {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push_str(if g.lines { "\n" } else { "  " });
                 }
+                let escaped;
+                let display = if m.kind != "no" && !m.explicit_display {
+                    escaped = quote_filename(m.display.as_bytes());
+                    std::str::from_utf8(&escaped).unwrap()
+                } else {
+                    &m.display
+                };
                 if let Some(style) = colors.get(m.kind).or_else(|| colors.get("no")) {
                     let left = colors.get("lc").copied().unwrap_or("\x1b[");
                     let right = colors.get("rc").copied().unwrap_or("m");
                     text.push_str(left);
                     text.push_str(style);
                     text.push_str(right);
-                    text.push_str(&m.display);
+                    text.push_str(display);
                     if let Some(end) = colors.get("ec") {
                         text.push_str(&end.replace("\\n", "\n"));
                     } else {
@@ -162,7 +210,7 @@ impl Matches {
                         text.push_str(right);
                     }
                 } else {
-                    text.push_str(&m.display);
+                    text.push_str(display);
                 }
                 if g.lines && !text.ends_with('\n') {
                     text.push('\n');

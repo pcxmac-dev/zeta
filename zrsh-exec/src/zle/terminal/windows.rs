@@ -11,7 +11,7 @@ use windows_sys::Win32::{
 
 #[derive(Default)]
 pub struct Console {
-    pub(super) saved: Option<(u32, u32)>,
+    pub(super) saved: Option<(u32, u32, u32)>,
     pub(super) output: Option<std::fs::File>,
     pending: VecDeque<u8>,
     surrogate: Option<u16>,
@@ -69,11 +69,15 @@ impl Console {
         unsafe {
             check(GetConsoleMode(input, &mut im))?;
             check(GetConsoleMode(output, &mut om))?;
+            let code_page = GetConsoleOutputCP();
+            self.saved = Some((im, om, code_page));
+            // Completion widgets can print UTF-8 directly through inherited
+            // descriptors while the editor has the console in raw mode.
+            check(SetConsoleOutputCP(65001))?;
             check(SetConsoleMode(
                 output,
                 om | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
             ))?;
-            self.saved = Some((im, om));
             check(SetConsoleMode(
                 input,
                 (im & !(ENABLE_LINE_INPUT
@@ -88,10 +92,11 @@ impl Console {
         }
     }
     pub(super) fn cooked(&mut self) -> io::Result<()> {
-        if let Some((im, om)) = self.saved {
+        if let Some((im, om, code_page)) = self.saved {
             let input = unsafe { check(SetConsoleMode(handle(STD_INPUT_HANDLE), im)) };
             let output = unsafe { check(SetConsoleMode(self.output_handle(), om)) };
-            input.and(output)?;
+            let encoding = unsafe { check(SetConsoleOutputCP(code_page)) };
+            input.and(output).and(encoding)?;
             self.saved = None;
         }
         Ok(())
@@ -143,10 +148,10 @@ impl Console {
                 continue;
             }
             let key = unsafe { event.Event.KeyEvent };
-            if key.bKeyDown == 0 {
+            let unit = unsafe { key.uChar.UnicodeChar };
+            if !text_event(key.bKeyDown != 0, key.wVirtualKeyCode, unit) {
                 continue;
             }
-            let unit = unsafe { key.uChar.UnicodeChar };
             if unit == 0 {
                 let bytes: &[u8] = match key.wVirtualKeyCode {
                     0x25 => b"\x1b[D",
@@ -185,4 +190,18 @@ impl Console {
             }
         }
     }
+}
+
+fn text_event(down: bool, virtual_key: u16, unit: u16) -> bool {
+    // ConPTY delivers Alt+numpad Unicode input on the Alt (VK_MENU) release.
+    down || virtual_key == 0x12 && unit != 0
+}
+
+#[cfg(test)]
+#[test]
+fn alt_release_delivers_composed_text_once() {
+    assert!(text_event(false, 0x12, '€' as u16));
+    assert!(!text_event(false, 0x12, 0));
+    assert!(text_event(true, 0x41, 65));
+    assert!(!text_event(false, 0x41, 65));
 }

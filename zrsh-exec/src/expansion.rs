@@ -115,10 +115,12 @@ impl Field {
                             && let Some((a, b)) = s.split_once("..")
                         {
                             let dot = open + 1 + a.len();
-                            if self.syntax.binary_search(&dot).is_ok()
-                                && self.syntax.binary_search(&(dot + 1)).is_ok()
-                                && let (Ok(lo), Ok(hi)) = (a.parse::<i64>(), b.parse::<i64>())
+                            if self.syntax.binary_search(&dot).is_err()
+                                || self.syntax.binary_search(&(dot + 1)).is_err()
                             {
+                                break;
+                            }
+                            if let (Ok(lo), Ok(hi)) = (a.parse::<i64>(), b.parse::<i64>()) {
                                 let size = lo.abs_diff(hi);
                                 if size > 100_000 {
                                     return Err(Fault::error("brace expansion too large"));
@@ -144,6 +146,22 @@ impl Field {
                                     .collect();
                                 return Ok(Some((open, at, values)));
                             }
+                            if let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>()) {
+                                if (lo as u32).abs_diff(hi as u32) > 100_000 {
+                                    return Err(Fault::error("brace expansion too large"));
+                                }
+                                let mut values: Vec<_> = (lo.min(hi)..=lo.max(hi))
+                                    .map(|c| Field {
+                                        bytes: c.encode_utf8(&mut [0; 4]).as_bytes().into(),
+                                        keep: true,
+                                        syntax: vec![],
+                                    })
+                                    .collect();
+                                if lo > hi {
+                                    values.reverse();
+                                }
+                                return Ok(Some((open, at, values)));
+                            }
                         }
                         break;
                     }
@@ -164,7 +182,7 @@ impl Field {
                 match b {
                     b'(' if active => group_depth += 1,
                     b')' if active => group_depth = group_depth.saturating_sub(1),
-                    b'\\' if group_depth == 0 => {
+                    b'\\' if group_depth == 0 && !active => {
                         out.push(b'/');
                         continue;
                     }
@@ -760,7 +778,11 @@ impl Shell<'_> {
                         }
                         sep.push(ch);
                     }
-                    let sep = if flags.contains('p') {
+                    let sep = if flags.contains('p')
+                        && let Some(name) = sep.strip_prefix('$').filter(|n| params::identifier(n))
+                    {
+                        self.get(name).unwrap_or_default().scalar()
+                    } else if flags.contains('p') {
                         let mut bytes = vec![];
                         output::escapes(sep.as_bytes(), &mut bytes, false);
                         bytes
@@ -772,7 +794,7 @@ impl Shell<'_> {
                     } else {
                         split = Some(sep);
                     }
-                } else if "AULfFkv@qQPoit%OnMNzVu~pae".contains(c)
+                } else if "AULfFkv@qQPoit%OnMNzVu~paeb".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1218,6 +1240,8 @@ impl Shell<'_> {
                                 end..count
                             })
                             .to_vec();
+                    } else if flags.contains('M') {
+                        value.clear();
                     }
                 } else {
                     let mut matched = None;
@@ -1244,6 +1268,8 @@ impl Shell<'_> {
                                 0..start
                             })
                             .to_vec();
+                    } else if flags.contains('M') {
+                        value.clear();
                     }
                 }
             }
@@ -1362,6 +1388,18 @@ impl Shell<'_> {
             fields = expanded;
         }
         for field in &mut fields {
+            if flags.contains('b') {
+                *field = field
+                    .iter()
+                    .flat_map(|&b| {
+                        pattern::META
+                            .contains(&b)
+                            .then_some(b'\\')
+                            .into_iter()
+                            .chain([b])
+                    })
+                    .collect();
+            }
             if flags.contains('%') {
                 let s = String::from_utf8_lossy(field);
                 *field = s

@@ -250,13 +250,31 @@ impl Shell<'_> {
             "compvalues" | "comparguments" => self.completion_specs(name, args, fds),
             "compfiles" => self.compfiles(args, fds),
             "compquote" => {
+                let context = self.get("compstate").and_then(|v| match v {
+                    Data::Association(map) => map
+                        .get(b"quote".as_slice())
+                        .and_then(|v| v.first())
+                        .copied(),
+                    _ => None,
+                });
                 for p in args.iter().skip_while(|v| v.as_slice() == b"-p") {
                     let v = self.get(text(p)?).unwrap_or_default();
                     let quote = |v: &[u8]| {
-                        if v.is_empty() {
-                            vec![]
+                        if let Some(q) = context {
+                            let mut out = vec![];
+                            for &c in v {
+                                if q == b'\'' && c == q {
+                                    out.extend(b"'\\''");
+                                } else {
+                                    if q == b'"' && b"\\`$\"".contains(&c) {
+                                        out.push(b'\\');
+                                    }
+                                    out.push(c);
+                                }
+                            }
+                            out
                         } else {
-                            expansion::quote_bytes(v)
+                            super::listing::quote_filename(v)
                         }
                     };
                     let data = match v {
@@ -432,6 +450,7 @@ impl Shell<'_> {
                     rest
                 };
                 let mut groups = VecDeque::new();
+                let screen_width: usize = self.setting("COLUMNS", "80").parse().unwrap_or(80);
                 for group in rest.split(|v| v == b"--").filter(|v| !v.is_empty()) {
                     let rows = self
                         .get(text(&group[0])?)
@@ -475,7 +494,16 @@ impl Shell<'_> {
                             let padding = max.min(width).saturating_sub(columns(&display)) + 2;
                             display.extend(std::iter::repeat_n(b' ', padding));
                             display.extend_from_slice(sep);
-                            display.extend_from_slice(unescape_spec(text(desc)?).as_bytes());
+                            let mut available =
+                                screen_width.saturating_sub(columns(&display) + columns(sep) + 1);
+                            for c in unescape_spec(text(desc)?).chars() {
+                                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                                if w > available {
+                                    break;
+                                }
+                                available -= w;
+                                display.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+                            }
                             described.display.push(display);
                             described.values.push(value);
                         }
@@ -792,8 +820,17 @@ impl Shell<'_> {
                     globs
                 };
                 for base in bases {
+                    // The directory returned by the previous expansion is a
+                    // literal pathname. Only the appended glob is a pattern.
+                    let mut path = vec![];
+                    for b in base {
+                        if b"\\*?[]()|^~#<>".contains(&b) {
+                            path.push(b'\\');
+                        }
+                        path.push(b);
+                    }
                     for glob in globs {
-                        patterns.push([base.as_slice(), skipped, glob].concat());
+                        patterns.push([path.as_slice(), skipped, glob].concat());
                     }
                 }
                 self.assign(text(p)?, Data::Array(patterns), false, fds)?;
