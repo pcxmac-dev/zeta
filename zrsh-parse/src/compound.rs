@@ -14,7 +14,7 @@ impl<'a> Parser<'a> {
             } else if braced {
                 self.braces()?
             } else if self.lex.options.short_loops {
-                branches.push((condition, self.short_body()?));
+                branches.push((condition, self.sublist()?.into_iter().collect()));
                 break;
             } else {
                 return Err(unexpected(self.peek(Command)?));

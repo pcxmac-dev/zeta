@@ -30,6 +30,7 @@ fn simple_and_compound() {
     for bad in [
         "a=(one && two)",
         "a=1 f () { : }",
+        "if x",
         "(a",
         "{ a",
         "echo >",
@@ -72,6 +73,7 @@ fn nocorrect_alone_has_no_command() {
         "nocorrect | cat",
         "nocorrect && true",
         "nocorrect || false",
+        "echo $(nocorrect)",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }

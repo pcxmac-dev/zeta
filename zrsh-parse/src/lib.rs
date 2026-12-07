@@ -57,7 +57,7 @@ pub const MAX_NESTING: usize = 1024;
 
 fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
     let mut p = Parser::new(lex);
-    let list = p.list(&[])?;
+    let list = p.list_items(&[], true)?;
     let t = p.peek(Command)?;
     if t.kind != Kind::End {
         return Err(unexpected(t));
@@ -70,7 +70,7 @@ fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
 
 fn substitution(lex: Lexer<'_>) -> Result<usize> {
     let mut p = Parser::new(lex);
-    p.list(&[")"])?;
+    p.list_items(&[")"], true)?;
     p.expect(Command, ")")?;
     Ok(p.lex.pos)
 }
@@ -176,6 +176,9 @@ impl<'a> Parser<'a> {
         result
     }
     fn list(&mut self, stops: &[&str]) -> Result<List<'a>> {
+        self.list_items(stops, false)
+    }
+    fn list_items(&mut self, stops: &[&str], event: bool) -> Result<List<'a>> {
         let mut list = vec![];
         loop {
             self.separators()?;
@@ -184,7 +187,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let Some(mut item) = self.sublist()? else {
-                if stops.is_empty() {
+                if event {
                     return Err(unexpected(t));
                 }
                 self.separators()?;
