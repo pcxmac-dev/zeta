@@ -45,3 +45,12 @@ fn anonymous_arguments_and_redirections() {
     assert_eq!(arguments, &["one", "two"]);
     assert_eq!(cmd.redirections.len(), 2);
 }
+
+#[test]
+fn byte_escapes_form_one_utf8_delimiter() {
+    let script = parse("cat <<$'\\xc3\\xa9'\ntext\n\u{e9}\nprint ok").unwrap();
+    assert_eq!(script.documents[0].text, "text\n");
+    assert_eq!(script.list.len(), 2);
+    let script = parse("cat <<$'\\C-A'\ntext\n\x01\nprint ok").unwrap();
+    assert_eq!(script.documents[0].delimiter, "\x01");
+}

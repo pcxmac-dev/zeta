@@ -9,7 +9,7 @@ pub struct HereDoc {
 
 impl HereDoc {
     pub fn new(raw: &str, strip_tabs: bool, rc_quotes: bool) -> Self {
-        let mut delimiter = String::new();
+        let mut delimiter = Vec::new();
         let mut quote = None;
         let mut quoted = false;
         let mut ansi = false;
@@ -17,7 +17,7 @@ impl HereDoc {
         while let Some(c) = chars.next() {
             match (quote, c) {
                 (Some('\''), '\'') if !ansi && rc_quotes && chars.next_if_eq(&'\'').is_some() => {
-                    delimiter.push('\'')
+                    delimiter.push(b'\'')
                 }
                 (Some(q), c) if q == c => {
                     quote = None;
@@ -37,19 +37,20 @@ impl HereDoc {
                     if let Some(c) = chars.next()
                         && c != '\n'
                     {
-                        delimiter.push(c);
+                        push_char(&mut delimiter, c);
                         quoted = true;
                     }
                 }
                 (Some('"'), '\\') if chars.peek().is_some_and(|c| "$`\"\\\n".contains(*c)) => {
                     let escaped = chars.next().unwrap();
                     if escaped != '\n' {
-                        delimiter.push(escaped)
+                        push_char(&mut delimiter, escaped)
                     }
                 }
-                _ => delimiter.push(c),
+                _ => push_char(&mut delimiter, c),
             }
         }
+        let mut delimiter = super::decode_source(&delimiter).into_owned();
         if strip_tabs {
             delimiter.drain(..delimiter.len() - delimiter.trim_start_matches('\t').len());
         }
@@ -99,8 +100,32 @@ impl HereDoc {
     }
 }
 
-fn ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
-    let Some(c) = chars.next() else { return };
+fn push_char(bytes: &mut Vec<u8>, c: char) {
+    bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes())
+}
+
+fn ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut Vec<u8>) {
+    let Some(mut c) = chars.next() else { return };
+    let (mut control, mut meta) = (false, false);
+    while matches!(c, 'C' | 'M') {
+        if c == 'C' {
+            control = true
+        } else {
+            meta = true
+        }
+        chars.next_if_eq(&'-');
+        let Some(next) = chars.next() else { return };
+        if next != '\\' {
+            let byte = next as u8;
+
+            out.push(byte);
+            apply_modifiers(out, control, meta);
+            return;
+        }
+        let Some(next) = chars.next() else { return };
+        c = next;
+    }
+
     let value = match c {
         'a' => '\x07',
         'b' => '\x08',
@@ -125,17 +150,28 @@ fn ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut S
                 chars.next();
                 code = code * radix + digit;
             }
-            if radix == 8 {
-                code &= 0xff;
+            if radix == 8 || c == 'x' {
+                out.push(code as u8);
+                apply_modifiers(out, control, meta);
+                return;
             }
             char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
         }
-        _ => {
-            out.push('\\');
-            c
-        }
+        _ => c,
     };
-    out.push(value);
+    push_char(out, value);
+    apply_modifiers(out, control, meta)
+}
+
+fn apply_modifiers(bytes: &mut [u8], control: bool, meta: bool) {
+    if let Some(byte) = bytes.last_mut() {
+        if control {
+            *byte = if *byte == b'?' { 0x7f } else { *byte & 0x9f };
+        }
+        if meta {
+            *byte |= 0x80;
+        }
+    }
 }
 
 #[cfg(test)]

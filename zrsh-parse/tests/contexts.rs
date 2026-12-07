@@ -154,3 +154,21 @@ fn assignment_and_case_boundaries() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn indexed_loop_variables_and_shell_options() {
+    parse("for a[1] (one two) print ok").unwrap();
+    assert!(parse("for a[1]tail in x; do :; done").is_err());
+    let opts = Options {
+        multi_func_def: false,
+        ..Options::default()
+    };
+    assert!(parse_with("a b () { : }", opts).is_err());
+    assert!(parse_with("function a b { : }", opts).is_ok());
+    let csh = Options {
+        csh_junkie_quotes: true,
+        ..opts
+    };
+    assert!(parse_with("echo 'a\\\nb'", csh).is_ok());
+    assert!(parse_with("echo \"a\nb\"", csh).is_err());
+}

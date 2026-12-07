@@ -151,7 +151,7 @@ pub struct Lexer<'a> {
     pub substitution: Substitution,
 }
 
-pub fn identifier(s: &str) -> bool {
+fn base_identifier(s: &str) -> bool {
     if s.starts_with(|c: char| c.is_ascii_digit()) {
         return s.bytes().all(|b| b.is_ascii_digit());
     }
@@ -161,10 +161,10 @@ pub fn identifier(s: &str) -> bool {
         && parts.all(|p| !p.is_empty() && p.chars().all(|c| c == '_' || c.is_alphanumeric()))
 }
 
-pub fn assignment(s: &str) -> Option<(&str, bool, &str)> {
-    let prefix = s.find(|c| ['[', '+', '='].contains(&c))?;
+fn name_end(s: &str) -> Option<usize> {
+    let prefix = s.find(['[', '+', '=']).unwrap_or(s.len());
     let mut end = prefix;
-    if !identifier(&s[..prefix]) {
+    if !base_identifier(&s[..prefix]) {
         return None;
     }
     if s[end..].starts_with('[') {
@@ -202,6 +202,15 @@ pub fn assignment(s: &str) -> Option<(&str, bool, &str)> {
         }
         end += closing?;
     }
+    Some(end)
+}
+
+pub fn identifier(s: &str) -> bool {
+    name_end(s) == Some(s.len())
+}
+
+pub fn assignment(s: &str) -> Option<(&str, bool, &str)> {
+    let end = name_end(s)?;
     let append = s[end..].starts_with('+');
     Some((
         &s[..end],
@@ -327,3 +336,16 @@ impl<'a> Lexer<'a> {
 
 #[cfg(test)]
 mod tests;
+
+/// Shell syntax is ASCII. For legacy single-byte scripts preserve every byte
+/// as a distinct character when the file has no valid UTF-8 representation.
+pub fn decode_source(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.into(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| char::from(b))
+            .collect::<String>()
+            .into(),
+    }
+}

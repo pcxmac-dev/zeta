@@ -10,20 +10,8 @@ use zrsh_lex::{
     Kind, Lexer, Token, assignment,
     heredoc::HereDoc,
 };
-pub use zrsh_lex::{Error, Options, Result};
+pub use zrsh_lex::{Error, Options, Result, decode_source};
 
-/// Shell syntax is ASCII. For legacy single-byte scripts preserve every byte
-/// as a distinct character when the file has no valid UTF-8 representation.
-pub fn decode_source(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.into(),
-        Err(_) => bytes
-            .iter()
-            .map(|&b| char::from(b))
-            .collect::<String>()
-            .into(),
-    }
-}
 pub fn parse(source: &str) -> Result<Script<'_>> {
     parse_with(source, Options::default())
 }
