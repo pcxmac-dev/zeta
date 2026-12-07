@@ -35,3 +35,20 @@ fn compound_and_word_recursion_share_the_limit() {
     );
     assert_eq!(parse(&mixed).unwrap_err().message, "nesting too deep");
 }
+
+#[test]
+fn deep_branches_dump_and_drop_on_a_windows_sized_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            for (open, close) in [("if x; then ", "; fi"), ("case x in x) ", ";; esac")] {
+                let source = format!("{}:{}", open.repeat(MAX_NESTING), close.repeat(MAX_NESTING));
+                let script = parse(&source).unwrap();
+                assert!(!script.dump().is_empty());
+                drop(script);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

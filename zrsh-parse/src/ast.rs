@@ -151,3 +151,69 @@ pub struct Redirect<'a> {
     pub target: &'a str,
     pub document: Option<usize>,
 }
+
+// Walk owned command bodies explicitly. Rust's default recursive drop glue
+// for nested branch/case vectors can exceed the Windows main thread's stack.
+impl Drop for Script<'_> {
+    fn drop(&mut self) {
+        let mut pending = vec![Subtree::List(std::mem::take(&mut self.list))];
+        while let Some(subtree) = pending.pop() {
+            match subtree {
+                Subtree::List(list) => {
+                    for item in list {
+                        enqueue_children(item.first, &mut pending);
+                        for (_, pipeline) in item.rest {
+                            enqueue_children(pipeline, &mut pending);
+                        }
+                    }
+                }
+                Subtree::Timed(pipe) => enqueue_children(*pipe, &mut pending),
+            }
+        }
+    }
+}
+
+enum Subtree<'a> {
+    List(List<'a>),
+    Timed(Box<Pipeline<'a>>),
+}
+
+fn enqueue_children<'a>(pipeline: Pipeline<'a>, pending: &mut Vec<Subtree<'a>>) {
+    for command in pipeline.commands {
+        match command.form {
+            Form::If {
+                branches,
+                otherwise,
+            } => {
+                for (condition, body) in branches {
+                    pending.push(Subtree::List(condition));
+                    pending.push(Subtree::List(body));
+                }
+                pending.extend(otherwise.map(Subtree::List));
+            }
+            Form::While {
+                condition, body, ..
+            } => {
+                pending.push(Subtree::List(condition));
+                pending.push(Subtree::List(body));
+            }
+            Form::Repeat { body, .. }
+            | Form::For { body, .. }
+            | Form::Select { body, .. }
+            | Form::Function { body, .. }
+            | Form::Group(body)
+            | Form::Subshell(body) => {
+                pending.push(Subtree::List(body));
+            }
+            Form::Case { arms, .. } => {
+                pending.extend(arms.into_iter().map(|arm| Subtree::List(arm.body)))
+            }
+            Form::Always { body, cleanup } => {
+                pending.push(Subtree::List(body));
+                pending.push(Subtree::List(cleanup));
+            }
+            Form::Time(Some(pipe)) => pending.push(Subtree::Timed(pipe)),
+            Form::Time(None) | Form::Arithmetic(_) | Form::Test(_) | Form::Simple(_) => {}
+        }
+    }
+}
