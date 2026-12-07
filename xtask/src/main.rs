@@ -5,13 +5,15 @@ use std::{
 };
 use xtask::corpus;
 
+/// The native zsh to compare against: `ZRSH_ORACLE_ZSH` (a path inside WSL on Windows), else `zsh`.
 fn native() -> Command {
+    let zsh = env::var("ZRSH_ORACLE_ZSH").unwrap_or_else(|_| "zsh".to_owned());
     if cfg!(windows) {
         let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", "Ubuntu", "--exec", "env", "LC_ALL=C", "zsh"]);
+        cmd.args(["-d", "Ubuntu", "--exec", "env", "LC_ALL=C", &zsh]);
         cmd
     } else {
-        let mut cmd = Command::new("zsh");
+        let mut cmd = Command::new(&zsh);
         cmd.env("LC_ALL", "C");
         cmd
     }
