@@ -210,20 +210,13 @@ pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
 impl Shell<'_> {
     // A local declared after the reference can hide its referent. The saved
     // binding in the first intervening scope is the one visible to the alias.
-    pub(super) fn with_reference<T>(
-        &mut self,
-        name: &str,
-        operation: impl FnOnce(&mut Self, &str) -> Result<T>,
-    ) -> Result<T> {
+    pub(super) fn reference_binding(&self, name: &str) -> Result<(String, Option<usize>)> {
         let mut name = name.to_owned();
         let mut depth = self.scopes.len();
         let mut seen = HashSet::new();
         loop {
             let slot = (depth..self.scopes.len()).find(|&i| self.scopes[i].contains_key(&name));
-            let p = match slot {
-                Some(i) => self.scopes[i][&name].parameter.as_ref(),
-                None => self.variables.get(&name),
-            };
+            let p = self.binding_parameter(&name, slot);
             if let Some((level, target)) =
                 p.and_then(|p| Some((p.reference_depth?, p.data.clone().scalar())))
                 && !target.is_empty()
@@ -236,18 +229,32 @@ impl Shell<'_> {
                 depth = level.min(self.scopes.len());
                 continue;
             }
-            let Some(i) = slot else {
-                return operation(self, &name);
-            };
-            let active = self.snapshot(&name);
-            let saved = self.scopes[i][&name].clone();
-            self.restore(HashMap::from([(name.clone(), saved)]));
-            let result = operation(self, &name);
-            let updated = self.snapshot(&name);
-            self.scopes[i].insert(name.clone(), updated);
-            self.restore(HashMap::from([(name, active)]));
-            return result;
+            return Ok((name, slot));
         }
+    }
+    pub(super) fn binding_parameter(&self, name: &str, slot: Option<usize>) -> Option<&Parameter> {
+        match slot {
+            Some(i) => self.scopes[i][name].parameter.as_ref(),
+            None => self.variables.get(name),
+        }
+    }
+    pub(super) fn with_reference<T>(
+        &mut self,
+        name: &str,
+        operation: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        let (name, slot) = self.reference_binding(name)?;
+        let Some(i) = slot else {
+            return operation(self, &name);
+        };
+        let active = self.snapshot(&name);
+        let saved = self.scopes[i][&name].clone();
+        self.restore(HashMap::from([(name.clone(), saved)]));
+        let result = operation(self, &name);
+        let updated = self.snapshot(&name);
+        self.scopes[i].insert(name.clone(), updated);
+        self.restore(HashMap::from([(name, active)]));
+        result
     }
 
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
@@ -690,6 +697,19 @@ impl Shell<'_> {
         };
         if !target.is_empty() && !std::str::from_utf8(target).is_ok_and(identifier) {
             return Err(Fault::error("invalid named reference"));
+        }
+        if p.reference_depth == Some(self.scopes.len())
+            && let Ok(target_name) = std::str::from_utf8(target)
+            && (self.variables.contains_key(target_name)
+                || self.environment.get(target_name).is_some()
+                || self.modules.resolve('p', target_name))
+        {
+            p.reference_depth = Some(
+                self.scopes
+                    .iter()
+                    .rposition(|s| s.contains_key(target_name))
+                    .map_or(0, |i| i + 1),
+            );
         }
         p.data = value;
         let saved = self.snapshot(name);
@@ -1389,6 +1409,12 @@ impl Parameter {
         }
         if let Some(case) = self.case {
             flags.push(if case { 'u' } else { 'l' });
+        }
+        if self.hide_special {
+            flags.push('h');
+        }
+        if self.hide_value {
+            flags.push('H');
         }
         if self.tagged {
             flags.push('t');

@@ -124,6 +124,24 @@ fn parameter_word_splitting_can_keep_or_strip_comments_and_newlines() {
 }
 
 #[test]
+fn reference_keeps_an_existing_binding_across_a_later_local_declaration() {
+    expect(
+        "outer=global; f() { local -n ptr=outer; local outer=shadow; ptr=changed; print $ptr $outer; }; f; print $outer",
+        0,
+        "changed shadow\nchanged\n",
+    );
+}
+
+#[test]
+fn hidden_parameters_table_autoloads_through_an_existing_reference() {
+    expect(
+        "setopt typesettounset; zmodload zsh/parameter; f() { zmodload -u zsh/parameter; local -n ptr=parameters; local -h parameters; print $ptr[ptr]; typeset -p parameters; }; f",
+        0,
+        "nameref-local-association-readonly-hide-hideval-special\ntypeset -h parameters\n",
+    );
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

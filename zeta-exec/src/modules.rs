@@ -83,9 +83,6 @@ impl Modules {
         {
             self.load(dep, true);
         }
-        if !self.loaded.contains_key(name) {
-            Arc::make_mut(&mut self.autoload).retain(|_, owner| owner != name);
-        }
         let enabled = Arc::make_mut(&mut self.loaded)
             .entry(name.into())
             .or_default();
@@ -116,7 +113,12 @@ impl Modules {
             .values()
             .flatten()
             .map(String::as_str)
-            .chain(self.autoload.keys().map(String::as_str))
+            .chain(
+                self.autoload
+                    .iter()
+                    .filter(|(_, m)| !self.loaded.contains_key(*m))
+                    .map(|(f, _)| f.as_str()),
+            )
             .filter_map(|f| f.strip_prefix("b:"))
             .filter(|n| self.available('b', n))
     }
@@ -168,7 +170,9 @@ impl Shell<'_> {
             };
             if rest.is_empty() {
                 for (feature, module) in self.modules.autoload.iter() {
-                    if let Some(name) = feature.strip_prefix(&format!("{kind}:")) {
+                    if !self.modules.loaded.contains_key(module)
+                        && let Some(name) = feature.strip_prefix(&format!("{kind}:"))
+                    {
                         if opt('L') {
                             writeln!(out, "zmodload -a{kind} {module} {name}")?;
                         } else {

@@ -158,6 +158,50 @@ impl Shell<'_> {
         }
         paths
     }
+    fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
+        if p.is_some_and(|p| p.unset) {
+            return String::new();
+        }
+        let table = p.is_none() && name == "parameters" && self.modules.available('p', name);
+        let kind = match p {
+            Some(p) if p.reference_depth.is_some() => "nameref",
+            Some(p) => match (&p.number, &p.data) {
+                (params::Numeric::Integer(_), _) => "integer",
+                (params::Numeric::Fixed(_) | params::Numeric::Scientific(_), _) => "float",
+                (_, Data::Association(_)) => "association",
+                (_, Data::Array(_)) => "array",
+                _ => "scalar",
+            },
+            None if table => "association",
+            None if name == "ZSH_SUBSHELL" => "integer",
+            None if matches!(
+                name,
+                "zsh_eval_context" | "path" | "fpath" | "argv" | "pipestatus"
+            ) =>
+            {
+                "array"
+            }
+            _ => "scalar",
+        };
+        let mut kind = kind.to_owned();
+        if local {
+            kind.push_str("-local");
+        }
+        if table || p.is_some_and(|p| p.readonly) {
+            kind.push_str("-readonly");
+        }
+        if table || p.is_some_and(|p| p.hide_special) {
+            kind.push_str("-hide");
+        }
+        if table || p.is_some_and(|p| p.hide_value) {
+            kind.push_str("-hideval");
+        }
+        if table || SPECIAL_PARAMETERS.contains(&name) && !p.is_some_and(|p| p.hide_special) {
+            kind.push_str("-special");
+        }
+        kind
+    }
+
     pub(crate) fn module_parameter(&self, name: &str) -> Option<Data> {
         Some(match name {
             "EPOCHSECONDS" => scalar(now().as_secs()),
@@ -184,34 +228,25 @@ impl Shell<'_> {
                 self.parameter_names()
                     .into_iter()
                     .map(|n| {
+                        let local = self.scopes.iter().any(|s| s.contains_key(n));
                         let p = self.variables.get(n);
-                        let kind = match p.map(|p| (&p.number, &p.data)) {
-                            Some((params::Numeric::Integer(_), _)) => "integer",
-                            Some((
-                                params::Numeric::Fixed(_) | params::Numeric::Scientific(_),
-                                _,
-                            )) => "float",
-                            Some((_, Data::Association(_))) => "association",
-                            Some((_, Data::Array(_))) => "array",
-                            None if n == "ZSH_SUBSHELL" => "integer",
-                            None if matches!(
-                                n,
-                                "zsh_eval_context" | "path" | "fpath" | "argv" | "pipestatus"
-                            ) =>
-                            {
-                                "array"
+                        let mut kind = self.binding_type(n, p, local);
+                        if p.is_some_and(|p| p.reference_depth.is_some())
+                            && let Ok((target, slot)) = self.reference_binding(n)
+                            && target != n
+                        {
+                            let local = self.scopes[..slot.unwrap_or(self.scopes.len())]
+                                .iter()
+                                .any(|s| s.contains_key(&target));
+                            let target_kind = self.binding_type(
+                                &target,
+                                self.binding_parameter(&target, slot),
+                                local,
+                            );
+                            if !target_kind.is_empty() {
+                                kind.push('-');
+                                kind.push_str(&target_kind);
                             }
-                            _ => "scalar",
-                        };
-                        let mut kind = kind.to_owned();
-                        if self.scopes.iter().any(|s| s.contains_key(n)) {
-                            kind.push_str("-local");
-                        }
-                        if p.is_some_and(|p| p.hide_value) {
-                            kind.push_str("-hideval");
-                        }
-                        if SPECIAL_PARAMETERS.contains(&n) && !p.is_some_and(|p| p.hide_special) {
-                            kind.push_str("-special");
                         }
                         (n.as_bytes().into(), kind.into_bytes())
                     })
