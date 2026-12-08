@@ -99,6 +99,28 @@ fn sticky_emulations_share_only_identical_function_settings() {
 }
 
 #[test]
+fn character_number_flag_evaluates_each_expression_before_taking_length() {
+    expect(
+        r#"a=('60+5' 233 128578); print -l ${(#)a}; v=233; print ${(#)#v}
+        unsetopt multibyte; v=321; print ${(#)v}"#,
+        0,
+        "A\né\n🙂\n1\nA\n",
+    );
+}
+
+#[test]
+fn numeric_glob_sort_and_added_words_apply_after_match_selection() {
+    expect(
+        r#": >x22; : >x3; : >x100000000000000000000
+        setopt numericglobsort
+        print x*
+        print -l x*([1,2]P:pre:P:more:^P:post:)"#,
+        0,
+        "x3 x22 x100000000000000000000\npre\nmore\nx3\npost\npre\nmore\nx22\npost\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

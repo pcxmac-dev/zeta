@@ -235,6 +235,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "notify",
     "nounset",
     "nullglob",
+    "numericglobsort",
     "octalzeroes",
     "overstrike",
     "pipefail",

@@ -34,6 +34,8 @@ struct Qualifiers {
     dots: bool,
     by_time: bool,
     mark_dirs: bool,
+    before: Vec<Vec<u8>>,
+    after: Vec<Vec<u8>>,
     follow_links: bool,
     alternatives: Vec<Qualifiers>,
     size: Option<(std::cmp::Ordering, u64, bool)>,
@@ -121,7 +123,7 @@ impl Qualifiers {
                 }
                 b'N' => q.null = true,
                 b'F' => q.full = Some(!negate),
-                b'e' => {
+                b'e' | b'P' => {
                     let (&open, tail) = s
                         .split_first()
                         .ok_or_else(|| Fault::error("missing end of string"))?;
@@ -136,7 +138,14 @@ impl Qualifiers {
                         .iter()
                         .position(|&b| b == close)
                         .ok_or_else(|| Fault::error("missing end of string"))?;
-                    q.tests.push((tail[..end].to_vec(), negate));
+                    let word = tail[..end].to_vec();
+                    if b == b'e' {
+                        q.tests.push((word, negate));
+                    } else if negate {
+                        q.after.push(word);
+                    } else {
+                        q.before.push(word);
+                    }
                     s = &tail[end + 1..];
                 }
                 b'^' => negate = !negate,
@@ -266,6 +275,8 @@ impl Qualifiers {
                     q.subscript = group.subscript.take();
                 }
                 q.modifiers.append(&mut group.modifiers);
+                q.before.append(&mut group.before);
+                q.after.append(&mut group.after);
             }
             q.alternatives = alternatives;
         }
@@ -374,6 +385,35 @@ fn modify(
         }
     }
     Ok(name)
+}
+
+// Compare digit runs as integers without overflowing on long filenames.
+fn numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let lexical = a.cmp(b);
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let start = a[..common]
+        .iter()
+        .rposition(|c| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    let digits = |s: &[u8]| {
+        let end = s[start..].iter().take_while(|c| c.is_ascii_digit()).count() + start;
+        let significant = s[start..end]
+            .iter()
+            .position(|c| *c != b'0')
+            .map_or(end, |i| start + i);
+        significant..end
+    };
+    if !a.get(start).is_some_and(u8::is_ascii_digit)
+        || !b.get(start).is_some_and(u8::is_ascii_digit)
+    {
+        return lexical;
+    }
+    let x = digits(a);
+    let y = digits(b);
+    x.len()
+        .cmp(&y.len())
+        .then_with(|| a[x].cmp(&b[y]))
+        .then(lexical)
 }
 
 pub(super) fn magic(s: &[u8], extended: bool) -> bool {
@@ -509,9 +549,12 @@ impl Shell<'_> {
             }
             Err(ScanError::Pattern(e) | ScanError::Other(e)) => return Err(e),
         };
+        let numeric = self.options.contains("numericglobsort");
         matches.sort_by(|a, b| {
             if q.by_time {
                 b.1.cmp(&a.1).then(a.0.cmp(&b.0))
+            } else if numeric {
+                numeric_cmp(&a.0, &b.0)
             } else {
                 a.0.cmp(&b.0)
             }
@@ -533,14 +576,19 @@ impl Shell<'_> {
             out.push(bytes);
         } else {
             group.matched = true;
-            if let Some(sub) = &q.subscript {
+            let range = if let Some(sub) = &q.subscript {
                 let (first, last) = self.indices(sub, matches.len())?;
                 let limit = matches.len() as i64;
                 let start = first.clamp(0, limit) as usize;
                 let end = last.saturating_add(1).clamp(start as i64, limit) as usize;
-                out.extend(matches.drain(start..end).map(|(name, _)| name));
+                start..end
             } else {
-                out.extend(matches.into_iter().map(|(name, _)| name));
+                0..matches.len()
+            };
+            for (name, _) in matches.drain(range) {
+                out.extend(q.before.iter().cloned());
+                out.push(name);
+                out.extend(q.after.iter().cloned());
             }
         }
         Ok(())

@@ -1344,7 +1344,7 @@ impl Shell<'_> {
                 } else if matches!(c, 'C' | 'U' | 'L') {
                     flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
                     flags.push(c);
-                } else if "Akv@qQXPoit%OnMRSBENzVu~paebcwW".contains(c)
+                } else if "Akv@qQXPoit%OnMRSBENzVu~paebcwW#".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1908,6 +1908,33 @@ impl Shell<'_> {
             return Err(Fault::error("bad substitution"));
         } else if !set && self.options.contains("nounset") {
             return Err(Fault::error(format!("{name}: parameter not set")));
+        }
+        if flags.contains('#') {
+            let scalar = matches!(data, Data::Scalar(_));
+            let mut values = data.fields();
+            for v in &mut values {
+                match self.math(&String::from_utf8_lossy(v)).map(|n| n.integer()) {
+                    Ok(n) if n >= 0 => {
+                        if self.options.contains("multibyte")
+                            && n > 127
+                            && let Some(c) = char::from_u32(n as u32)
+                        {
+                            *v = c.to_string().into_bytes();
+                        } else {
+                            *v = vec![n as u8];
+                        }
+                    }
+                    Ok(n) if !flags.contains('X') => *v = vec![n as u8],
+                    Ok(_) => return Err(Fault::error("character not in range")),
+                    Err(e) if flags.contains('X') => return Err(e),
+                    Err(_) => v.clear(),
+                }
+            }
+            data = if scalar {
+                Data::Scalar(values.concat())
+            } else {
+                Data::Array(values)
+            };
         }
         if length {
             let length = if let Some(flag) = flags.chars().rev().find(|c| matches!(c, 'w' | 'W')) {
