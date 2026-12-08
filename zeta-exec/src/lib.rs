@@ -1730,7 +1730,7 @@ impl<'a> Shell<'a> {
             .iter()
             .map(|arg| word::native(arg))
             .collect::<Result<Vec<_>>>()?;
-        let mut environment = self.environment.clone();
+        let mut environment = self.child_environment();
         if login && environment.get("ARGV0").is_none() {
             let mut zero = std::ffi::OsString::from("-");
             zero.push(native);

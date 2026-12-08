@@ -244,6 +244,10 @@ fn spawn_child(
 ) -> io::Result<Child> {
     #[cfg(all(test, target_os = "linux"))]
     let probe = environment.probe_spawn_mask;
+    #[cfg(target_os = "linux")]
+    let ignore_interrupt = environment.ignore_interrupt;
+    #[cfg(not(target_os = "linux"))]
+    let ignore_interrupt = false;
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
         .entries()
@@ -282,14 +286,22 @@ fn spawn_child(
         ));
     }
     #[cfg(target_os = "linux")]
-    if let Some(mask) = _fallback_mask {
+    if _fallback_mask.is_some() || ignore_interrupt && !interrupt_is_ignored()? {
         #[cfg(test)]
         if let Some(probe) = probe {
-            return Err(probe(Some(mask)));
+            return Err(probe(_fallback_mask));
         }
-        return mask::spawn_in_child(&cwd, &sources, min, launch, mask, || unsafe {
-            libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
-        });
+        return mask::spawn_in_child(
+            &cwd,
+            &sources,
+            min,
+            launch,
+            _fallback_mask,
+            ignore_interrupt,
+            || unsafe {
+                libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
+            },
+        );
     }
     // SAFETY: each opaque object is initialized before use and destroyed by its
     // guard. The C strings and duplicate fds live until posix_spawn returns.
@@ -338,7 +350,9 @@ fn spawn_child(
         libc::sigemptyset(signals.as_mut_ptr());
         let mut signals = signals.assume_init();
         for sig in CHILD_DEFAULT_SIGNALS {
-            libc::sigaddset(&mut signals, sig);
+            if sig != libc::SIGINT || !ignore_interrupt {
+                libc::sigaddset(&mut signals, sig);
+            }
         }
         check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &signals))?;
         check(libc::posix_spawnattr_setflags(
@@ -364,6 +378,19 @@ fn spawn_child(
             envp.as_ptr(),
         ))?;
         Ok(Child(pid))
+    }
+}
+
+// posix_spawn can inherit SIG_IGN but cannot install it. A trap local to an
+// embedded shell or subshell may require installing it in the forked child.
+#[cfg(target_os = "linux")]
+fn interrupt_is_ignored() -> io::Result<bool> {
+    let mut action = MaybeUninit::uninit();
+    unsafe {
+        if libc::sigaction(libc::SIGINT, ptr::null(), action.as_mut_ptr()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(action.assume_init().sa_sigaction == libc::SIG_IGN)
     }
 }
 

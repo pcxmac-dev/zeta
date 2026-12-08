@@ -183,6 +183,8 @@ impl FileOpen {
 pub(crate) struct Environment {
     values: Arc<BTreeMap<OsString, OsString>>,
     #[cfg(target_os = "linux")]
+    pub ignore_interrupt: bool,
+    #[cfg(target_os = "linux")]
     pub creation_mask: Option<u32>,
     #[cfg(all(test, target_os = "linux"))]
     refuse_mask_isolation: bool,
@@ -200,6 +202,8 @@ impl Environment {
     pub fn inherited() -> Self {
         Self {
             values: Arc::new(env::vars_os().collect()),
+            #[cfg(target_os = "linux")]
+            ignore_interrupt: false,
             #[cfg(target_os = "linux")]
             creation_mask: None,
             #[cfg(all(test, target_os = "linux"))]

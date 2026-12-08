@@ -189,7 +189,7 @@ impl Shell<'_> {
             .strip_prefix(b"TRAP")
             .and_then(|s| std::str::from_utf8(s).ok())
         {
-            self.install_trap(sig)?;
+            self.install_trap(sig, false)?;
             self.traps.remove(sig);
         }
         self.functions.insert(name, function);

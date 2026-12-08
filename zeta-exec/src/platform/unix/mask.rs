@@ -163,7 +163,8 @@ pub(super) fn spawn_in_child(
     copies: &[(i32, Option<OwnedFd>)],
     min: i32,
     launch: Launch<'_>,
-    mask: u32,
+    mask: Option<u32>,
+    ignore_interrupt: bool,
     exec: impl FnOnce(),
 ) -> io::Result<Child> {
     let (mut reader, writer) = pipe()?;
@@ -188,12 +189,19 @@ pub(super) fn spawn_in_child(
                 {}
                 libc::_exit(127);
             };
-            libc::umask(mask);
+            if let Some(mask) = mask {
+                libc::umask(mask);
+            }
             if libc::chdir(cwd.as_ptr()) < 0 {
                 fail();
             }
             for sig in CHILD_DEFAULT_SIGNALS {
-                if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                let disposition = if sig == libc::SIGINT && ignore_interrupt {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                if libc::signal(sig, disposition) == libc::SIG_ERR {
                     fail();
                 }
             }
@@ -359,11 +367,23 @@ mod tests {
         let host = inherited_mask().unwrap();
         let mask = host ^ 0o077;
         // Observe the real child at the exec boundary without launching a program.
-        let child = spawn_in_child(c".", &[], 3, Launch::Inherited, mask, || unsafe {
-            libc::_exit(i32::from(libc::umask(0) != mask));
-        })
-        .unwrap();
-        assert_eq!(child.wait().unwrap(), 0);
+        for ignore in [false, true] {
+            let child = spawn_in_child(
+                c".",
+                &[],
+                3,
+                Launch::Inherited,
+                Some(mask),
+                ignore,
+                || unsafe {
+                    let disposition = libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    let expected = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+                    libc::_exit(i32::from(libc::umask(0) != mask || disposition != expected));
+                },
+            )
+            .unwrap();
+            assert_eq!(child.wait().unwrap(), 0);
+        }
         assert_eq!(inherited_mask().unwrap(), host);
     }
 }

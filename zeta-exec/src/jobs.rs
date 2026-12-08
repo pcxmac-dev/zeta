@@ -463,6 +463,9 @@ impl Shell<'_> {
     }
     fn worker_source(&self) -> Vec<u8> {
         let mut src = vec![];
+        if self.traps.get("INT").is_some_and(Vec::is_empty) {
+            src.extend(b"trap '' INT\n");
+        }
         for (name, dir) in &self.named_dirs {
             src.extend(b"hash -d -- ");
             literal(&mut src, &[name.as_slice(), b"=", dir.as_slice()].concat());
@@ -598,7 +601,7 @@ impl Shell<'_> {
             &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
             &self.cwd,
             &child_fds,
-            &self.environment,
+            &self.child_environment(),
             launch,
         )?;
         Ok(child)

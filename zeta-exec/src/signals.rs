@@ -72,6 +72,16 @@ fn canonical(s: &[u8]) -> Result<&'static str> {
     }
 }
 impl Shell<'_> {
+    pub(super) fn child_environment(&self) -> platform::Environment {
+        #[cfg(target_os = "linux")]
+        {
+            let mut env = self.environment.clone();
+            env.ignore_interrupt = self.traps.get("INT").is_some_and(Vec::is_empty);
+            env
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.environment.clone()
+    }
     pub(super) fn initialize_signals(&self) -> io::Result<()> {
         for sig in [
             "QUIT", "INT", "TERM", "TSTP", "TTIN", "TTOU", "CHLD", "WINCH",
@@ -90,7 +100,12 @@ impl Shell<'_> {
             let installed = self.traps.contains_key(sig)
                 || self.functions.contains_key(format!("TRAP{sig}").as_bytes());
             let mut host = host.lock().unwrap();
-            if installed {
+            if cfg!(target_os = "linux")
+                && sig == "INT"
+                && self.traps.get(sig).is_some_and(Vec::is_empty)
+            {
+                host.ignore(n as i32)?;
+            } else if installed {
                 host.watch(n as i32)?;
             } else if sig == "QUIT"
                 || interactive && sig == "TERM"
@@ -105,7 +120,7 @@ impl Shell<'_> {
         }
         Ok(())
     }
-    pub(super) fn install_trap(&mut self, name: &str) -> Result<()> {
+    pub(super) fn install_trap(&mut self, name: &str, ignored: bool) -> Result<()> {
         if matches!(name, "KILL" | "STOP") {
             return Err(Fault::error(format!("cannot trap SIG{name}")));
         }
@@ -118,7 +133,12 @@ impl Shell<'_> {
             && let Some(sig) = NAMES.iter().position(|&s| s == name)
             && sig != 0
         {
-            host.lock().unwrap().watch(sig as i32)?;
+            let mut host = host.lock().unwrap();
+            if cfg!(target_os = "linux") && name == "INT" && ignored {
+                host.ignore(sig as i32)?;
+            } else {
+                host.watch(sig as i32)?;
+            }
         }
         Ok(())
     }
@@ -160,7 +180,7 @@ impl Shell<'_> {
         }
         for sig in names {
             if !reset {
-                self.install_trap(sig)?;
+                self.install_trap(sig, action.is_empty())?;
             }
             self.functions.remove(format!("TRAP{sig}").as_bytes());
             if reset {

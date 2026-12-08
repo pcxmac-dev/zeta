@@ -148,13 +148,17 @@ fn pathext_uses_shell_cwd_and_native_executables() {
 #[cfg(unix)]
 #[test]
 fn signal_death_is_reported_in_shell_status() {
+    #[cfg(target_os = "linux")]
+    let (script, stdout) = (
+        "trap '' INT; sh -c 'kill -INT $$; echo survived; kill -TERM $$'; echo $?",
+        &b"survived\n143\n"[..],
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (script, stdout) = ("sh -c 'kill -TERM $$'; echo $?", &b"143\n"[..]);
     check(
-        Command::new(SHELL)
-            .args(["-c", "sh -c 'kill -TERM $$'; echo $?"])
-            .output()
-            .unwrap(),
+        Command::new(SHELL).args(["-c", script]).output().unwrap(),
         0,
-        b"143\n",
+        stdout,
     );
 }
 
