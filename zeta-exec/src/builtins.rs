@@ -657,6 +657,20 @@ impl Shell<'_> {
                 saved
                     .entry(base.to_owned())
                     .or_insert_with(|| self.snapshot(base));
+                // exec.c's ADDVAR_EXPORT unsets the old parameter under KSH_ARRAYS
+                // after expanding the RHS, so a whole array can be shadowed by a scalar.
+                if !declaring
+                    && base == name
+                    && self.options.contains("ksharrays")
+                    && matches!(data, Initializer::Value(Data::Scalar(_)))
+                    && let Some(old) = self.variables.get(base)
+                    && matches!(old.data, Data::Array(_) | Data::Association(_))
+                    && old.tied_to.is_none()
+                    && !old.live_options
+                    && !old.readonly
+                {
+                    self.variables.remove(base);
+                }
             }
             self.initialize(name, data, append, fds)?;
             if !declaring && !words.is_empty() || self.options.contains("allexport") {
