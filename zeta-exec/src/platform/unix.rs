@@ -48,7 +48,7 @@ use std::{
     mem::MaybeUninit,
     os::unix::{
         ffi::OsStrExt,
-        io::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+        io::{AsRawFd, FromRawFd, OwnedFd},
     },
     ptr,
 };
@@ -213,17 +213,25 @@ pub(super) fn spawn(
 ) -> io::Result<Child> {
     #[cfg(target_os = "linux")]
     {
-        environment.with_creation_mask(|mask| match mask {
-            Some(mask) => {
-                mask::spawn_in_child(path, name, args, cwd, fds, environment, launch, mask)
-            }
-            None => spawn_child(path, name, args, cwd, fds, environment, launch),
+        environment.with_creation_mask(|fallback| {
+            spawn_child(path, name, args, cwd, fds, environment, launch, fallback)
         })
     }
     #[cfg(not(target_os = "linux"))]
-    spawn_child(path, name, args, cwd, fds, environment, launch)
+    spawn_child(path, name, args, cwd, fds, environment, launch, None)
 }
 
+const CHILD_DEFAULT_SIGNALS: [i32; 7] = [
+    libc::SIGPIPE,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+];
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_child(
     path: &Path,
     name: &OsStr,
@@ -232,11 +240,10 @@ fn spawn_child(
     fds: &Descriptors,
     environment: &Environment,
     launch: Launch<'_>,
+    _fallback_mask: Option<u32>,
 ) -> io::Result<Child> {
     #[cfg(all(test, target_os = "linux"))]
-    if let Some(probe) = environment.probe_spawn_mask {
-        return Err(probe(None));
-    }
+    let probe = environment.probe_spawn_mask;
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
         .entries()
@@ -254,15 +261,34 @@ fn spawn_child(
             .chain(std::iter::once(ptr::null_mut()))
             .collect::<Vec<_>>()
     };
-    // Snapshot the sources above every destination before constructing dup2 actions.
+    let argvp = pointers(&argv);
+    let envp = pointers(&environment);
+    // Both launchers use the same argv, environment and snapshot of the source fds.
     let min = fds
         .keys()
         .next_back()
         .copied()
         .unwrap_or(2)
+        .max(2)
         .checked_add(1)
         .ok_or(io::ErrorKind::InvalidInput)?;
     let mut sources = Vec::new();
+    for (&fd, file) in fds {
+        sources.push((
+            fd,
+            file.as_ref()
+                .map(|file| duplicate(file.as_raw_fd(), min))
+                .transpose()?,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(mask) = _fallback_mask {
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            return Err(probe(Some(mask)));
+        }
+        return mask::spawn_in_child(&path, &cwd, &argvp, &envp, &sources, min, launch, mask);
+    }
     // SAFETY: each opaque object is initialized before use and destroyed by its
     // guard. The C strings and duplicate fds live until posix_spawn returns.
     unsafe {
@@ -273,17 +299,15 @@ fn spawn_child(
             &mut actions.0,
             cwd.as_ptr(),
         ))?;
-        for (&fd, file) in fds {
-            if let Some(file) = file {
-                let copy = duplicate(file.as_fd().as_raw_fd(), min)?;
+        for (fd, copy) in &sources {
+            if let Some(copy) = copy {
                 check(libc::posix_spawn_file_actions_adddup2(
                     &mut actions.0,
                     copy.as_raw_fd(),
-                    fd,
+                    *fd,
                 ))?;
-                sources.push(copy);
             } else {
-                check(libc::posix_spawn_file_actions_addclose(&mut actions.0, fd))?;
+                check(libc::posix_spawn_file_actions_addclose(&mut actions.0, *fd))?;
             }
         }
         if let Launch::Pty(pty) = launch {
@@ -311,15 +335,7 @@ fn spawn_child(
         let mut signals = MaybeUninit::uninit();
         libc::sigemptyset(signals.as_mut_ptr());
         let mut signals = signals.assume_init();
-        for sig in [
-            libc::SIGPIPE,
-            libc::SIGINT,
-            libc::SIGQUIT,
-            libc::SIGTERM,
-            libc::SIGTSTP,
-            libc::SIGTTIN,
-            libc::SIGTTOU,
-        ] {
+        for sig in CHILD_DEFAULT_SIGNALS {
             libc::sigaddset(&mut signals, sig);
         }
         check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &signals))?;
@@ -333,13 +349,17 @@ fn spawn_child(
                 }) as _,
         ))?;
         let mut pid = 0;
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(probe) = probe {
+            return Err(probe(None));
+        }
         check(libc::posix_spawn(
             &mut pid,
             path.as_ptr(),
             &actions.0,
             &attrs.0,
-            pointers(&argv).as_ptr(),
-            pointers(&environment).as_ptr(),
+            argvp.as_ptr(),
+            envp.as_ptr(),
         ))?;
         Ok(Child(pid))
     }

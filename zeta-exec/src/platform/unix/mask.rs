@@ -138,54 +138,15 @@ fn open_in_child(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_in_child(
-    path: &Path,
-    name: &OsStr,
-    args: &[&OsStr],
-    cwd: &Path,
-    fds: &Descriptors,
-    environment: &Environment,
+    path: &std::ffi::CStr,
+    cwd: &std::ffi::CStr,
+    argvp: &[*mut libc::c_char],
+    envp: &[*mut libc::c_char],
+    copies: &[(i32, Option<OwnedFd>)],
+    min: i32,
     launch: Launch<'_>,
     mask: u32,
 ) -> io::Result<Child> {
-    #[cfg(test)]
-    if let Some(probe) = environment.probe_spawn_mask {
-        return Err(probe(Some(mask)));
-    }
-    let path = cstr(path.as_os_str())?;
-    let cwd = cstr(cwd.as_os_str())?;
-    let argv = std::iter::once(name)
-        .chain(args.iter().copied())
-        .map(cstr)
-        .collect::<io::Result<Vec<_>>>()?;
-    let env = environment
-        .entries()
-        .map(|v| cstr(&v))
-        .collect::<io::Result<Vec<_>>>()?;
-    let pointers = |v: &[CString]| {
-        v.iter()
-            .map(|s| s.as_ptr())
-            .chain([ptr::null()])
-            .collect::<Vec<_>>()
-    };
-    let argvp = pointers(&argv);
-    let envp = pointers(&env);
-    let min = fds
-        .keys()
-        .next_back()
-        .copied()
-        .unwrap_or(2)
-        .max(2)
-        .checked_add(1)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut copies = Vec::new();
-    for (&to, file) in fds {
-        copies.push((
-            to,
-            file.as_ref()
-                .map(|f| duplicate(f.as_raw_fd(), min))
-                .transpose()?,
-        ));
-    }
     let (mut reader, writer) = pipe()?;
     let errors = duplicate(writer.as_raw_fd(), min)?;
     drop(writer);
@@ -212,15 +173,7 @@ pub(super) fn spawn_in_child(
             if libc::chdir(cwd.as_ptr()) < 0 {
                 fail();
             }
-            for sig in [
-                libc::SIGPIPE,
-                libc::SIGINT,
-                libc::SIGQUIT,
-                libc::SIGTERM,
-                libc::SIGTSTP,
-                libc::SIGTTIN,
-                libc::SIGTTOU,
-            ] {
+            for sig in CHILD_DEFAULT_SIGNALS {
                 if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
                     fail();
                 }
@@ -234,7 +187,7 @@ pub(super) fn spawn_in_child(
             if group < 0 {
                 fail();
             }
-            for (to, from) in &copies {
+            for (to, from) in copies {
                 if let Some(from) = from {
                     if libc::dup2(from.as_raw_fd(), *to) < 0 {
                         fail();
@@ -257,7 +210,7 @@ pub(super) fn spawn_in_child(
                     libc::close(fd);
                 }
             }
-            libc::execve(path.as_ptr(), argvp.as_ptr(), envp.as_ptr());
+            libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
             fail();
         }
         drop(errors);
