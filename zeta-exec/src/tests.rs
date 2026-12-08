@@ -38,6 +38,22 @@ fn option_parameter_round_trips_enabled_and_disabled_settings() {
 }
 
 #[test]
+fn kill_preserves_trap_exit_and_counts_each_invalid_operand() {
+    expect(
+        "(trap 'exit 37' TERM; kill $$); print $?; kill -l HUP 137 9009",
+        0,
+        "37\n1\nKILL\n9009\n",
+    );
+    let (status, out, err) = eval("kill '' bogus");
+    assert_eq!(status.last, 2);
+    assert!(out.is_empty());
+    assert_eq!(
+        err,
+        "zsh:kill:1: invalid pid: \nzsh:kill:1: invalid pid: bogus\n"
+    );
+}
+
+#[test]
 fn named_directory_table_lists_matches_and_expands_tildes() {
     expect(
         "hash -d second=/two-words first=/one; hash -dm 's*'; print ~first/sub; unhash -d first; hash -dL; hash -rd; hash -d",

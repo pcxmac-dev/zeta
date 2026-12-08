@@ -1023,27 +1023,58 @@ impl Shell<'_> {
         })
     }
     fn kill_builtin(&mut self, mut args: &[&str], fds: &Descriptors) -> Result<i32> {
-        if args.first() == Some(&"-l") {
-            let names = if args.len() == 1 {
-                signals::NAMES[1..].join(" ")
+        if args.first() == Some(&"-L") {
+            let columns = self
+                .get("COLUMNS")
+                .and_then(|v| String::from_utf8(v.scalar()).ok()?.parse::<usize>().ok())
+                .unwrap_or(80);
+            let per_line = if columns < 30 {
+                1
             } else {
-                args[1..]
-                    .iter()
-                    .map(|s| {
-                        if let Ok(n) = s.parse::<usize>() {
-                            signals::NAMES
-                                .get(n % 128)
-                                .map(|s| s.to_string())
-                                .ok_or_else(|| Fault::error("unknown signal"))
-                        } else {
-                            Ok(signals::number(s)?.to_string())
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .join(" ")
+                (columns / 15).min(6)
             };
-            writeln!(platform::file(fds, 1)?, "{names}")?;
+            let mut out = platform::file(fds, 1)?;
+            for (i, name) in signals::NAMES.iter().enumerate().skip(1) {
+                if i + 1 == signals::NAMES.len() {
+                    writeln!(out, "{i:2} {name}")?;
+                } else {
+                    write!(
+                        out,
+                        "{i:2} {name:10}{}",
+                        if i % per_line == 0 { '\n' } else { ' ' }
+                    )?;
+                }
+            }
             return Ok(0);
+        }
+        if let Some(operands) = args.strip_prefix(&["-l"]) {
+            let mut out = platform::file(fds, 1)?;
+            if operands.is_empty() {
+                writeln!(out, "{}", signals::NAMES[1..].join(" "))?;
+            }
+            let mut errors = 0;
+            for operand in operands {
+                if let Ok(status) = operand.parse::<i64>() {
+                    let number = status & !128;
+                    if let Some(name) = usize::try_from(number)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .and_then(|n| signals::NAMES.get(n))
+                    {
+                        writeln!(out, "{name}")?;
+                    } else {
+                        writeln!(out, "{status}")?;
+                    }
+                } else if let Ok(number) = signals::number(operand) {
+                    writeln!(out, "{number}")?;
+                } else {
+                    let upper = operand.to_ascii_uppercase();
+                    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+                    self.kill_error(format!("unknown signal: SIG{name}"), fds);
+                    errors += 1;
+                }
+            }
+            return Ok(errors);
         }
         let mut sig = 15;
         if let [flag, rest @ ..] = args
@@ -1061,16 +1092,16 @@ impl Shell<'_> {
             }
         }
         if args.is_empty() {
-            return Err(Fault::error("process ID or job required"));
+            self.kill_error("not enough arguments".into(), fds);
+            return Ok(1);
         }
+        let mut errors = 0;
         for target in args {
-            if target.starts_with('%') {
-                let id = self.jobs.resolve(target)?;
-                self.jobs.entries[&id].signal(sig)?;
-            } else {
-                let pid = target
-                    .parse::<i32>()
-                    .map_err(|_| Fault::error("invalid process ID"))?;
+            let result = if target.starts_with('%') {
+                self.jobs
+                    .resolve(target)
+                    .and_then(|id| self.jobs.entries[&id].signal(sig).map_err(Into::into))
+            } else if let Ok(pid) = target.parse::<i32>() {
                 if pid == std::process::id() as i32
                     && sig > 0
                     && (self.dispatch_trap(signals::NAMES[sig as usize], fds)
@@ -1078,6 +1109,9 @@ impl Shell<'_> {
                         || sig == 15 && self.options.contains("interactive")
                         || matches!(sig, 20..=22) && self.options.contains("monitor"))
                 {
+                    if self.jump.is_some() {
+                        return Ok(self.last);
+                    }
                     continue;
                 }
                 if let Some(job) = self
@@ -1088,13 +1122,29 @@ impl Shell<'_> {
                     .find(|j| j.pid == pid.unsigned_abs())
                     && cfg!(windows)
                 {
-                    job.signal(sig)?;
+                    job.signal(sig).map_err(Into::into)
                 } else {
-                    platform::send_signal(pid, sig)?;
+                    platform::send_signal(pid, sig).map_err(Into::into)
                 }
+            } else {
+                Err(Fault::error(format!("invalid pid: {target}")))
+            };
+            if let Err(error) = result {
+                self.kill_error(error.message, fds);
+                errors += 1;
             }
         }
-        Ok(0)
+        Ok(errors)
+    }
+    fn kill_error(&mut self, message: String, fds: &Descriptors) {
+        self.report_at(
+            Fault {
+                builtin: Some("kill"),
+                ..Fault::error(message)
+            },
+            fds,
+            self.line,
+        );
     }
 }
 
