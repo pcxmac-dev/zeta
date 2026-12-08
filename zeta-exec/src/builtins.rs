@@ -84,6 +84,99 @@ pub(super) struct Prepared {
     pub(super) precommand: Option<&'static str>,
 }
 
+pub(super) const OPTION_NAMES: &[&str] = &[
+    "aliases",
+    "allexport",
+    "alwayslastprompt",
+    "appendhistory",
+    "autocontinue",
+    "autolist",
+    "automenu",
+    "autonamedirs",
+    "banghist",
+    "bareglobqual",
+    "bashautolist",
+    "bashrematch",
+    "beep",
+    "braceccl",
+    "bsdecho",
+    "cbases",
+    "cdsilent",
+    "checkjobs",
+    "checkrunningjobs",
+    "clobber",
+    "clobberempty",
+    "completeinword",
+    "cprecedences",
+    "cshjunkiequotes",
+    "cshnullglob",
+    "debugbeforecmd",
+    "errexit",
+    "errreturn",
+    "extendedglob",
+    "extendedhistory",
+    "forcefloat",
+    "functionargzero",
+    "glob",
+    "globassign",
+    "globdots",
+    "globsubst",
+    "histexpiredupsfirst",
+    "histfindnodups",
+    "histignorealldups",
+    "histignoredups",
+    "histignorespace",
+    "histnostore",
+    "histreduceblanks",
+    "histsubstpattern",
+    "histverify",
+    "hup",
+    "ignorebraces",
+    "ignoreclosebraces",
+    "incappendhistory",
+    "interactivecomments",
+    "ksharrays",
+    "kshautoload",
+    "kshglob",
+    "kshtypeset",
+    "kshzerosubscript",
+    "listrowsfirst",
+    "localloops",
+    "localoptions",
+    "localpatterns",
+    "localtraps",
+    "longlistjobs",
+    "markdirs",
+    "monitor",
+    "multibyte",
+    "multifuncdef",
+    "multios",
+    "nomatch",
+    "norcs",
+    "notify",
+    "nounset",
+    "nullglob",
+    "octalzeroes",
+    "overstrike",
+    "pipefail",
+    "posixargzero",
+    "posixbuiltins",
+    "posixidentifiers",
+    "posixstrings",
+    "promptpercent",
+    "promptsubst",
+    "rcexpandparam",
+    "rcquotes",
+    "sharehistory",
+    "shglob",
+    "shwordsplit",
+    "typesetsilent",
+    "typesettounset",
+    "warncreateglobal",
+    "warnnestedvar",
+    "zle",
+];
+
 fn option_key(name: &str) -> (&str, bool) {
     match name {
         "rcs" => ("norcs", true),
@@ -1406,102 +1499,11 @@ impl Shell<'_> {
         }
         Ok(0)
     }
-    fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
+    pub(super) fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
         let name = name.to_ascii_lowercase().replace('_', "");
         let (key, invert) = option_key(&name);
         enable ^= invert;
-        if !matches!(
-            key,
-            "shwordsplit"
-                | "nounset"
-                | "glob"
-                | "nomatch"
-                | "nullglob"
-                | "cshnullglob"
-                | "globdots"
-                | "globsubst"
-                | "bareglobqual"
-                | "extendedglob"
-                | "ignorebraces"
-                | "cprecedences"
-                | "octalzeroes"
-                | "localoptions"
-                | "localloops"
-                | "functionargzero"
-                | "posixargzero"
-                | "allexport"
-                | "multios"
-                | "clobber"
-                | "clobberempty"
-                | "pipefail"
-                | "bsdecho"
-                | "norcs"
-                | "forcefloat"
-                | "ksharrays"
-                | "kshzerosubscript"
-                | "cdsilent"
-                | "banghist"
-                | "histverify"
-                | "histignoredups"
-                | "histignorealldups"
-                | "histignorespace"
-                | "histreduceblanks"
-                | "histnostore"
-                | "histexpiredupsfirst"
-                | "histfindnodups"
-                | "extendedhistory"
-                | "incappendhistory"
-                | "sharehistory"
-                | "appendhistory"
-                | "interactivecomments"
-                | "localtraps"
-                | "localpatterns"
-                | "multibyte"
-                | "multifuncdef"
-                | "rcexpandparam"
-                | "braceccl"
-                | "rcquotes"
-                | "posixstrings"
-                | "cbases"
-                | "aliases"
-                | "autonamedirs"
-                | "cshjunkiequotes"
-                | "errexit"
-                | "errreturn"
-                | "globassign"
-                | "histsubstpattern"
-                | "ignoreclosebraces"
-                | "kshglob"
-                | "kshtypeset"
-                | "markdirs"
-                | "posixbuiltins"
-                | "posixidentifiers"
-                | "shglob"
-                | "typesetsilent"
-                | "typesettounset"
-                | "warnnestedvar"
-                | "warncreateglobal"
-                | "bashrematch"
-                | "zle"
-                | "beep"
-                | "promptpercent"
-                | "promptsubst"
-                | "alwayslastprompt"
-                | "automenu"
-                | "bashautolist"
-                | "autolist"
-                | "listrowsfirst"
-                | "completeinword"
-                | "overstrike"
-                | "notify"
-                | "monitor"
-                | "hup"
-                | "checkjobs"
-                | "checkrunningjobs"
-                | "longlistjobs"
-                | "autocontinue"
-                | "debugbeforecmd"
-        ) {
+        if !OPTION_NAMES.contains(&key) {
             return Err(Fault::error(format!("no such option: {name}")));
         }
         if enable {

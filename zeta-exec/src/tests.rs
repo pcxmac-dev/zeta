@@ -29,6 +29,15 @@ fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn option_parameter_round_trips_enabled_and_disabled_settings() {
+    expect(
+        "zmodload zsh/parameter; saved=(${(kv)options}); options[nomatch]=off; options[globsubst]=on; print $options[nomatch] $options[globsubst]; options=($saved); [[ -o nomatch && ! -o globsubst ]]",
+        0,
+        "off on\n",
+    );
+}
+
+#[test]
 fn named_directory_table_lists_matches_and_expands_tildes() {
     expect(
         "hash -d second=/two-words first=/one; hash -dm 's*'; print ~first/sub; unhash -d first; hash -dL; hash -rd; hash -d",

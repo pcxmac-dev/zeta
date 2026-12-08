@@ -369,6 +369,33 @@ impl Shell<'_> {
     }
 
     pub fn store_param(&mut self, name: &str, mut param: Parameter) -> Result<()> {
+        if name == "options"
+            && !param.hide_special
+            && self.modules.resolve('p', name)
+            && let Data::Association(map) = &param.data
+        {
+            for (key, value) in map {
+                let key = String::from_utf8_lossy(key);
+                let enable = match value.as_slice() {
+                    b"on" => true,
+                    b"off" => false,
+                    _ => {
+                        return Err(Fault::error(format!(
+                            "invalid value: {}",
+                            String::from_utf8_lossy(value)
+                        )));
+                    }
+                };
+                if key == "interactive" {
+                    if enable != self.options.contains("interactive") {
+                        return Err(Fault::error("can't change option: interactive"));
+                    }
+                } else {
+                    self.option(&key, enable)?;
+                }
+            }
+            return Ok(());
+        }
         if name == "argv" {
             self.positional = param.data.fields();
             return Ok(());
@@ -422,6 +449,14 @@ impl Shell<'_> {
     }
     pub fn current(&self, name: &str) -> Parameter {
         let dynamic = match name {
+            "options"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                return Parameter {
+                    data: Data::Association(BTreeMap::new()),
+                    ..Default::default()
+                };
+            }
             "ZSH_SUBSHELL" => Some(Data::Scalar(self.subshell_level.to_string().into_bytes())),
             "ZSH_EVAL_CONTEXT" => Some(Data::Scalar(self.eval_context.join(":").into_bytes())),
             "zsh_eval_context" => Some(Data::Array(
