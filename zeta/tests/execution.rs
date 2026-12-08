@@ -41,14 +41,18 @@ fn script_parse_only_and_execution_use_the_same_source() {
 fn native_children_preserve_argv_and_descriptor_numbers() {
     let tmp = tempdir().unwrap();
     let exe = quote(SHELL);
-    let child = r#"print -rl -- 'two words' '' 'x"y' 'trail\' '$*' >&7"#;
+    let child = format!(
+        r#"[[ $0 = {} ]] || exit 9; print -rl -- 'two words' '' 'x"y' 'trail\' '$*' >&7"#,
+        quote(&format!("-{SHELL}"))
+    );
     let code = format!(
-        "{exe} -c {} 7>log && <log; {exe} -c 'exit 39'; print $?",
-        quote(child)
+        "- {exe} -c {} 7>log && <log; {exe} -c 'exit 39'; print $?",
+        quote(&child)
     );
     check(
         Command::new(SHELL)
             .args(["-c", &code])
+            .env_remove("ARGV0")
             .current_dir(tmp.path())
             .output()
             .unwrap(),

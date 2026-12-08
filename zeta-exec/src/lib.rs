@@ -277,6 +277,7 @@ pub enum CliInput {
     Stdin,
     Script,
     Command,
+    CommandWithProcessName,
 }
 
 /// CLI startup shares the same state as the command or script it precedes.
@@ -310,6 +311,10 @@ pub fn execute_cli_input(
 ) -> io::Result<Status> {
     let mut fds = platform::inherited()?;
     let (src, encoding) = source.source();
+    let process_name = (input == CliInput::CommandWithProcessName)
+        .then(|| env::args_os().next())
+        .flatten();
+    let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
     let mut shell = Shell {
         script,
         source: src,
@@ -317,7 +322,11 @@ pub fn execute_cli_input(
         rc_quotes: false,
         encoding,
         name,
-        state: new_runtime(name, env::current_dir()?, args),
+        state: new_runtime(
+            argzero.as_deref().unwrap_or(name),
+            env::current_dir()?,
+            args,
+        ),
     };
     if !rcs {
         shell.options.insert("norcs".into());
@@ -331,7 +340,9 @@ pub fn execute_cli_input(
         shell.initialize_signals()?;
     }
     let input_parameter = match input {
-        CliInput::Command => Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding))),
+        CliInput::Command | CliInput::CommandWithProcessName => {
+            Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
+        }
         CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
         CliInput::Stdin => None,
     };
@@ -343,7 +354,7 @@ pub fn execute_cli_input(
             .map_err(|e| io::Error::other(e.message))?;
     }
     shell.startup(&mut fds)?;
-    if input == CliInput::Command {
+    if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
         shell.eval_context = vec!["cmdarg".into()];
     }
     Ok(run(script, source, name, shell.state, &fds))
@@ -1418,7 +1429,7 @@ impl<'a> Shell<'a> {
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
             return Ok(Stage::Finished(0));
         };
-        if precommand.is_none() && self.functions.contains_key(name) {
+        if matches!(precommand, None | Some("-")) && self.functions.contains_key(name) {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
@@ -1481,7 +1492,11 @@ impl<'a> Shell<'a> {
                 "no such builtin: {}",
                 String::from_utf8_lossy(name)
             ))),
-            _ => return self.external(name, args, fds).map(Stage::Running),
+            _ => {
+                return self
+                    .external(name, args, fds, precommand == Some("-"))
+                    .map(Stage::Running);
+            }
         }?;
         Ok(Stage::Finished(status))
     }
@@ -1667,11 +1682,13 @@ impl<'a> Shell<'a> {
         name: &[u8],
         args: &[Vec<u8>],
         fds: &Descriptors,
+        login: bool,
     ) -> Result<platform::Child> {
         self.launch_external(
             name,
             args,
             fds,
+            login,
             if self.monitor_foreground() {
                 platform::Launch::Group
             } else {
@@ -1684,6 +1701,7 @@ impl<'a> Shell<'a> {
         name: &[u8],
         args: &[Vec<u8>],
         fds: &Descriptors,
+        login: bool,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
         let native = word::native(name)?;
@@ -1691,8 +1709,14 @@ impl<'a> Shell<'a> {
             .iter()
             .map(|arg| word::native(arg))
             .collect::<Result<Vec<_>>>()?;
-        let child = platform::spawn(native, &argv, &self.cwd, fds, &self.environment, launch)
-            .map_err(|e| {
+        let mut environment = self.environment.clone();
+        if login && environment.get("ARGV0").is_none() {
+            let mut zero = std::ffi::OsString::from("-");
+            zero.push(native);
+            environment.set("ARGV0", &zero);
+        }
+        let child =
+            platform::spawn(native, &argv, &self.cwd, fds, &environment, launch).map_err(|e| {
                 let name = native.to_string_lossy();
                 let (code, message) = if e.kind() == io::ErrorKind::NotFound {
                     let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {

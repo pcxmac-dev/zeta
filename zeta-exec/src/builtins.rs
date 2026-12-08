@@ -447,6 +447,7 @@ impl Shell<'_> {
                 Part::Precommand("exec") => precommand = Some("exec"),
                 Part::Precommand("builtin") => precommand = Some("builtin"),
                 Part::Precommand("command") => precommand = Some("command"),
+                Part::Precommand("-") => precommand = Some("-"),
                 Part::Precommand("nocorrect") => {}
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {

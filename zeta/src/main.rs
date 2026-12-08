@@ -191,7 +191,9 @@ fn run(
             positional,
             rcs,
             interactive,
-            if command {
+            if command && args.len() == 1 {
+                zeta_exec::CliInput::CommandWithProcessName
+            } else if command {
                 zeta_exec::CliInput::Command
             } else if args.is_empty() {
                 zeta_exec::CliInput::Stdin
