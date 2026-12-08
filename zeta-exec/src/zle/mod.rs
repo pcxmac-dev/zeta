@@ -689,7 +689,7 @@ fn perform<T: Terminal>(
     } else {
         let result = shell.invoke(&w, &[], fds);
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
-        if shell.jump == Some(Jump::Unsupported) {
+        if matches!(shell.jump, Some(Jump::Unsupported | Jump::EndInput)) {
             shell.jump = None;
         }
         shell.editor.as_mut().unwrap().finish_change(code == 0);

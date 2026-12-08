@@ -60,6 +60,7 @@ pub struct Status {
 enum Jump {
     Exit,
     EndEval,
+    EndInput,
     Return,
     ErrReturn { trapped: bool },
     Break(usize),
@@ -943,10 +944,10 @@ impl<'a> Shell<'a> {
     }
 
     fn abort_expansion(&mut self) {
-        self.jump = Some(if self.in_eval {
+        self.jump = Some(if self.options.contains("interactive") {
+            Jump::EndInput
+        } else if self.in_eval {
             Jump::EndEval
-        } else if self.options.contains("interactive") {
-            Jump::Unsupported
         } else {
             Jump::Exit
         });
@@ -992,7 +993,13 @@ impl<'a> Shell<'a> {
             };
             if matches!(
                 self.jump,
-                Some(Jump::Exit | Jump::ErrReturn { .. } | Jump::EndEval | Jump::Unsupported)
+                Some(
+                    Jump::Exit
+                        | Jump::ErrReturn { .. }
+                        | Jump::EndEval
+                        | Jump::EndInput
+                        | Jump::Unsupported
+                )
             ) {
                 return Ok(Stage::Finished(self.last));
             }

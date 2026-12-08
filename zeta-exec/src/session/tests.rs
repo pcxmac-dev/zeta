@@ -37,6 +37,30 @@ fn interactive_expansion_errors_return_to_the_next_input() {
 }
 
 #[test]
+fn interactive_expansion_aborts_only_the_execution_context_that_failed() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    submit(
+        &mut s,
+        "(print ${x?bad}; print unreachable); print after $?",
+    );
+    submit(
+        &mut s,
+        "{ print ${x?bad}; print unreachable; } | true; print stages $pipestatus",
+    );
+    submit(&mut s, "eval 'print ${x?bad}'; print unreachable");
+    submit(&mut s, "print next");
+    assert_eq!(stream(&s, 1), "after 1\nstages 1 0\nnext\n");
+    assert_eq!(
+        stream(&s, 2)
+            .lines()
+            .filter(|l| l.contains("x: bad"))
+            .count(),
+        3
+    );
+}
+
+#[test]
 fn exported_case_attributes_preserve_an_unpadded_environment_value() {
     let dir = tempdir().unwrap();
     let mut s = session(dir.path());
