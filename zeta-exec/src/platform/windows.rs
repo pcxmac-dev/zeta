@@ -1,5 +1,8 @@
 use super::*;
 mod permissions;
+#[cfg(test)]
+pub(crate) use permissions::fixture_directory;
+pub(crate) use permissions::{check_history_replacement, create_private_history, private_history};
 pub(crate) use permissions::{file_access, identity, identity_name};
 use std::{
     mem::{size_of, size_of_val},

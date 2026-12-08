@@ -4,7 +4,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SE_FILE_OBJECT,
+        },
         *,
     },
     Storage::FileSystem::*,
@@ -57,6 +60,157 @@ fn user_token() -> io::Result<Vec<usize>> {
         }
         Ok(buf)
     }
+}
+
+impl Descriptor {
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = wide(OsStr::new(sddl))?;
+        let mut sd = ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sd))
+    }
+}
+
+fn current_sid_string() -> io::Result<String> {
+    let token = user_token()?;
+    unsafe {
+        let mut raw = ptr::null_mut();
+        if ConvertSidToStringSidW((*token.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut raw) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _free = Descriptor(raw.cast());
+        // The returned SID is a NUL-terminated string allocated by Windows.
+        let mut len = 0;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+            raw, len,
+        )))
+    }
+}
+
+const HISTORY_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC;
+
+pub(crate) fn create_private_history(path: &Path) -> io::Result<File> {
+    let sid = current_sid_string()?;
+    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;;0x{HISTORY_ACCESS:x};;;{sid})"))?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let path = wide(path.as_os_str())?;
+    unsafe {
+        let handle = CreateFileW(
+            path.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(handle))
+    }
+}
+
+// The handle used for an append must itself refer to a protected, private file.
+pub(crate) fn private_history(file: &File) -> io::Result<bool> {
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let token = user_token()?;
+    unsafe {
+        let (mut acl, mut owner, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let rc = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut acl,
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _guard = Descriptor(sd);
+        let mut control = 0;
+        let mut revision = 0;
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let current = (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if owner.is_null() || EqualSid(owner, current) == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if acl.is_null() || control & SE_DACL_PROTECTED == 0 {
+            return Ok(false);
+        }
+        for index in 0..(*acl).AceCount {
+            let mut raw = ptr::null_mut();
+            if GetAce(acl, index.into(), &mut raw) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match (*raw.cast::<ACE_HEADER>()).AceType {
+                1 => (),
+                0 if EqualSid(
+                    ptr::addr_of!((*raw.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
+                        .cast_mut()
+                        .cast(),
+                    current,
+                ) != 0 => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) fn check_history_replacement(path: &Path) -> io::Result<()> {
+    // Require every right the new descriptor grants on the original as well.
+    let file = File::options().access_mode(HISTORY_ACCESS).open(path)?;
+    private_history(&file)?;
+    if file.metadata()?.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_directory(path: &Path, inherited_access: &str) {
+    let sid = current_sid_string().unwrap();
+    let sd = Descriptor::from_sddl(&format!(
+        "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;{inherited_access};;;WD)"
+    ))
+    .unwrap();
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let name = wide(path.as_os_str()).unwrap();
+    assert_ne!(
+        unsafe { CreateDirectoryW(name.as_ptr(), &sa) },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
 }
 pub(crate) fn file_access(
     path: &Path,

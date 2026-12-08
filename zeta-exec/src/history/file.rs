@@ -166,6 +166,49 @@ fn lock(path: &Path) -> io::Result<HistoryLock> {
         }
     }
 }
+#[cfg(unix)]
+fn private_history(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != crate::platform::identity("EUID") {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(meta.mode() & 0o077 == 0)
+}
+#[cfg(windows)]
+use crate::platform::private_history;
+
+fn private_temp(
+    parent: &Path,
+    mode_from: Option<&fs::Metadata>,
+) -> io::Result<tempfile::NamedTempFile> {
+    #[cfg(unix)]
+    let temp = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if mode_from.is_some_and(|m| m.uid() != crate::platform::identity("EUID")) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mode = mode_from.map_or(0o600, |m| m.mode() & 0o600);
+        tempfile::Builder::new().make_in(parent, |path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(path)
+        })?
+    };
+    #[cfg(windows)]
+    let temp = {
+        let _ = mode_from;
+        tempfile::Builder::new().make_in(parent, crate::platform::create_private_history)?
+    };
+    if !private_history(temp.as_file())? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(temp)
+}
+
 fn load(path: &Path) -> io::Result<Vec<Record>> {
     if let Ok(meta) = fs::metadata(path)
         && !meta.is_file()
@@ -306,11 +349,14 @@ impl History {
                 ));
             }
         };
-        if append
-            && keep == 0
-            && let Some(meta) = metadata.as_ref()
-        {
-            let mut file = OpenOptions::new().read(true).append(true).open(&target)?;
+        let append_file = if append && keep == 0 && metadata.is_some() {
+            let file = OpenOptions::new().read(true).append(true).open(&target)?;
+            private_history(&file)?.then_some(file)
+        } else {
+            None
+        };
+        if let Some(mut file) = append_file {
+            let meta = file.metadata()?;
             let mut data = Vec::new();
             if meta.len() > 0 {
                 file.seek(SeekFrom::End(-1))?;
@@ -340,10 +386,11 @@ impl History {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            if let Some(meta) = metadata {
-                file.as_file().set_permissions(meta.permissions())?;
+            #[cfg(windows)]
+            if metadata.is_some() {
+                crate::platform::check_history_replacement(&target)?;
             }
+            let mut file = private_temp(parent, metadata.as_ref())?;
             {
                 let mut out = io::BufWriter::new(file.as_file_mut());
                 for (i, r) in records.iter().enumerate().skip(keep) {
@@ -412,6 +459,59 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn replacement_stays_private_under_an_inheritable_read_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("shared");
+        crate::platform::fixture_directory(&parent, "FR");
+        let ordinary = File::create(parent.join("inherited")).unwrap();
+        assert!(!private_history(&ordinary).unwrap());
+        let temp = private_temp(&parent, None).unwrap();
+        assert!(private_history(temp.as_file()).unwrap());
+        let path = parent.join("history");
+        temp.persist(&path).unwrap();
+        let mut h = History::default();
+        h.settings.save = 10;
+        h.record(b"private marker", 1);
+        for mode in [WriteMode::Replace, WriteMode::Append] {
+            h.write_file(&path, mode, false).unwrap();
+            assert!(private_history(&File::open(&path).unwrap()).unwrap());
+        }
+        assert_eq!(fs::read(path).unwrap(), b"private marker\nprivate marker\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_under_a_broad_mode_restrict_the_new_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history");
+        let mut h = History::default();
+        h.settings.save = 10;
+        h.record(b"new", 1);
+        for mode in [WriteMode::Append, WriteMode::Replace] {
+            fs::write(&path, b"old\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            h.write_file(&path, mode, false).unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let expected: &[u8] = if mode == WriteMode::Append {
+                b"old\nnew\n"
+            } else {
+                b"new\n"
+            };
+            assert_eq!(fs::read(&path).unwrap(), expected);
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        h.write_file(&path, WriteMode::Replace, false).unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
     #[test]
     fn wire_format_round_trips_trailing_slashes_newlines_and_meta_bytes() {
         let r = Record {

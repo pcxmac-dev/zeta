@@ -38,8 +38,12 @@ pub(crate) enum ReadEvent {
 pub(crate) use os::{file_access, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{release_worker_descriptors, start_monitor};
+#[cfg(all(windows, test))]
+pub(crate) use windows::fixture_directory;
 #[cfg(windows)]
 pub(crate) use windows::pty_stdio;
+#[cfg(windows)]
+pub(crate) use windows::{check_history_replacement, create_private_history, private_history};
 #[derive(Clone, Copy)]
 pub(crate) enum Launch<'a> {
     Inherited,
