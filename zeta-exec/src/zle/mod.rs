@@ -27,6 +27,11 @@ use std::{
 };
 pub use terminal::{Console, Input, Terminal};
 
+pub(super) struct WidgetRefresh {
+    editor: Box<Editor>,
+    painted: std::sync::mpsc::SyncSender<io::Result<()>>,
+}
+
 pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
     defaults::EMACSBIND
         .into_iter()
@@ -380,7 +385,18 @@ impl Shell<'_> {
                 Ok(0)
             }
             b"-R" => {
-                self.editor.as_mut().unwrap().redraw = true;
+                if let Some(output) = &self.widget_refresh {
+                    let (painted, reply) = std::sync::mpsc::sync_channel(0);
+                    output
+                        .send(WidgetRefresh {
+                            editor: self.editor.as_ref().unwrap().clone(),
+                            painted,
+                        })
+                        .map_err(|_| Fault::error("editor display closed"))?;
+                    reply
+                        .recv()
+                        .map_err(|_| Fault::error("editor display closed"))??;
+                }
                 Ok(0)
             }
             b"-M" if args.len() == 1 => {
@@ -411,6 +427,37 @@ impl Shell<'_> {
         {
             self.report(error, fds, None);
         }
+    }
+    // A shell widget can refresh the screen and then block in read -k.
+    // Keep the terminal on its owning thread while the widget evaluates.
+    fn invoke_key(
+        &mut self,
+        name: &str,
+        fds: &Descriptors,
+        mut paint: impl FnMut(&Editor) -> io::Result<()>,
+    ) -> Result<i32> {
+        if !self.widgets.contains_key(name) {
+            return self.invoke(name, &[], fds);
+        }
+        let (tx, requests) = std::sync::mpsc::channel::<WidgetRefresh>();
+        let mut widget = Shell {
+            script: self.script,
+            source: self.source,
+            first_line: self.first_line,
+            parse_options: self.parse_options,
+            encoding: self.encoding,
+            name: self.name,
+            state: crate::ShellState::Borrowed(&mut self.state),
+            widget_refresh: Some(tx),
+        };
+        std::thread::scope(|scope| {
+            let task = std::thread::Builder::new()
+                .spawn_scoped(scope, move || widget.invoke(name, &[], fds))?;
+            for request in requests {
+                let _ = request.painted.send(paint(&request.editor));
+            }
+            task.join().expect("shell widget panicked")
+        })
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
@@ -482,6 +529,7 @@ fn perform<T: Terminal>(
     t: &mut T,
     decoder: &mut Decoder,
     wait: Option<Duration>,
+    mut paint: impl FnMut(&mut T, &Editor) -> io::Result<()>,
 ) -> io::Result<()> {
     decoder.signal_aware = shell.host.is_some();
     shell.pending_signals(fds);
@@ -788,7 +836,7 @@ fn perform<T: Terminal>(
         let text = decoder.paste(t, &keys)?;
         shell.editor.as_mut().unwrap().insert(&text);
     } else {
-        let result = shell.invoke(&w, &[], fds);
+        let result = shell.invoke_key(&w, fds, |e| paint(t, e));
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
         if matches!(shell.jump, Some(Jump::Unsupported | Jump::EndInput)) {
             shell.jump = None;
@@ -884,6 +932,24 @@ impl Interactive {
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 self.shell.editor_hook("zle-line-init", &self.fds);
                 let mut display = Display::default();
+                let paint = |term: &mut _, display: &mut Display, e: &Editor| {
+                    let status = if let Some(s) = &e.search {
+                        format!(
+                            "{}{}-i-search: {}",
+                            if s.failed { "failing " } else { "" },
+                            if s.forward { "fwd" } else { "bck" },
+                            s.query
+                        )
+                    } else if let Some(n) = &e.named {
+                        format!("execute: {n}")
+                    } else {
+                        e.message.clone()
+                    };
+                    let mut buffer = e.line.text.clone();
+                    buffer.extend(e.postdisplay.chars());
+                    display.set_regions(&e.regions);
+                    display.draw(term, &left, &right, &buffer, e.line.cursor, &status)
+                };
                 loop {
                     self.shell.editor_hook("zle-line-pre-redraw", &self.fds);
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
@@ -913,28 +979,19 @@ impl Interactive {
                             display = Display::default();
                         }
                     }
-                    let status = if let Some(s) = &e.search {
-                        format!(
-                            "{}{}-i-search: {}",
-                            if s.failed { "failing " } else { "" },
-                            if s.forward { "fwd" } else { "bck" },
-                            s.query
-                        )
-                    } else if let Some(n) = &e.named {
-                        format!("execute: {n}")
-                    } else {
-                        e.message.clone()
-                    };
-                    let mut buffer = e.line.text.clone();
-                    buffer.extend(e.postdisplay.chars());
-                    display.set_regions(&e.regions);
-                    display.draw(term, &left, &right, &buffer, e.line.cursor, &status)?;
+                    paint(term, &mut display, e)?;
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
                         break;
                     }
                     self.shell.update_descriptors(0, &mut self.fds);
-                    if let Err(e) = perform(&mut self.shell, &self.fds, term, &mut decoder, wait)
-                        && e.kind() != io::ErrorKind::Interrupted
+                    if let Err(e) = perform(
+                        &mut self.shell,
+                        &self.fds,
+                        term,
+                        &mut decoder,
+                        wait,
+                        |term, e| paint(term, &mut display, e),
+                    ) && e.kind() != io::ErrorKind::Interrupted
                     {
                         return Err(e);
                     }

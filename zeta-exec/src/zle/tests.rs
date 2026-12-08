@@ -96,6 +96,7 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
             t,
             &mut decoder,
             Some(Duration::from_millis(20)),
+            |_, _| Ok(()),
         )
         .unwrap();
         if s.shell.editor.as_ref().unwrap().result != Outcome::Editing {
@@ -831,6 +832,18 @@ fn prompts_expand_nested_conditions_and_styles() {
         p.expand("%(2L.%(1V.y.n).n) %F{#01ab03}x%f"),
         "y \x1b[38;2;1;171;3mx\x1b[39m"
     );
+}
+#[test]
+fn widget_refresh_paints_a_temporary_region_before_the_widget_clears_it() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "flash() { BUFFER=abc; region_highlight=('0 3 bg=magenta'); zle -R; region_highlight=(); }; zle -N flash; bindkey '^T' flash",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x14\x03\x04");
+    s.edit(&mut t).unwrap();
+    assert!(String::from_utf8_lossy(&t.output).contains("\x1b[45ma"));
 }
 #[test]
 fn colored_prompt_is_not_repainted_when_highlighted_input_grows() {
