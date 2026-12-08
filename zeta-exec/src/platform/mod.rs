@@ -320,7 +320,11 @@ impl Environment {
     }
     pub fn set(&mut self, name: &str, value: &OsStr) {
         let key = self.key(name);
-        Arc::make_mut(&mut self.values).insert(key, value.into());
+        let values = Arc::make_mut(&mut self.values);
+        if key != name {
+            values.remove(&key);
+        }
+        values.insert(name.into(), value.into());
     }
     pub fn remove(&mut self, name: &str) {
         let key = self.key(name);
