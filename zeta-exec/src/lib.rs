@@ -964,7 +964,20 @@ impl<'a> Shell<'a> {
             {
                 self.line = self.source_line(item.source).unwrap_or(self.line);
                 let errexit = self.options.remove("errexit");
+                let command = functions::debug_command(item, self.script, self.encoding);
+                let previous = self.variables.insert(
+                    "ZSH_DEBUG_CMD".into(),
+                    Parameter {
+                        data: Data::Scalar(command),
+                        ..Default::default()
+                    },
+                );
                 self.dispatch_trap("DEBUG", &effective);
+                if let Some(previous) = previous {
+                    self.variables.insert("ZSH_DEBUG_CMD".into(), previous);
+                } else {
+                    self.variables.remove("ZSH_DEBUG_CMD");
+                }
                 let skip = self.options.remove("errexit");
                 if errexit {
                     self.options.insert("errexit".into());

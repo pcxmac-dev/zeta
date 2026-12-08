@@ -6,6 +6,17 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn debug_trap_can_inspect_a_logical_list_and_return_from_its_function() {
+    let (status, out, err) = eval(
+        "f() {\nsetopt localtraps debugbeforecmd\ntrap '[[ $ZSH_DEBUG_CMD == *halt* ]] && return 9' DEBUG\nprint first && true\nprint halt\n}; f",
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (9, "first\n", "")
+    );
+}
+
+#[test]
 fn literal_association_keys_keep_escaped_wildcards() {
     expect(
         r#"typeset -A map; map[(e)*]=wild; map[\*]=escaped; map[\]]=bracket; print -r -- $map[(e)*] $map[\*] $map[\]]"#,

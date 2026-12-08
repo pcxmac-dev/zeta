@@ -73,7 +73,7 @@ impl Function {
 
 // zsh Src/text.c indents syntax, leaving whitespace inside words untouched.
 fn list_text(
-    list: &List<'_>,
+    list: &[ListItem<'_>],
     indent: &str,
     depth: usize,
     documents: &mut [Option<&zeta_lex::heredoc::HereDoc>],
@@ -106,6 +106,23 @@ fn list_text(
             out.push_str(&doc.delimiter);
         }
     }
+}
+
+pub(super) fn debug_command(
+    item: &ListItem<'_>,
+    script: &Script<'_>,
+    encoding: SourceEncoding,
+) -> Vec<u8> {
+    let mut docs = script.documents.iter().map(Some).collect::<Vec<_>>();
+    let mut source = String::new();
+    list_text(std::slice::from_ref(item), "\t", 0, &mut docs, &mut source);
+    if item.rest.is_empty()
+        && matches!(item.first.commands.as_slice(), [cmd]
+        if matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Assignment { .. }))))
+    {
+        source.push(' ');
+    }
+    word::bytes(source.strip_prefix('\n').unwrap_or(&source), encoding)
 }
 
 fn pipeline_text(
