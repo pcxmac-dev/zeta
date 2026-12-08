@@ -9,6 +9,13 @@ Basic sublist (i)
 Basic sublist (ii)
 Exit and always block with functions: simple
 Exit and always block with functions: nested
+@linux `exec' precommand modifier
+`exec' with -a option
+`exec' with -a option, no space
+rationalisation of arguments to exec -a
+`exec' with -a option from expansion
+@linux `exec' with -c option
+@linux precommand modifiers with quotes
 `if ...' (i)
 `if ...' (ii)
 `if ...' (iii)
@@ -111,7 +118,12 @@ Return with zero status triggered from within trap '...' ZERR.
 
 [B01cd.ztst]
 Implicit cd with unset HOME.
+[B02typeset.ztst]
+Regression test for not segfaulting when uniquifying a hidden tied array
+
 [B03print.ztst]
+override -C when -f was given
+Tab expansion by print
 replace directory name
 output to file-descriptor
 argument sorting

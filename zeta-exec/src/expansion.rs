@@ -1068,7 +1068,10 @@ impl Shell<'_> {
                     split = Some(vec![b'\n']);
                 } else if c == 'F' {
                     join = Some(vec![b'\n']);
-                } else if "AULkv@qQPoit%OnMSNzVu~paebwW".contains(c)
+                } else if matches!(c, 'C' | 'U' | 'L') {
+                    flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
+                    flags.push(c);
+                } else if "Akv@qQPoit%OnMSNzVu~paebwW".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1765,6 +1768,35 @@ impl Shell<'_> {
                     .replace("%N", self.name)
                     .replace("%x", &self.file_location(self.line).0)
                     .into_bytes();
+            }
+            if flags.contains('C') {
+                let mut out = Vec::new();
+                let mut start = true;
+                for chunk in field.utf8_chunks() {
+                    for c in chunk.valid().chars() {
+                        if c.is_alphanumeric() {
+                            let letter = if start {
+                                c.to_uppercase().next()
+                            } else {
+                                c.to_lowercase().next()
+                            };
+                            out.extend(letter.unwrap_or(c).encode_utf8(&mut [0; 4]).bytes());
+                            start = false;
+                        } else {
+                            out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+                            if c.is_control()
+                                || unicode_width::UnicodeWidthChar::width(c) != Some(0)
+                            {
+                                start = true;
+                            }
+                        }
+                    }
+                    if !chunk.invalid().is_empty() {
+                        out.extend(chunk.invalid());
+                        start = true;
+                    }
+                }
+                *field = out;
             }
             if flags.contains('U') {
                 *field = String::from_utf8_lossy(field).to_uppercase().into_bytes();

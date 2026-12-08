@@ -3,6 +3,45 @@
 use crate::{Data, Descriptors, Fault, Result, Shell, expansion, platform};
 use std::io::Write;
 
+fn expand_tabs(
+    bytes: &[u8],
+    width: usize,
+    all: bool,
+    column: &mut usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut leading = true;
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '\t' {
+                let spaces = width - *column % width;
+                if all || leading {
+                    out.try_reserve(spaces)
+                        .map_err(|_| Fault::error("print output too large"))?;
+                    out.extend(std::iter::repeat_n(b' ', spaces));
+                } else {
+                    out.push(b'\t');
+                }
+                *column += spaces;
+            } else {
+                out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+                leading = matches!(c, '\n' | '\r');
+                if leading {
+                    *column = 0;
+                } else {
+                    *column += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                }
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            out.extend(chunk.invalid());
+            *column += chunk.invalid().len();
+            leading = false;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn output(echo: bool, mut args: &[Vec<u8>]) -> Result<Vec<u8>> {
     let (mut no_newline, mut raw, mut lines, mut escape) = (false, false, false, false);
     while let Some((arg, tail)) = args.split_first() {
@@ -227,6 +266,7 @@ impl Shell<'_> {
         let mut insensitive = false;
         let mut nul = false;
         let mut columns = None;
+        let mut tab_stops = None;
         let mut across = false;
         let mut abbreviate = false;
         let mut pattern = None;
@@ -269,16 +309,20 @@ impl Shell<'_> {
                         b'p' => coprocess = Some(self.coprocess_fd(true)?),
                         b'N' => nul = true,
                         b'a' => across = true,
-                        b'C' => {
+                        b'C' | b'x' | b'X' => {
                             let mut count = &flags[i + 1..];
                             if count.is_empty() {
-                                let (v, t) = args
-                                    .split_first()
-                                    .ok_or_else(|| Fault::error("argument expected: -C"))?;
+                                let (v, t) = args.split_first().ok_or_else(|| {
+                                    Fault::error(format!("argument expected: -{}", flag as char))
+                                })?;
                                 count = v;
                                 args = t;
                             }
-                            columns = Some(count);
+                            if flag == b'C' {
+                                columns = Some(count);
+                            } else if flag == b'X' || tab_stops.is_none() {
+                                tab_stops = Some((count, flag == b'X'));
+                            }
                             break;
                         }
                         b's' => history = true,
@@ -439,6 +483,46 @@ impl Shell<'_> {
                         out.extend(std::iter::repeat_n(b' ', width - widths[i]));
                     }
                 }
+                out.push(if nul { 0 } else { b'\n' });
+            }
+            out
+        } else if let Some((width, all)) = tab_stops {
+            let width = String::from_utf8_lossy(width);
+            let width = width
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    Fault::error(format!("positive integer expected after -x: {width}"))
+                })? as usize;
+            let mut column = 0;
+            let mut out = Vec::new();
+            let mut terminated = false;
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    if mode.contains(&b'l') {
+                        out.push(b'\n');
+                        column = 0;
+                    } else if nul {
+                        out.push(0);
+                    } else {
+                        out.push(b' ');
+                        column += 1;
+                    }
+                }
+                let mut decoded = Vec::new();
+                let bytes = if mode.contains(&b'r') {
+                    value
+                } else {
+                    terminated = escapes(value, &mut decoded, false);
+                    &decoded
+                };
+                expand_tabs(bytes, width, all, &mut column, &mut out)?;
+                if terminated {
+                    break;
+                }
+            }
+            if !mode_no_newline && !terminated {
                 out.push(if nul { 0 } else { b'\n' });
             }
             out

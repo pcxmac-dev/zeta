@@ -21,7 +21,7 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 }
 
 #[test]
-fn exec_options_precede_globbing_and_end_only_the_current_shell() {
+fn exec_redirection_only_drains_multios_on_close_or_exit() {
     expect(
         "exec 3>{one,two}; print message >&3; exec 3>&-; <{one,two}",
         0,
@@ -32,6 +32,10 @@ fn exec_options_precede_globbing_and_end_only_the_current_shell() {
         0,
         "final\nfinal\n",
     );
+}
+
+#[test]
+fn exec_flags_are_consumed_before_filename_generation() {
     expect(
         r#"opts=(-la "missing*" ); (exec $opts print -r -- one; print unreachable); ('exec' -c false; print unreachable); print $?; builtin exec 3>file; print two >&3; exec 3>&-; <file"#,
         0,
@@ -46,17 +50,25 @@ fn exec_options_precede_globbing_and_end_only_the_current_shell() {
 }
 
 #[test]
-fn print_consumes_dash_terminator_and_format_overrides_columns() {
+fn numeric_grouping_flag_in_c_locale_and_case_insensitive_sort() {
     expect(
         "printf \"%'d\\n\" 12; a=(Z a); print ${(oi)a}",
         0,
         "12\na Z\n",
     );
+}
+
+#[test]
+fn bare_redirections_use_nullcmd_and_readnullcmd() {
     expect(
         "f() { print custom }; NULLCMD=f; >out; READNULLCMD=f; <out; setopt cshnullcmd; (>never) 2>/dev/null; [[ ! -e never ]]",
         0,
         "custom\n",
     );
+}
+
+#[test]
+fn print_dash_terminator_and_column_formatting() {
     expect(
         r#"print ---; print --- -n; print -f '<%s>\n' -C2 a b; print -C 2 a bb c d"#,
         0,
@@ -65,7 +77,7 @@ fn print_consumes_dash_terminator_and_format_overrides_columns() {
 }
 
 #[test]
-fn eval_and_saved_functions_use_csh_loop_syntax() {
+fn csh_junkie_quotes_require_escaped_newlines() {
     let (status, out, err) = eval(
         r#"setopt cshjunkiequotes; eval "print 'a
 b'"; eval "print 'c\\
@@ -75,6 +87,10 @@ d'""#,
         (status.last, out.as_str(), err.as_str()),
         (0, "c\nd\n", "(eval):1: unmatched '\n")
     );
+}
+
+#[test]
+fn saved_functions_keep_csh_loop_syntax() {
     expect(
         "setopt cshjunkieloops; eval 'f() { for i in a b; print $i; end }'; unsetopt cshjunkieloops; f",
         0,
@@ -92,12 +108,16 @@ fn emulation_reset_restores_rcs_after_fast_start() {
 }
 
 #[test]
-fn nested_default_operands_retain_glob_quoting() {
+fn parameter_g_flags_decode_selected_key_escapes() {
     expect(
         r#"v='\u65\123'; print -r ${(g:o:)v}; v='\u65\0123^X\C-x'; print -r ${(g::)v}; x='^X'; y='\C-\130'; [[ ${(g:c:)x} == ${(g:oe:)y} ]]"#,
         0,
         "eS\neS^X\\C-x\n",
     );
+}
+
+#[test]
+fn selected_parameter_default_keeps_quotes() {
     expect(
         r#": >sample; setopt globsubst; p='sam*'; print ${p+"$p"} ${p+$p} ${~p+"$p"}; print ${absent:-"sam"*}"#,
         0,
@@ -106,7 +126,7 @@ fn nested_default_operands_retain_glob_quoting() {
 }
 
 #[test]
-fn arithmetic_character_escapes_consume_one_character() {
+fn printf_continues_after_a_bad_numeric_argument() {
     let (status, out, err) = eval("printf '%d\\n' 3a 4");
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
@@ -116,7 +136,15 @@ fn arithmetic_character_escapes_consume_one_character() {
             "zsh:1: bad math expression: operator expected at `a'\n"
         )
     );
+}
+
+#[test]
+fn arithmetic_assignment_converts_an_empty_array() {
     expect("a=(); (( a=3 )); print ${(t)a} $a", 0, "integer 3\n");
+}
+
+#[test]
+fn arithmetic_key_escapes_consume_one_character() {
     expect(
         r#"x=000; print $((##A + ##\C-a + #x + $#x)); print $((##\x41+2)); let 'v=##\M-a'; print $v"#,
         0,
@@ -125,20 +153,32 @@ fn arithmetic_character_escapes_consume_one_character() {
 }
 
 #[test]
-fn scalar_append_replaces_an_ordinary_association() {
+fn array_slice_append_splices_at_the_end_of_the_range() {
     expect(
         "a=(a b c d); a[2,-1]+=oom; a[-1,-3]+=(x); print $a",
         0,
         "a b x c doom\n",
     );
+}
+
+#[test]
+fn typeset_print_reports_missing_variables_and_continues() {
     let (status, out, err) = eval("v=ok; typeset -p missing v");
     assert_eq!((status.last, out.as_str()), (1, "typeset v=ok\n"));
     assert!(err.contains("no such variable: missing"));
+}
+
+#[test]
+fn array_append_converts_an_integer() {
     expect(
         "integer i=1; i+=(2 3); print ${(t)i} $i",
         0,
         "array 1 2 3\n",
     );
+}
+
+#[test]
+fn scalar_append_discards_an_association() {
     expect(
         "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",
         0,
@@ -147,26 +187,56 @@ fn scalar_append_replaces_an_ordinary_association() {
 }
 
 #[test]
-fn nameref_listing_omits_assignment_for_unbound_reference() {
+fn listing_an_explicit_empty_reference_preserves_its_assignment() {
     expect(
         "typeset -n ptr=; typeset -n; typeset -p ptr",
         0,
         "ptr=''\ntypeset -n ptr=''\n",
     );
+}
+
+#[test]
+fn array_append_distinguishes_unset_from_empty() {
     expect(
         "unset a; a+=(x); print ${#a}; a=''; a+=(x); print ${#a}",
         0,
         "1\n2\n",
     );
+}
+
+#[test]
+fn tied_parameters_reject_untying() {
     let (status, _, err) = eval("typeset -T V v; typeset +T V");
     assert_eq!(status.last, 1);
     assert!(err.contains("use unset to remove tied variables"));
+}
+
+#[test]
+fn listing_an_unbound_reference_omits_the_assignment() {
     expect(
         "typeset -n ptr; typeset -n; ptr=target; typeset -n",
         0,
         "ptr\nptr=target\n",
     );
 }
+#[test]
+fn print_expands_tabs_at_character_columns_and_line_boundaries() {
+    expect(
+        r#"v=$'\tα\tb\n\t'; print -rx4 -- $v; print -rX 4 -- $v"#,
+        0,
+        "    α\tb\n    \n    α   b\n    \n",
+    );
+}
+
+#[test]
+fn capitalize_each_alphanumeric_word() {
+    expect(
+        "s='one-TWO 3AB école'; print ${(C)s}",
+        0,
+        "One-Two 3ab École\n",
+    );
+}
+
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
