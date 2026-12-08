@@ -57,47 +57,139 @@ struct Padding {
 }
 
 fn padding_chars(bytes: &[u8], multibyte: bool) -> Vec<Vec<u8>> {
-    if multibyte {
-        params::characters(bytes)
+    if !multibyte {
+        return bytes.iter().map(|&b| vec![b]).collect();
+    }
+    let mut chars = Vec::new();
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        chars.extend(chunk.valid().chars().map(|c| c.to_string().into_bytes()));
+        let invalid = chunk.invalid();
+        // mb_metastrlenend counts a trailing incomplete character once.
+        if !invalid.is_empty()
+            && chunks.peek().is_none()
+            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
+        {
+            chars.push(invalid.to_vec());
+        } else {
+            chars.extend(invalid.iter().map(|&b| vec![b]));
+        }
+    }
+    chars
+}
+
+fn character_width(unit: &[u8], m: usize, measuring: bool) -> usize {
+    if m == 0 || measuring && unit.is_ascii() {
+        return 1;
+    }
+    let Some(c) = std::str::from_utf8(unit)
+        .ok()
+        .and_then(|s| s.chars().next())
+    else {
+        return usize::from(measuring);
+    };
+    let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+    if m == 1 {
+        width
     } else {
-        bytes.iter().map(|&b| vec![b]).collect()
+        usize::from(width > 0)
     }
 }
 
+fn measured_width(units: &[Vec<u8>], m: usize) -> usize {
+    if m == 0 {
+        units.len()
+    } else {
+        units
+            .iter()
+            .map(|unit| character_width(unit, m, true))
+            .sum()
+    }
+}
+
+// Padding consumes whole characters, including the one that crosses the
+// requested column. Left clipping consumes the discarded prefix first.
+fn padding_end(units: &[Vec<u8>], mut columns: usize, m: usize) -> usize {
+    if m == 0 {
+        return columns.min(units.len());
+    }
+    units
+        .iter()
+        .take_while(|unit| {
+            if columns == 0 {
+                return false;
+            }
+            columns = columns.saturating_sub(character_width(unit, m, false));
+            true
+        })
+        .count()
+}
+
 impl Padding {
-    fn append(&self, out: &mut Vec<u8>, text: &[Vec<u8>], left: bool) -> Result<()> {
-        let gap = self.width.saturating_sub(text.len());
-        let once = gap.min(self.once.len());
-        let repeat = gap - once;
-        let keep = text.len().min(self.width);
-        if !left {
-            out.extend(text[..keep].iter().flatten());
+    fn append(
+        &self,
+        out: &mut Vec<u8>,
+        text: &[Vec<u8>],
+        text_width: usize,
+        left: bool,
+        m: usize,
+    ) -> Result<()> {
+        let gap = self.width.saturating_sub(text_width);
+        if gap == 0 {
+            let start = if left {
+                padding_end(text, text_width - self.width, m)
+            } else {
+                0
+            };
+            let kept = padding_end(&text[start..], self.width, m);
+            out.extend(text[start..start + kept].iter().flatten());
+            return Ok(());
         }
+        let once_width = measured_width(&self.once, m);
+        let repeat = gap.saturating_sub(once_width);
+        let once = if gap > once_width {
+            &self.once[..]
+        } else if left {
+            &self.once[padding_end(&self.once, once_width - gap, m)..]
+        } else {
+            &self.once[..padding_end(&self.once, gap, m)]
+        };
         if !left {
-            out.extend(self.once[..once].iter().flatten());
+            out.extend(text.iter().flatten());
+            out.extend(once.iter().flatten());
         }
-        if !self.repeat.is_empty() {
-            let size = self.repeat.len();
+        let size = measured_width(&self.repeat, m);
+        if repeat > 0 && size > 0 {
             let rem = repeat % size;
-            let block = self.repeat.concat();
+            let block = if left {
+                &self.repeat[..padding_end(&self.repeat, size, m)]
+            } else {
+                &self.repeat
+            };
+            let block = block.concat();
             let bytes = (repeat / size)
                 .checked_mul(block.len())
                 .ok_or_else(|| Fault::error("padding too large"))?;
             out.try_reserve(bytes)
                 .map_err(|_| Fault::error("padding too large"))?;
-            if left {
-                out.extend(self.repeat[size - rem..].iter().flatten());
+            if left && rem > 0 {
+                let start = padding_end(&self.repeat, size - rem, m);
+                out.extend(self.repeat[start..].iter().flatten());
             }
             for _ in 0..repeat / size {
                 out.extend_from_slice(&block);
             }
             if !left {
-                out.extend(self.repeat[..rem].iter().flatten());
+                out.extend(
+                    self.repeat[..padding_end(&self.repeat, rem, m)]
+                        .iter()
+                        .flatten(),
+                );
             }
         }
         if left {
-            out.extend(self.once[self.once.len() - once..].iter().flatten());
-            out.extend(text[text.len() - keep..].iter().flatten());
+            out.extend(once.iter().flatten());
+            out.extend(text.iter().flatten());
         }
         Ok(())
     }
@@ -1450,7 +1542,7 @@ impl Shell<'_> {
                 } else if matches!(c, 'C' | 'U' | 'L') {
                     flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
                     flags.push(c);
-                } else if "Akv@qQXPoit%OnMRSBENzVu~paebcwW#".contains(c)
+                } else if "Akv@qQXPoit%OnMRSBENzVu~paebcmwW#".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -2054,6 +2146,12 @@ impl Shell<'_> {
                 Data::Array(values)
             };
         }
+        let multibyte = self.options.contains("multibyte");
+        let width_mode = if multibyte {
+            flags.matches('m').count()
+        } else {
+            0
+        };
         if length {
             let length = if let Some(flag) = flags.chars().rev().find(|c| matches!(c, 'w' | 'W')) {
                 let ifs = self.ifs();
@@ -2061,8 +2159,13 @@ impl Shell<'_> {
                     .iter()
                     .map(|v| word_count(v, split.as_deref(), &ifs, flag == 'W'))
                     .sum()
-            } else if flags.contains('c') {
-                params::characters(&data.scalar()).len()
+            } else if flags.contains('c') || matches!(data, Data::Scalar(_)) {
+                let bytes = data.scalar();
+                if multibyte {
+                    measured_width(&padding_chars(&bytes, true), width_mode)
+                } else {
+                    bytes.len()
+                }
             } else {
                 data.length()
             };
@@ -2304,25 +2407,40 @@ impl Shell<'_> {
         }
         if left_pad.is_some() || right_pad.is_some() {
             for field in &mut fields {
-                let text = padding_chars(field, self.options.contains("multibyte"));
+                let text = padding_chars(field, multibyte);
+                let text_width = measured_width(&text, width_mode);
                 let width = left_pad.as_ref().map_or(0, |p| p.width)
                     + right_pad.as_ref().map_or(0, |p| p.width);
-                if text.len() == width {
+                if text_width == width {
                     continue;
                 }
-                let middle = if left_pad.is_some() && right_pad.is_some() {
-                    text.len() / 2
+                let left_width = if left_pad.is_some() && right_pad.is_some() {
+                    text_width / 2
                 } else if left_pad.is_some() {
-                    text.len()
+                    text_width
                 } else {
                     0
                 };
+                let middle = match (&left_pad, &right_pad) {
+                    (_, None) => text.len(),
+                    (Some(pad), _) if pad.width < left_width => {
+                        let skip = padding_end(&text, left_width - pad.width, width_mode);
+                        skip + padding_end(&text[skip..], pad.width, width_mode)
+                    }
+                    _ => padding_end(&text, left_width, width_mode),
+                };
                 field.clear();
                 if let Some(pad) = &left_pad {
-                    pad.append(field, &text[..middle], true)?;
+                    pad.append(field, &text[..middle], left_width, true, width_mode)?;
                 }
                 if let Some(pad) = &right_pad {
-                    pad.append(field, &text[middle..], false)?;
+                    pad.append(
+                        field,
+                        &text[middle..],
+                        text_width - left_width,
+                        false,
+                        width_mode,
+                    )?;
                 }
             }
         }

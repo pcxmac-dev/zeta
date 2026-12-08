@@ -281,6 +281,19 @@ fn option_listings_print_changes_or_the_ksh_emulation_table() {
 }
 
 #[test]
+fn measured_length_and_padding_use_character_display_widths() {
+    expect(
+        r#"v=$'界e\u0301'; a=("$v" z); print ${#v} ${(m)#v} ${(mm)#v} ${(m)#a} ${(mc)#a}
+        v=界; print "[${(ml.4..x.)v}][${(mmr.3..x.)v}]"
+        v=界abc; print "[${(ml.4.)v}][${(mr.1.)v}]"
+        v=x; print "[${(ml.6..界a.)v}][${(mr.6..a界.)v}]"
+        v=$'界\xff\xe2\x82'; print ${(m)#v}; unsetopt multibyte; print ${(m)#v}"#,
+        0,
+        "3 3 2 2 5\n[xx界][界xx]\n[abc][界]\n[a界ax][xa界a界]\n4\n6\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
