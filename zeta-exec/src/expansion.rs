@@ -1414,7 +1414,7 @@ impl Shell<'_> {
             self.expand_depth += 1;
             let result = self.parameter(
                 &name[2..name.len() - 1],
-                quoted_nested,
+                explicitly_quoted || quoted_nested,
                 Mode::Argument,
                 fds,
                 &mut None,
@@ -1788,6 +1788,9 @@ impl Shell<'_> {
                 },
             )?;
             let pat = self.compile_pattern(&pat)?;
+            if explicitly_quoted && !separate && !length && !matches!(data, Data::Scalar(_)) {
+                data = Data::Scalar(data.fields().join(self.ifs().get(..1).unwrap_or_default()));
+            }
             let scalar = matches!(&data, Data::Scalar(_));
             let mut values = data.fields();
             for value in &mut values {
@@ -2021,7 +2024,7 @@ impl Shell<'_> {
         if let Some(sep) = split {
             separate = true;
             if !flags.contains('@') {
-                fields = vec![fields.join(&b' ')];
+                fields = vec![fields.join(self.ifs().get(..1).unwrap_or_default())];
             }
             fields = fields
                 .into_iter()

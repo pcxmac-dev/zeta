@@ -1186,7 +1186,7 @@ impl Shell<'_> {
                 key.push(c);
             }
             key
-        } else if flag.is_empty() && matches!(data, Data::Association(_)) {
+        } else if matches!(flag, "" | "k" | "K") && matches!(data, Data::Association(_)) {
             self.association_key(sub, fds)?
         } else if flag.is_empty() {
             self.scalar(sub, fds)?
@@ -1201,7 +1201,7 @@ impl Shell<'_> {
             if matches!(flag, "k" | "K") {
                 let mut selected = BTreeMap::new();
                 for (k, v) in map {
-                    if self.compile_pattern(&k)?.matches(&key) {
+                    if self.compile_pattern(&k).is_ok_and(|pat| pat.matches(&key)) {
                         selected.insert(k, v);
                         if flag == "k" {
                             break;

@@ -15,6 +15,29 @@ fn function_listing_formats_always_and_anonymous_calls_with_arguments() {
 }
 
 #[test]
+fn nested_quoted_arrays_join_before_subscripting_and_pattern_removal() {
+    expect(
+        r#"a=(first second); IFS=:
+        print "${${a}[5,7]}" "${${(@)a}[2]}"
+        print "${${(@)a}[1,2]#?}" "${(@)${(@)a}[1,2]#?}"
+        print -l ${(s.s.)a}"#,
+        0,
+        "t:s second\nirst:second irst econd\nfir\nt:\necond\n",
+    );
+}
+
+#[test]
+fn association_key_patterns_skip_invalid_keys_and_match_literal_subscript() {
+    expect(
+        r#"typeset -A a; a=('[' invalid ']' plain '\]' escaped '*' any)
+        print -l ${(o)a[(K)\]]}
+        print -l ${(o)a[(K)\\\]]}"#,
+        0,
+        "any\nescaped\nplain\nany\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
