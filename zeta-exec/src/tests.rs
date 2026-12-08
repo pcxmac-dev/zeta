@@ -64,9 +64,40 @@ fn dot_searches_path_and_source_prefers_the_working_directory() {
         assert_eq!(err, "");
         assert_eq!(out.trim_end(), expected);
     }
-    let (_, out, err) = eval_at("path=(missing); . marker; print x$project", dir.path());
-    assert!(!err.is_empty());
-    assert_eq!(out, "x\n");
+    for setup in ["path=(missing)", "unset PATH", "PATH=''", "path=()"] {
+        let (_, out, err) = eval_at(&format!("{setup}; . marker; print x$project"), dir.path());
+        assert!(err.contains("no such file or directory"), "{setup}: {err}");
+        assert_eq!(out, "x\n", "{setup}");
+    }
+    let (_, out, err) = eval_at("path=(.); . marker; print $project", dir.path());
+    assert_eq!((out.as_str(), err.as_str()), ("yes\n", ""));
+}
+
+#[test]
+fn bare_command_lookup_and_commands_parameter_follow_the_shell_path() {
+    let dir = tempdir().unwrap();
+    let tool = dir.path().join("lookup-marker.EXE");
+    fs::write(&tool, []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (setup, found) in [
+        ("unset PATH", 0),
+        ("PATH=''", 0),
+        ("path=()", 0),
+        ("path=(.)", 1),
+    ] {
+        let (_, out, err) = eval_at(
+            &format!(
+                "{setup}; zmodload zsh/parameter; command -v lookup-marker.EXE >/dev/null; print $? ${{+commands[lookup-marker.EXE]}}"
+            ),
+            dir.path(),
+        );
+        assert_eq!(err, "", "{setup}");
+        assert_eq!(out, format!("{} {found}\n", 1 - found), "{setup}");
+    }
 }
 
 #[test]

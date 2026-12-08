@@ -175,6 +175,12 @@ impl Environment {
     pub fn get(&self, name: &str) -> Option<&OsStr> {
         self.values.get(&self.key(name)).map(OsString::as_os_str)
     }
+    pub(crate) fn search_path(&self) -> impl Iterator<Item = PathBuf> {
+        self.get("PATH")
+            .filter(|value| !value.is_empty())
+            .into_iter()
+            .flat_map(env::split_paths)
+    }
     pub fn set(&mut self, name: &str, value: &OsStr) {
         let key = self.key(name);
         Arc::make_mut(&mut self.values).insert(key, value.into());
@@ -350,27 +356,25 @@ pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf
     {
         vec![cwd.to_owned()]
     } else {
-        environment
-            .get("PATH")
-            .into_iter()
-            .flat_map(env::split_paths)
-            .map(|dir| cwd.join(dir))
-            .collect()
+        environment.search_path().map(|dir| cwd.join(dir)).collect()
     };
     dirs.into_iter()
         .flat_map(|dir| os::candidates(dir.join(path), environment))
         .collect()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
-fn windows_bare_commands_require_a_search_path() {
+fn bare_commands_require_a_search_path() {
     let work = tempfile::tempdir().unwrap();
     let cwd = work.path();
     let name = OsStr::new("tool");
     let mut env = Environment::default();
+    let filename = if cfg!(windows) { "tool.EXE" } else { "tool" };
     assert!(paths(name, cwd, &env).is_empty());
-    assert!(paths(OsStr::new("./tool"), cwd, &env).contains(&cwd.join("tool.EXE")));
+    env.set("PATH", OsStr::new(""));
+    assert!(paths(name, cwd, &env).is_empty());
+    assert!(paths(OsStr::new("./tool"), cwd, &env).contains(&cwd.join(filename)));
     let bin = cwd.join("bin");
     env.set("PATH", bin.as_os_str());
     assert!(
@@ -378,9 +382,9 @@ fn windows_bare_commands_require_a_search_path() {
             .iter()
             .all(|p| p.parent() == Some(bin.as_path()))
     );
-    assert!(paths(name, cwd, &env).contains(&bin.join("tool.EXE")));
+    assert!(paths(name, cwd, &env).contains(&bin.join(filename)));
     env.set("PATH", OsStr::new("."));
-    assert!(paths(name, cwd, &env).contains(&cwd.join("tool.EXE")));
+    assert!(paths(name, cwd, &env).contains(&cwd.join(filename)));
 }
 
 pub fn executable(path: &Path, _environment: &Environment) -> bool {

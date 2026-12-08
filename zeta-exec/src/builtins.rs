@@ -911,9 +911,7 @@ impl Shell<'_> {
                     direct
                 } else {
                     self.environment
-                        .get("PATH")
-                        .into_iter()
-                        .flat_map(env::split_paths)
+                        .search_path()
                         .map(|p| self.cwd.join(p).join(native))
                         .find(|p| p.is_file())
                         .ok_or_else(|| {
