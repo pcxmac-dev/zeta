@@ -8,6 +8,11 @@ use unicode_width::UnicodeWidthChar;
 #[derive(Default)]
 pub(super) struct Prompt<'a> {
     pub cwd: &'a str,
+    pub named: Option<(&'a [u8], usize)>,
+    pub script: &'a str,
+    pub context: &'a [&'static str],
+    pub line: usize,
+    pub event: usize,
     pub home: &'a str,
     pub user: &'a str,
     pub host: &'a str,
@@ -21,6 +26,11 @@ pub(super) struct Prompt<'a> {
 }
 impl Prompt<'_> {
     fn directory(&self) -> String {
+        if let Some((name, len)) = self.named
+            && (len >= self.home.len() || !std::path::Path::new(self.cwd).starts_with(self.home))
+        {
+            return format!("~{}{}", String::from_utf8_lossy(name), &self.cwd[len..]);
+        }
         let cwd = std::path::Path::new(self.cwd);
         if !self.home.is_empty()
             && let Ok(tail) = cwd.strip_prefix(self.home)
@@ -56,9 +66,45 @@ impl Prompt<'_> {
                 );
             }
             match it.next() {
-                Some('%') => s.push('%'),
-                Some('~') => s.push_str(&self.directory()),
-                Some('/' | 'd') => s.push_str(self.cwd),
+                Some(c @ ('%' | ')')) => s.push(c),
+                Some('h' | '!') => {
+                    let _ = write!(s, "{}", self.event);
+                }
+                Some('L') => {
+                    let _ = write!(s, "{}", self.level);
+                }
+                Some('_') => s.push_str(
+                    &self.context[self.context.len().saturating_sub(num.unwrap_or(usize::MAX))..]
+                        .join(" "),
+                ),
+                Some('N') => s.push_str(self.script),
+                Some('i') => {
+                    let _ = write!(s, "{}", self.line);
+                }
+                Some('v') => {
+                    if let Some(value) = self.psvar.get(num.unwrap_or(1).saturating_sub(1)) {
+                        s.push_str(&String::from_utf8_lossy(value));
+                    }
+                }
+                Some(kind @ ('~' | '/' | 'd')) => {
+                    let path = if kind == '~' {
+                        self.directory()
+                    } else {
+                        self.cwd.into()
+                    };
+                    let components: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+                    match num {
+                        Some(n) if n > 0 && n < components.len() => {
+                            if minus {
+                                s.push_str(&components[..n].join("/"));
+                            } else {
+                                s.push_str(&components[components.len() - n..].join("/"));
+                            }
+                        }
+                        Some(1) if components.len() == 1 && !minus => s.push_str(components[0]),
+                        _ => s.push_str(&path),
+                    }
+                }
                 Some('n') => s.push_str(self.user),
                 Some('m') => s.push_str(self.host.split('.').next().unwrap_or("")),
                 Some('M') => s.push_str(self.host),

@@ -1022,7 +1022,8 @@ impl Shell<'_> {
         self.scopes.push(scope);
         self.eval_context.push("cmdsubst".into());
         let outer_line = self.line;
-        let status = self.evaluate_script(&script, &source, self.name, &redirected, false, options);
+        let status =
+            self.evaluate_script(&script, &source, self.name, &redirected, Some(1), options);
         self.line = outer_line;
         self.eval_context.pop();
         let reply = if !capture && parameter.is_none() {

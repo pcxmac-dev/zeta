@@ -258,6 +258,8 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let mut fd = 1;
+        let mut explicit_fd = false;
+        let mut prompt = false;
         let mut coprocess = None;
         let mut mode = vec![];
         let mut fmt = None;
@@ -334,8 +336,10 @@ impl Shell<'_> {
                         }
                         b'i' => insensitive = true,
                         b'D' => abbreviate = true,
+                        b'P' => prompt = true,
                         b'u' => {
                             coprocess = None;
+                            explicit_fd = true;
                             let remaining = &flags[i + 1..];
                             let digits = if !remaining.is_empty() {
                                 remaining
@@ -399,6 +403,25 @@ impl Shell<'_> {
             if reverse {
                 values.reverse();
             }
+        }
+        if explicit_fd && coprocess.is_none() && platform::file(fds, fd).is_err() {
+            return Err(Fault {
+                builtin: Some("print"),
+                ..Fault::error(format!("bad file number: {fd}"))
+            });
+        }
+        if prompt {
+            for value in &mut values {
+                if !mode.contains(&b'r') {
+                    let mut decoded = vec![];
+                    escapes(value, &mut decoded, false);
+                    *value = decoded;
+                }
+                *value = self
+                    .expand_prompt(String::from_utf8_lossy(value).into_owned(), fds)
+                    .into_bytes();
+            }
+            mode.push(b'r');
         }
         if abbreviate {
             self.abbreviate_home(&mut values);

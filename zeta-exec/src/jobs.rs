@@ -532,8 +532,12 @@ impl Shell<'_> {
             literal(&mut src, value);
         }
         src.push(b'\n');
-        for (key, val) in &self.aliases {
-            src.extend(b"alias ");
+        for (key, val) in self.aliases.iter().chain(&self.global_aliases) {
+            src.extend(if self.global_aliases.contains_key(key) {
+                b"alias -g ".as_slice()
+            } else {
+                b"alias "
+            });
             literal(&mut src, &[key.as_slice(), b"=", val].concat());
             src.push(b'\n');
         }

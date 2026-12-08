@@ -258,12 +258,14 @@ impl Shell<'_> {
                     .map(|e| (e.number.to_string().into_bytes(), e.command.clone()))
                     .collect(),
             ),
-            "funcsourcetrace" | "funcfiletrace" => Data::Array(
+            "functrace" | "funcsourcetrace" | "funcfiletrace" => Data::Array(
                 self.callstack
                     .iter()
                     .rev()
                     .map(|frame| {
-                        let (file, line) = if name == "funcfiletrace" {
+                        let (file, line) = if name == "functrace" {
+                            &frame.caller_function
+                        } else if name == "funcfiletrace" {
                             &frame.caller
                         } else {
                             &frame.source

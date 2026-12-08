@@ -45,6 +45,15 @@ fn missing_command_handler_gets_arguments_in_a_subshell() {
 }
 
 #[test]
+fn debug_before_command_can_skip_assignment_and_restore_errexit() {
+    expect(
+        "f() {\nsetopt localtraps debugbeforecmd\ntrap '(( LINENO == 4 )) && setopt errexit' DEBUG\nx=keep\nx=discard\nprint $x $options[errexit]\n}; f",
+        0,
+        "keep off\n",
+    );
+}
+
+#[test]
 fn runtime_noexec_skips_expansion_redirections_and_background_jobs() {
     expect(
         "(setopt noexec; print ${absent?bad} >output; false &); print $?; [[ ! -e output ]]",
@@ -123,11 +132,36 @@ fn exporting_a_tie_exports_only_the_scalar() {
 }
 
 #[test]
+fn prompt_print_uses_command_location_status_and_named_directory() {
+    expect(
+        "SHLVL=1; hash -d here=$PWD\nfalse\nprint -P '%~ %1L %? %N:%i %% %)'",
+        0,
+        "~here 1 1 zsh:3 % )\n",
+    );
+}
+
+#[test]
+fn print_rejects_closed_numbered_descriptor() {
+    let (status, out, err) = eval("print -u3 nowhere");
+    assert_eq!(status.last, 1);
+    assert!(out.is_empty());
+    assert_eq!(err, "zsh:print:1: bad file number: 3\n");
+}
+
+#[test]
 fn select_sets_reply_and_handles_eof_after_reading_a_choice() {
     let (status, out, err) =
         eval("COLUMNS=20; PS3='pick '; select v in aa bb; do print -- $v/$REPLY; done <<<'2'");
     assert_eq!((status.last, out.as_str()), (0, "bb/2\n"));
     assert_eq!(err, "1) aa    2) bb    \npick pick \n");
+}
+
+#[test]
+fn xtrace_uses_outer_stderr_for_simple_commands_and_local_stderr_for_groups() {
+    let (status, out, err) =
+        eval("PS4='%N:%i '; set -x\nprint 'a b' 2>trace\n{ print c; } 2>>trace\nset +x\n<trace");
+    assert_eq!((status.last, out.as_str()), (0, "a b\nc\nzsh:3 print c\n"));
+    assert_eq!(err, "zsh:2 print 'a b'\nzsh:4 set +x\n");
 }
 
 #[test]
@@ -154,6 +188,15 @@ fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
         r#"alias -g 'send=| read result'; eval 'print marker send'; print $result; eval "print 'send'"; unalias send; eval 'print send'"#,
         0,
         "marker\nsend\nsend\n",
+    );
+}
+
+#[test]
+fn debug_handler_reports_the_calling_function_and_relative_line() {
+    expect(
+        "f() {\nsetopt localtraps; unsetopt debugbeforecmd\nh() { print $functrace[1] }\ntrap h DEBUG\n:\n}; f",
+        0,
+        "f:3\nf:4\n",
     );
 }
 

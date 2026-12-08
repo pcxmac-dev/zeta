@@ -78,34 +78,43 @@ impl Shell<'_> {
         } else {
             self.setting("RPS1", "")
         };
-        let substitute = |s: &mut Self, text: String| {
-            if !s.options.contains("promptsubst") {
-                return text;
-            }
-            let saved = s.substitution_status;
-            let result = s.fields(&text, fds, expansion::Mode::Prompt);
-            s.substitution_status = saved;
-            result
-                .map(|fields| {
-                    String::from_utf8_lossy(
-                        &fields
-                            .into_iter()
-                            .map(|f| f.bytes)
-                            .collect::<Vec<_>>()
-                            .join(&b' '),
-                    )
-                    .into_owned()
-                })
-                .unwrap_or(text)
-        };
-        let left = substitute(self, left);
-        let right = substitute(self, right);
+        let left = self.substitute_prompt(left, fds);
+        let right = self.substitute_prompt(right, fds);
         if !self.options.contains("promptpercent") {
             return (left, right);
         }
         self.with_prompt(continuation, columns, |prompt| {
             (prompt.expand(&left), prompt.expand(&right))
         })
+    }
+    fn substitute_prompt(&mut self, text: String, fds: &Descriptors) -> String {
+        if !self.options.contains("promptsubst") {
+            return text;
+        }
+        let saved = self.substitution_status;
+        let result = self.fields(&text, fds, expansion::Mode::Prompt);
+        self.substitution_status = saved;
+        result
+            .map(|fields| {
+                String::from_utf8_lossy(
+                    &fields
+                        .into_iter()
+                        .map(|f| f.bytes)
+                        .collect::<Vec<_>>()
+                        .join(&b' '),
+                )
+                .into_owned()
+            })
+            .unwrap_or(text)
+    }
+
+    pub(super) fn expand_prompt(&mut self, text: String, fds: &Descriptors) -> String {
+        let text = self.substitute_prompt(text, fds);
+        if !self.options.contains("promptpercent") {
+            return text;
+        }
+        let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+        self.with_prompt(false, columns, |prompt| prompt.expand(&text))
     }
     fn with_prompt<T>(
         &mut self,
@@ -123,8 +132,25 @@ impl Shell<'_> {
             Some(crate::Data::Array(a)) => a,
             _ => vec![],
         };
+        let cwd = crate::word::directory_bytes(&self.cwd);
+        let named = self
+            .named_dirs
+            .iter()
+            .filter(|(_, path)| {
+                !path.is_empty()
+                    && (path.as_slice() == cwd
+                        || cwd
+                            .strip_prefix(path.as_slice())
+                            .is_some_and(|s| s.starts_with(b"/")))
+            })
+            .max_by_key(|(_, path)| path.len());
         let prompt = Prompt {
-            cwd: &self.cwd.to_string_lossy(),
+            cwd: &String::from_utf8_lossy(&cwd),
+            named: named.map(|(name, path)| (name.as_slice(), path.len())),
+            script: self.name,
+            context: &self.prompt_context,
+            line: self.line,
+            event: self.history.number,
             home: &home,
             user: &user,
             host: &host,
@@ -361,7 +387,7 @@ impl Shell<'_> {
         result
     }
 }
-fn host_name(fallback: &str) -> String {
+pub(super) fn host_name(fallback: &str) -> String {
     #[cfg(unix)]
     if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         return host.trim().into();

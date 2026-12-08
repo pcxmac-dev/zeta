@@ -138,6 +138,7 @@ struct CallFrame {
     name: Vec<u8>,
     source: SourceLocation,
     caller: SourceLocation,
+    caller_function: SourceLocation,
 }
 
 #[derive(Clone)]
@@ -152,6 +153,8 @@ struct Definition {
 #[derive(Clone)]
 struct Runtime {
     automatic_fpath: Arc<HashSet<PathBuf>>,
+    source_trace_fd: Option<Arc<std::fs::File>>,
+    prompt_context: Vec<&'static str>,
     named_dirs: BTreeMap<Vec<u8>, Vec<u8>>,
     ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
     pipeline_result: Option<Arc<std::fs::File>>,
@@ -489,6 +492,35 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             },
         );
     }
+    for (key, value) in [
+        (
+            "HOST",
+            zle::host_name(
+                &environment
+                    .get("COMPUTERNAME")
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+            ),
+        ),
+        (
+            "USERNAME",
+            environment
+                .get("USER")
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ] {
+        if environment.get(key).is_none() {
+            variables.insert(
+                key.into(),
+                Parameter {
+                    data: Data::Scalar(value.into_bytes()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
     let mut automatic_fpath = HashSet::new();
     if environment.get("FPATH").is_none() {
         let value = env::var_os("ZETA_FPATH").unwrap_or_else(|| {
@@ -509,6 +541,8 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     Runtime {
         automatic_fpath: Arc::new(automatic_fpath),
         named_dirs: BTreeMap::new(),
+        prompt_context: vec![],
+        source_trace_fd: None,
         ptys: Default::default(),
         pipeline_result: None,
         coprocess: None,
@@ -731,7 +765,22 @@ impl<'a> Shell<'a> {
         if let Some(def) = function {
             script.documents.clone_from(&def.documents);
         }
-        self.evaluate_script(&script, &source, name, fds, function.is_some(), options)
+        let line = self.line;
+        let start = if self.in_trap && self.eval_context.last().is_some_and(|s| s == "trap") {
+            self.line
+        } else {
+            1
+        };
+        let result = self.evaluate_script(
+            &script,
+            &source,
+            name,
+            fds,
+            function.is_none().then_some(start),
+            options,
+        );
+        self.line = line;
+        result
     }
     fn evaluate_script(
         &mut self,
@@ -739,19 +788,20 @@ impl<'a> Shell<'a> {
         source: &zeta_parse::DecodedSource<'_>,
         name: &str,
         fds: &Descriptors,
-        function: bool,
+        start_line: Option<usize>,
         parse_options: zeta_parse::Options,
     ) -> Result<i32> {
         let mut nested = Shell {
             script,
             source,
-            first_line: usize::from(!function),
+            first_line: start_line.unwrap_or(0),
             parse_options,
             encoding: source.encoding(),
             name,
             state: self.state.clone(),
         };
-        let result = if function {
+        let context = std::mem::take(&mut nested.prompt_context);
+        let result = if start_line.is_none() {
             let cmd = &script.list[0].first.commands[0];
             let Form::Function { body, .. } = &cmd.form else {
                 return Err(Fault::error("invalid function definition"));
@@ -769,6 +819,7 @@ impl<'a> Shell<'a> {
         } else {
             Ok(nested.list(&script.list, fds))
         };
+        nested.prompt_context = context;
         self.state = nested.state;
         result
     }
@@ -1177,6 +1228,20 @@ impl<'a> Shell<'a> {
                     prepared.words.push(command);
                 }
             }
+            if let Some(prepared) = &words
+                && self.options.contains("xtrace")
+            {
+                self.trace_simple(prepared, &io.fds)?;
+            }
+            let source_trace = words.as_ref().is_some_and(|cmd| {
+                cmd.words
+                    .first()
+                    .is_some_and(|name| matches!(name.as_slice(), b"." | b"source"))
+            }) && self.options.contains("xtrace");
+            let parent_trace = self
+                .source_trace_fd
+                .clone()
+                .or_else(|| io.fds.get(&2).cloned().flatten());
             if !defining {
                 io.apply(self, &cmd.redirections)?;
             }
@@ -1200,7 +1265,12 @@ impl<'a> Shell<'a> {
             match words {
                 Some(prepared) => {
                     let replacing = prepared.exec.is_some();
+                    let previous = self.source_trace_fd.clone();
+                    if source_trace {
+                        self.source_trace_fd = parent_trace;
+                    }
                     let result = self.execute_simple(prepared, &io.fds);
+                    self.source_trace_fd = previous;
                     if replacing && (result.is_ok() || !self.options.contains("interactive")) {
                         self.jump = Some(Jump::Exit);
                         self.replaced = result.is_ok();
@@ -1284,15 +1354,23 @@ impl<'a> Shell<'a> {
                 otherwise,
             } => {
                 for (test, body) in branches {
+                    self.prompt_context.push("if");
                     let code = self.condition_list(test, fds);
+                    self.prompt_context.pop();
                     if self.jump.is_some() {
                         return Ok(code);
                     }
                     if code == 0 {
-                        return Ok(self.list(body, fds));
+                        self.prompt_context.push("then");
+                        let status = self.list(body, fds);
+                        self.prompt_context.pop();
+                        return Ok(status);
                     }
                 }
-                Ok(otherwise.as_ref().map_or(0, |body| self.list(body, fds)))
+                self.prompt_context.push("else");
+                let status = otherwise.as_ref().map_or(0, |body| self.list(body, fds));
+                self.prompt_context.pop();
+                Ok(status)
             }
             Form::While {
                 until,
@@ -1518,7 +1596,10 @@ impl<'a> Shell<'a> {
                             .get("PS3")
                             .map(Data::scalar)
                             .unwrap_or_else(|| b"?# ".to_vec());
-                        output.write_all(&prompt)?;
+                        output.write_all(
+                            self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds)
+                                .as_bytes(),
+                        )?;
                         output.flush()?;
                         let mut input = platform::file(fds, 0)?;
                         let mut line = vec![];
@@ -1585,7 +1666,9 @@ impl<'a> Shell<'a> {
     }
     fn push_frame(&mut self, name: &[u8], source: SourceLocation) {
         let caller = self.file_location(self.line);
+        let caller_function = (self.name.to_owned(), self.line);
         self.callstack.push(CallFrame {
+            caller_function,
             name: name.into(),
             source,
             caller,

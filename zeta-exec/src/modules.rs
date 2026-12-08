@@ -21,7 +21,7 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     (
         "zsh/parameter",
-        "p:parameters p:commands p:functions p:funcstack p:funcsourcetrace p:funcfiletrace p:builtins p:options p:modules p:history p:aliases p:jobstates p:jobtexts",
+        "p:parameters p:commands p:functions p:funcstack p:functrace p:funcsourcetrace p:funcfiletrace p:builtins p:options p:modules p:history p:aliases p:jobstates p:jobtexts",
     ),
     ("zsh/zutil", "b:zformat b:zstyle b:zregexparse b:zparseopts"),
     (

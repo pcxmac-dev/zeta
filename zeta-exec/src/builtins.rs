@@ -250,6 +250,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "typesettounset",
     "warncreateglobal",
     "warnnestedvar",
+    "xtrace",
     "zle",
 ];
 
@@ -618,6 +619,45 @@ impl Shell<'_> {
             precommand,
             alias,
         })
+    }
+    pub(super) fn trace_simple(&mut self, cmd: &Prepared, fds: &Descriptors) -> Result<()> {
+        let prompt = self
+            .get("PS4")
+            .map(Data::scalar)
+            .unwrap_or_else(|| b"+%N:%i> ".to_vec());
+        // Expanding PS4 can itself evaluate commands.
+        self.options.remove("xtrace");
+        let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
+        self.options.insert("xtrace".into());
+        let Some(mut out) = self
+            .source_trace_fd
+            .as_deref()
+            .or_else(|| platform::file(fds, 2).ok())
+        else {
+            return Ok(());
+        };
+        out.write_all(prefix.as_bytes())?;
+        let mut words = cmd
+            .words
+            .iter()
+            .map(|w| params::declaration_word(w))
+            .collect::<Vec<_>>();
+        for operand in &cmd.declaration {
+            match operand {
+                Operand::Word(w) => words.push(params::declaration_word(w)),
+                Operand::Assign(a) => {
+                    let mut text = a.name.as_bytes().to_vec();
+                    text.extend_from_slice(if a.append { b"+=" } else { b"=" });
+                    if let Initializer::Value(v) = &a.data {
+                        text.extend(params::declaration_word(&v.clone().scalar()));
+                    }
+                    words.push(text);
+                }
+            }
+        }
+        out.write_all(&words.join(&b' '))?;
+        writeln!(out)?;
+        Ok(())
     }
     pub(super) fn execute_simple(&mut self, cmd: Prepared, fds: &Descriptors) -> Result<Stage> {
         if cmd.words.is_empty() && !cmd.nullcmd {
@@ -1368,7 +1408,12 @@ impl Shell<'_> {
                 } else {
                     Some(std::mem::replace(&mut self.positional, argv.to_vec()))
                 };
-                let result = self.evaluate_file(&code, &path.to_string_lossy(), file, fds);
+                let label = if std::path::Path::new(native).components().count() > 1 {
+                    native.to_string_lossy()
+                } else {
+                    path.to_string_lossy()
+                };
+                let result = self.evaluate_file(&code, &label, file, fds);
                 if let Some(old) = old {
                     self.positional = old;
                 }
@@ -1933,6 +1978,7 @@ impl Shell<'_> {
                     for f in s[1..].chars() {
                         self.option(
                             match f {
+                                'x' => "xtrace",
                                 'u' => "nounset",
                                 'e' => "errexit",
                                 'm' => "monitor",
