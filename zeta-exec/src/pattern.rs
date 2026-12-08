@@ -1,5 +1,5 @@
 //! Rust pattern implementation modelled on zsh Src/pattern.c. See LICENSE.md.
-use crate::{Data, Descriptors, Fault, Result, Shell};
+use crate::{Data, Descriptors, Fault, Result, Runtime, Shell};
 use std::{collections::HashSet, ops::Range};
 
 pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+";
@@ -53,6 +53,7 @@ impl Flags {
 enum Member {
     Range(char, char),
     Class(String),
+    ShellCharacters(Vec<char>),
 }
 enum Atom {
     Literal(char),
@@ -78,7 +79,8 @@ pub(crate) struct Pattern {
     captures: usize,
     pub(super) flags: Flags,
 }
-struct Parser {
+struct Parser<'a> {
+    shell: Option<&'a Runtime>,
     chars: Vec<char>,
     at: usize,
     extended: bool,
@@ -86,7 +88,7 @@ struct Parser {
     end_flags: Flags,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.at).copied()
     }
@@ -261,6 +263,41 @@ impl Parser {
         }
         value
     }
+    fn shell_characters(&self, class: &str) -> Vec<char> {
+        let (name, default): (_, &[u8]) = if class == "WORD" {
+            ("WORDCHARS", b"*?_-.[]~=/&;!#$%^(){}<>")
+        } else {
+            ("IFS", b" \t\n\0")
+        };
+        let bytes = self
+            .shell
+            .and_then(|state| {
+                if let Some(param) = state.variables.get(name) {
+                    return match &param.data {
+                        Data::Scalar(bytes) if !param.unset => Some(bytes.as_slice()),
+                        _ => None,
+                    };
+                }
+                state
+                    .environment
+                    .get(name)
+                    .map(|value| value.as_encoded_bytes())
+            })
+            .unwrap_or(default);
+        let values = chars(bytes);
+        if class != "IFSSPACE" {
+            return values;
+        }
+        let mut whitespace = Vec::new();
+        let mut it = values.into_iter().peekable();
+        while let Some(c) = it.next() {
+            if matches!(c, ' ' | '\n' | '\t') && it.next_if_eq(&c).is_none() {
+                whitespace.push(c);
+            }
+        }
+        whitespace
+    }
+
     fn class(&mut self) -> Option<Atom> {
         let negated = self.eat('^') || self.eat('!');
         let mut members = vec![];
@@ -273,9 +310,13 @@ impl Parser {
                     .windows(2)
                     .position(|s| s == [':', ']'])
             {
-                members.push(Member::Class(
-                    self.chars[self.at + 2..self.at + 2 + len].iter().collect(),
-                ));
+                let name: String = self.chars[self.at + 2..self.at + 2 + len].iter().collect();
+                if matches!(name.as_str(), "IFS" | "IFSSPACE" | "WORD") {
+                    members.push(Member::ShellCharacters(self.shell_characters(&name)));
+                }
+                if !matches!(name.as_str(), "IFS" | "IFSSPACE") {
+                    members.push(Member::Class(name));
+                }
                 self.at += len + 4;
             } else {
                 let start = self.class_char()?;
@@ -330,6 +371,13 @@ impl Atom {
                         Member::Range(a, b) => {
                             (*a..=*b).contains(&c)
                                 || matches!(case, Case::Filesystem) && in_range(*a, *b)
+                        }
+                        Member::ShellCharacters(chars) => chars.contains(&c),
+                        Member::Class(name) if name == "WORD" => {
+                            c.is_alphanumeric()
+                                || !c.is_ascii()
+                                    && unicode_width::UnicodeWidthChar::width(c) == Some(0)
+                                    && !c.is_control()
                         }
                         Member::Class(name) if name == "IDENT" => {
                             c == '_'
@@ -627,7 +675,16 @@ pub(super) enum End {
 
 impl Pattern {
     pub fn compile(source: &[u8], extended: bool, flags: Flags) -> Result<Self> {
+        Self::compile_in(source, extended, flags, None)
+    }
+    pub(super) fn compile_in(
+        source: &[u8],
+        extended: bool,
+        flags: Flags,
+        shell: Option<&Runtime>,
+    ) -> Result<Self> {
         let mut parser = Parser {
+            shell,
             chars: chars(source),
             at: 0,
             extended,
@@ -691,7 +748,7 @@ impl Pattern {
 
 impl Shell<'_> {
     pub fn compile_pattern(&self, pat: &[u8]) -> Result<Pattern> {
-        Pattern::compile(
+        Pattern::compile_in(
             pat,
             self.options.contains("extendedglob"),
             Flags {
@@ -699,6 +756,7 @@ impl Shell<'_> {
                 posix_identifiers: self.options.contains("posixidentifiers"),
                 ..Default::default()
             },
+            Some(self),
         )
     }
     pub fn match_pattern(

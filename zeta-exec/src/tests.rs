@@ -299,6 +299,20 @@ fn measured_length_and_padding_use_character_display_widths() {
 }
 
 #[test]
+fn shell_pattern_classes_use_scoped_wordchars_and_ifs() {
+    expect(
+        r#"f() { [[ $1 == [[:IFS:]] ]] && print separator
+            [[ $1 == [[:IFSSPACE:]] ]] && print space
+            [[ $1 == [[:WORD:]] ]] && print word; }
+        IFS=$'  \t:' WORDCHARS='' f ' '; IFS=$'  \t:' WORDCHARS='' f $'\t'
+        WORDCHARS='|' f '|'; WORDCHARS='' f _; WORDCHARS='' f é
+        : >'x+'; : >xq; IFS=+; print x[[:IFS:]]"#,
+        0,
+        "separator\nseparator\nspace\nword\nword\nx+\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

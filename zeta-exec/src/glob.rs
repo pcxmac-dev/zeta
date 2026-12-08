@@ -653,7 +653,7 @@ impl Shell<'_> {
             && let Some(end) = source.windows(2).position(|s| s == b")/")
             && !source[..end].contains(&b')')
         {
-            flags = Pattern::compile(&source[..=end], true, flags)
+            flags = Pattern::compile_in(&source[..=end], true, flags, Some(self))
                 .map_err(ScanError::Pattern)?
                 .flags;
             source = &source[end + 1..];
@@ -680,7 +680,8 @@ impl Shell<'_> {
             let segment = if (i + 1 < parts.len() || trailing) && matches!(*part, b"**" | b"***") {
                 Segment::Recursive(*part == b"***")
             } else if magic(part, ext) || flags.scan_literals() {
-                let pat = Pattern::compile(part, ext, flags).map_err(ScanError::Pattern)?;
+                let pat = Pattern::compile_in(part, ext, flags, Some(self))
+                    .map_err(ScanError::Pattern)?;
                 flags = pat.flags;
                 Segment::Wild(pat)
             } else {
@@ -690,7 +691,7 @@ impl Shell<'_> {
         }
         let except = sections[1..]
             .iter()
-            .map(|s| Pattern::compile(s, ext, flags.exclusion()))
+            .map(|s| Pattern::compile_in(s, ext, flags.exclusion(), Some(self)))
             .collect::<Result<Vec<_>>>()
             .map_err(ScanError::Pattern)?;
         let mut todo = vec![Cursor {
