@@ -2,7 +2,7 @@
 use crate::{Data, Descriptors, Fault, Result, Runtime, Shell};
 use std::{collections::HashSet, ops::Range};
 
-pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+";
+pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Case {

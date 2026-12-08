@@ -244,7 +244,7 @@ const REDIRS: &[&str] = &[
 /// Redirection operator at a token boundary, excluding process substitutions
 /// and numeric glob ranges. The caller handles an optional descriptor.
 pub fn redirection_operator(s: &str) -> Option<&str> {
-    if s.starts_with("<(") || s.starts_with(">(") || number_range(s).is_some() {
+    if s.starts_with("<(") || s.starts_with(">(") || numeric_glob_len(s.as_bytes()).is_some() {
         return None;
     }
     if s.starts_with("<<(") || s.starts_with(">>(") {
@@ -253,14 +253,13 @@ pub fn redirection_operator(s: &str) -> Option<&str> {
     REDIRS.iter().copied().find(|op| s.starts_with(op))
 }
 
-fn number_range(s: &str) -> Option<usize> {
-    let lower = s
-        .strip_prefix('<')?
-        .trim_start_matches(|c: char| c.is_ascii_digit());
-    let upper = lower
-        .strip_prefix('-')?
-        .trim_start_matches(|c: char| c.is_ascii_digit());
-    upper.starts_with('>').then(|| s.len() - upper.len() + 1)
+/// Byte length of the leading numeric filename pattern, including both angle brackets.
+pub fn numeric_glob_len(s: &[u8]) -> Option<usize> {
+    let digits = |b: &[u8]| b.iter().take_while(|n| n.is_ascii_digit()).count();
+    let lower = s.strip_prefix(b"<")?;
+    let upper = lower[digits(lower)..].strip_prefix(b"-")?;
+    let rest = &upper[digits(upper)..];
+    rest.starts_with(b">").then(|| s.len() - rest.len() + 1)
 }
 
 impl<'a> Lexer<'a> {

@@ -422,6 +422,7 @@ pub(super) fn magic(s: &[u8], extended: bool) -> bool {
         if c == b'\\' {
             iter.next();
         } else if b"*?[(".contains(&c)
+            || c == b'<' && zeta_lex::numeric_glob_len(&s[i..]).is_some()
             || extended && (b"#^".contains(&c) || c == b'~' && i > 0 && i + 1 < s.len())
         {
             return true;

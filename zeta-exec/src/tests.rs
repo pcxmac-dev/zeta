@@ -313,6 +313,18 @@ fn shell_pattern_classes_use_scoped_wordchars_and_ifs() {
 }
 
 #[test]
+fn numeric_filename_ranges_end_before_a_qualifier_and_keep_quoted_angles_literal() {
+    expect(
+        r#": >N1; : >N21; : >Nx
+        print N<->(N.); print N<2->; print 'N<->'; print 'N<->'*(N) end
+        setopt globsubst; range='N<1-2>'; print $range; print "$range"
+        [[ N21 == N<1-22> && N21 != N'<1-22>' ]]"#,
+        0,
+        "N1 N21\nN21\nN<->\nend\nN1\nN<1-2>\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

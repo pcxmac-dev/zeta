@@ -248,7 +248,7 @@ impl<'a> Lexer<'a> {
                 self.command_sub(0)?;
                 continue;
             }
-            if let Some(len) = number_range(s) {
+            if let Some(len) = numeric_glob_len(s.as_bytes()) {
                 self.pos += len;
                 continue;
             }

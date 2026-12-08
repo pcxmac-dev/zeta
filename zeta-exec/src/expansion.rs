@@ -443,7 +443,7 @@ impl Field {
             && self
                 .syntax
                 .iter()
-                .any(|&i| b"*?[(^~#".contains(&self.bytes[i]))
+                .any(|&i| b"*?[(^~#<".contains(&self.bytes[i]))
             && self.bytes != b"["
         {
             let source = self.pattern(true);
@@ -1105,6 +1105,22 @@ impl Shell<'_> {
                     words
                 }
             } else {
+                if c == '<'
+                    && quote.is_none()
+                    && let Some(len) = zeta_lex::numeric_glob_len(&raw.as_bytes()[i - 1..])
+                {
+                    let range = &raw.as_bytes()[i - 1..i - 1 + len];
+                    field.syntax.extend(
+                        range
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| pattern::META.contains(b))
+                            .map(|(offset, _)| field.bytes.len() + offset),
+                    );
+                    field.bytes.extend_from_slice(range);
+                    i += len - 1;
+                    continue;
+                }
                 if quote.is_none()
                     && (matches!(c, '<' | '>') || c == '=' && i == 1)
                     && mode != Mode::Pattern
