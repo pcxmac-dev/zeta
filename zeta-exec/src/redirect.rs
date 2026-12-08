@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, Write},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     thread,
 };
 use zeta_parse::ast::Redirect;
@@ -20,13 +20,56 @@ pub(crate) enum Direction {
 }
 pub(crate) type Connected = BTreeMap<i32, Direction>;
 
+struct Relay {
+    endpoint: Weak<File>,
+    worker: thread::JoinHandle<io::Result<()>>,
+}
+
+impl Relay {
+    fn join(self) -> io::Result<()> {
+        match self.worker.join().expect("descriptor relay panicked") {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PersistentRelays(Mutex<Vec<Relay>>);
+
+impl PersistentRelays {
+    #[cfg(unix)]
+    pub fn active(&self) -> bool {
+        !self.0.lock().unwrap().is_empty()
+    }
+
+    pub fn reap_closed(&self) -> io::Result<()> {
+        let mut result = Ok(());
+        loop {
+            // Release the lock before joining. The outer relay of a multio
+            // chain may itself own the last writer to an inner relay.
+            let relay = {
+                let mut relays = self.0.lock().unwrap();
+                let Some(i) = relays.iter().rposition(|r| r.endpoint.strong_count() == 0) else {
+                    break;
+                };
+                relays.swap_remove(i)
+            };
+            if let Err(e) = relay.join() {
+                result = Err(e);
+            }
+        }
+        result
+    }
+}
+
 // Keep every relay's join handle until the command drops its descriptor table.
 // This also guarantees file output is complete before the next list item.
 pub(crate) struct Redirections {
     pub fds: Descriptors,
     connected: Connected,
     pub changed: std::collections::BTreeSet<i32>,
-    workers: Vec<thread::JoinHandle<io::Result<()>>>,
+    workers: Vec<Relay>,
 }
 fn open_exclusive(
     path: &std::path::Path,
@@ -280,17 +323,17 @@ impl Redirections {
             }
             let old = self.fds.get(&fd).and_then(Clone::clone).unwrap();
             let (mut read, mut write) = platform::pipe()?;
-            let endpoint = match dir {
+            let (endpoint, worker) = match dir {
                 Direction::Input => {
-                    self.workers.push(thread::Builder::new().spawn(move || {
+                    let worker = thread::Builder::new().spawn(move || {
                         io::copy(&mut &*old, &mut write)?;
                         io::copy(&mut &*file, &mut write)?;
                         Ok(())
-                    })?);
-                    read
+                    })?;
+                    (read, worker)
                 }
                 Direction::Output => {
-                    self.workers.push(thread::Builder::new().spawn(move || {
+                    let worker = thread::Builder::new().spawn(move || {
                         let mut buf = [0; 8192];
                         loop {
                             let n = read.read(&mut buf)?;
@@ -300,11 +343,16 @@ impl Redirections {
                             (&*old).write_all(&buf[..n])?;
                             (&*file).write_all(&buf[..n])?;
                         }
-                    })?);
-                    write
+                    })?;
+                    (write, worker)
                 }
             };
-            self.fds.insert(fd, Some(Arc::new(endpoint)));
+            let endpoint = Arc::new(endpoint);
+            self.workers.push(Relay {
+                endpoint: Arc::downgrade(&endpoint),
+                worker,
+            });
+            self.fds.insert(fd, Some(endpoint));
         } else {
             self.fds.insert(fd, Some(file));
         }
@@ -313,13 +361,14 @@ impl Redirections {
     pub fn has_relays(&self) -> bool {
         !self.workers.is_empty()
     }
+    pub fn persist(&mut self, relays: &PersistentRelays) {
+        relays.0.lock().unwrap().append(&mut self.workers);
+    }
     pub fn finish(self) -> io::Result<()> {
         drop(self.fds);
         let mut result = Ok(());
         for worker in self.workers {
-            if let Err(e) = worker.join().expect("descriptor relay panicked")
-                && e.kind() != io::ErrorKind::BrokenPipe
-            {
+            if let Err(e) = worker.join() {
                 result = Err(e);
             }
         }

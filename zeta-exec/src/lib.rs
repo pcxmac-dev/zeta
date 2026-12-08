@@ -172,6 +172,7 @@ struct Runtime {
     worker: Option<PathBuf>,
     job_warning_delay: u8,
     modules: modules::Modules,
+    persistent_relays: Arc<redirect::PersistentRelays>,
     permanent_fds: BTreeMap<i32, (u64, Option<Arc<std::fs::File>>)>,
     fd_revision: u64,
     styles: Vec<zutil::Style>,
@@ -292,7 +293,7 @@ pub fn execute_with_worker(
     let fds = platform::inherited()?;
     let mut state = new_runtime(name, cwd, args);
     state.worker = worker.map(std::path::Path::to_path_buf);
-    Ok(run(script, source, name, state, &fds))
+    Ok(run(script, source, name, state, fds))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -400,14 +401,14 @@ pub fn execute_cli_input(
     if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
         shell.eval_context = vec!["cmdarg".into()];
     }
-    Ok(run(script, source, name, shell.state, &fds))
+    Ok(run(script, source, name, shell.state, fds))
 }
 fn run(
     script: &Script<'_>,
     source: &(impl ParseSource + ?Sized),
     name: &str,
     state: Runtime,
-    fds: &Descriptors,
+    mut fds: Descriptors,
 ) -> Status {
     let (source, encoding) = source.source();
     let mut shell = Shell {
@@ -420,11 +421,18 @@ fn run(
         state,
     };
     if shell.jump != Some(Jump::Exit) {
-        shell.list(&script.list, fds);
+        let revision = shell.fd_revision;
+        shell.list(&script.list, &fds);
+        shell.update_descriptors(revision, &mut fds);
     }
-    shell.dispatch_trap("EXIT", fds);
-    let last = shell.last;
-    shell.hangup_jobs(fds);
+    shell.dispatch_trap("EXIT", &fds);
+    shell.hangup_jobs(&fds);
+    drop(fds);
+    let last = if shell.close_redirections().is_err() {
+        1
+    } else {
+        shell.last
+    };
     Status {
         last,
         pipeline: shell.state.pipeline,
@@ -515,6 +523,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         worker: None,
         job_warning_delay: 0,
         modules: Default::default(),
+        persistent_relays: Default::default(),
         permanent_fds: BTreeMap::new(),
         fd_revision: 0,
         styles: vec![],
@@ -828,11 +837,18 @@ impl<'a> Shell<'a> {
         };
         true
     }
-    fn update_descriptors(&self, revision: u64, effective: &mut Descriptors) {
+    fn close_redirections(&mut self) -> io::Result<()> {
+        self.permanent_fds.clear();
+        self.persistent_relays.reap_closed()
+    }
+    fn update_descriptors(&mut self, revision: u64, effective: &mut Descriptors) {
         for (&fd, (change, file)) in &self.permanent_fds {
             if *change > revision {
                 effective.insert(fd, file.clone());
             }
+        }
+        if let Err(error) = self.persistent_relays.reap_closed() {
+            self.last = self.report(error.into(), effective, None);
         }
     }
     fn list_items(&mut self, list: &'a List<'a>, inherited: &Descriptors) -> i32 {
@@ -996,7 +1012,8 @@ impl<'a> Shell<'a> {
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let (code, _) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
-                        (platform::process_status(code), child.jump)
+                        child.close_redirections()?;
+                        Ok::<_, io::Error>((platform::process_status(code), child.jump))
                     })?);
                 } else {
                     (last, _) = self.command(cmd, fds, connected, false);
@@ -1004,7 +1021,7 @@ impl<'a> Shell<'a> {
             }
             let mut statuses = Vec::with_capacity(pipe.commands.len());
             for worker in workers {
-                let (code, jump) = worker.join().expect("pipeline stage panicked");
+                let (code, jump) = worker.join().expect("pipeline stage panicked")?;
                 if jump == Some(Jump::Unsupported) {
                     self.jump = jump;
                 }
@@ -1039,11 +1056,14 @@ impl<'a> Shell<'a> {
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
-            Form::Simple(parts) => parts.iter().find_map(|p| match p {
-                Part::Word(w) => Some(*w),
-                Part::Assignment { name, .. } => Some(*name),
-                _ => None,
-            }),
+            Form::Simple(parts) => parts
+                .iter()
+                .find_map(|p| match p {
+                    Part::Word(w) => Some(*w),
+                    Part::Assignment { name, .. } => Some(*name),
+                    _ => None,
+                })
+                .or_else(|| cmd.redirections.first().map(|r| r.target)),
             Form::Arithmetic(expr) => Some(*expr),
             _ => None,
         };
@@ -1053,7 +1073,7 @@ impl<'a> Shell<'a> {
         let mut temporary = HashMap::new();
         let owner = self.owns_process;
         let result = (|| {
-            let words = match &cmd.form {
+            let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
@@ -1077,6 +1097,26 @@ impl<'a> Shell<'a> {
             ) {
                 return Ok(Stage::Finished(self.last));
             }
+            if let Some(prepared) = &mut words
+                && prepared.nullcmd
+            {
+                let nullcmd = self.get("NULLCMD").map(Data::scalar);
+                if self.options.contains("cshnullcmd")
+                    || nullcmd.as_ref().is_some_and(Vec::is_empty)
+                {
+                    return Err(Fault::error("redirection with no command"));
+                }
+                let readcmd = if matches!(cmd.redirections.as_slice(), [r] if r.operator == "<") {
+                    self.get("READNULLCMD")
+                        .map(Data::scalar)
+                        .filter(|v| !v.is_empty())
+                } else {
+                    None
+                };
+                if let Some(command) = readcmd.or(nullcmd) {
+                    prepared.words.push(command);
+                }
+            }
             if !defining {
                 io.apply(self, &cmd.redirections)?;
             }
@@ -1087,12 +1127,10 @@ impl<'a> Shell<'a> {
                 && prepared.exec.is_some()
                 && prepared.words.is_empty()
             {
-                if io.has_relays() {
-                    return Err(Fault::unsupported("persistent multio redirection"));
-                }
                 for &fd in &io.changed {
                     self.persist_descriptor(fd, io.fds.get(&fd).cloned().flatten());
                 }
+                io.persist(&self.persistent_relays);
                 return Ok(Stage::Finished(0));
             }
             self.owns_process &= !io.has_relays();
@@ -1166,6 +1204,7 @@ impl<'a> Shell<'a> {
                 let mut child = self.subshell(false);
                 child.list(body, fds);
                 child.dispatch_trap("EXIT", fds);
+                child.close_redirections()?;
                 let code = child.last;
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;
@@ -1817,7 +1856,10 @@ impl<'a> Shell<'a> {
         environment.clear_for_exec = options.clear_env;
         #[cfg(unix)]
         {
-            environment.replace_process = options.replace && self.owns_process && !self.in_pipeline;
+            environment.replace_process = options.replace
+                && self.owns_process
+                && !self.in_pipeline
+                && !self.persistent_relays.active();
         }
         if let Some(zero) = &options.argv0 {
             environment.set("ARGV0", word::native(zero)?);

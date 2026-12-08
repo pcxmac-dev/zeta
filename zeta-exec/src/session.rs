@@ -375,6 +375,8 @@ impl Interactive {
                 .map_err(|e| io::Error::other(e.message))?;
         }
         self.shell.history.save()?;
+        self.fds.clear();
+        self.shell.close_redirections()?;
         Ok(self.shell.last)
     }
 }

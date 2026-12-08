@@ -723,7 +723,15 @@ impl Shell<'_> {
         if let Some(index) = index {
             match &mut param.data {
                 Data::Association(map) => {
-                    if matches!(index, "*" | "@") {
+                    if matches!(index, "*" | "@")
+                        || matches!(data, Data::Array(_))
+                        || index
+                            .strip_prefix('(')
+                            .and_then(|s| s.split_once(')'))
+                            .is_some_and(|(flags, _)| {
+                                flags.contains(['i', 'I', 'r', 'R', 'k', 'K'])
+                            })
+                    {
                         return Err(Fault::error(format!(
                             "{name}: attempt to set slice of associative array"
                         )));
@@ -747,6 +755,17 @@ impl Shell<'_> {
                 }
                 current => {
                     let scalar = matches!(current, Data::Scalar(_)) && self.get(name).is_some();
+                    let array_rhs = matches!(data, Data::Array(_));
+                    if scalar && array_rhs {
+                        return Err(Fault::error(format!(
+                            "{name}: attempt to assign array value to non-array"
+                        )));
+                    }
+                    if append && !matches!(param.number, Numeric::None) {
+                        return Err(Fault::error(
+                            "attempt to add to slice of a numeric variable",
+                        ));
+                    }
                     let mut values = if scalar {
                         characters(&current.clone().scalar())
                     } else if matches!(current, Data::Array(_)) {
@@ -763,6 +782,10 @@ impl Shell<'_> {
                             Data::Array(values)
                         };
                         return self.store_param(name, param, fds);
+                    }
+                    if append {
+                        // += addresses the end of the slice even if its start follows its end.
+                        start = end.max(0);
                     }
                     if index.contains(',') && end >= 0 {
                         start = start.max(0);
@@ -781,10 +804,14 @@ impl Shell<'_> {
                         .clamp(start as i64, values.len() as i64)
                         as usize;
                     let mut replacement = data.fields();
-                    if append && let Some(first) = replacement.first_mut() {
-                        first.splice(0..0, values[start..stop].concat());
+                    if append && array_rhs {
+                        values.splice(stop..stop, replacement);
+                    } else {
+                        if append && let Some(first) = replacement.first_mut() {
+                            first.splice(0..0, values[start..stop].concat());
+                        }
+                        values.splice(start..stop, replacement);
                     }
-                    values.splice(start..stop, replacement);
                     *current = if scalar {
                         Data::Scalar(values.concat())
                     } else {

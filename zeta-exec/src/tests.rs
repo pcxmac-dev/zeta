@@ -23,6 +23,16 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 #[test]
 fn exec_options_precede_globbing_and_end_only_the_current_shell() {
     expect(
+        "exec 3>{one,two}; print message >&3; exec 3>&-; <{one,two}",
+        0,
+        "message\nmessage\n",
+    );
+    expect(
+        "(exec >{one,two}; print final); <{one,two}",
+        0,
+        "final\nfinal\n",
+    );
+    expect(
         r#"opts=(-la "missing*" ); (exec $opts print -r -- one; print unreachable); ('exec' -c false; print unreachable); print $?; builtin exec 3>file; print two >&3; exec 3>&-; <file"#,
         0,
         "one\n1\ntwo\n",
@@ -37,6 +47,16 @@ fn exec_options_precede_globbing_and_end_only_the_current_shell() {
 
 #[test]
 fn print_consumes_dash_terminator_and_format_overrides_columns() {
+    expect(
+        "printf \"%'d\\n\" 12; a=(Z a); print ${(oi)a}",
+        0,
+        "12\na Z\n",
+    );
+    expect(
+        "f() { print custom }; NULLCMD=f; >out; READNULLCMD=f; <out; setopt cshnullcmd; (>never) 2>/dev/null; [[ ! -e never ]]",
+        0,
+        "custom\n",
+    );
     expect(
         r#"print ---; print --- -n; print -f '<%s>\n' -C2 a b; print -C 2 a bb c d"#,
         0,
@@ -107,6 +127,14 @@ fn arithmetic_character_escapes_consume_one_character() {
 #[test]
 fn scalar_append_replaces_an_ordinary_association() {
     expect(
+        "a=(a b c d); a[2,-1]+=oom; a[-1,-3]+=(x); print $a",
+        0,
+        "a b x c doom\n",
+    );
+    let (status, out, err) = eval("v=ok; typeset -p missing v");
+    assert_eq!((status.last, out.as_str()), (1, "typeset v=ok\n"));
+    assert!(err.contains("no such variable: missing"));
+    expect(
         "integer i=1; i+=(2 3); print ${(t)i} $i",
         0,
         "array 1 2 3\n",
@@ -147,7 +175,7 @@ pub(super) fn eval_in(source: &str, state: Runtime) -> (Status, String, String) 
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let script = zeta_parse::parse(source).unwrap();
-    let status = run(&script, source, "zsh", state, &fds);
+    let status = run(&script, source, "zsh", state, fds.clone());
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();

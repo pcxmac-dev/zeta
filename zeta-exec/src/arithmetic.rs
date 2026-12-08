@@ -92,7 +92,7 @@ impl Number {
 fn bad(detail: &str) -> Fault {
     Fault::error(format!("bad math expression: {detail}"))
 }
-fn constant(text: &str, octal: bool) -> Result<Number> {
+fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
     let text = text.replace('_', "");
     let (base, digits) = if let Some((radix, digits)) = text.split_once('#') {
         (
@@ -119,7 +119,10 @@ fn constant(text: &str, octal: bool) -> Result<Number> {
         )));
     }
     if let Some((i, _)) = digits.char_indices().find(|(_, c)| !c.is_digit(base)) {
-        return Err(bad(&format!("operator expected at `{}'", &digits[i..])));
+        return Err(bad(&format!(
+            "operator expected at `{}{rest}'",
+            &digits[i..]
+        )));
     }
     u64::from_str_radix(digits, base)
         .map(|n| Int(n as i64))
@@ -444,6 +447,7 @@ impl<'a> Parser<'a, '_, '_> {
             } else {
                 Operand::Number(constant(
                     &text[..end],
+                    self.rest,
                     self.shell.options.contains("octalzeroes"),
                 )?)
             }

@@ -351,7 +351,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
-    Ok(run(&script, &source, "zsh", shell.state, &fds).last)
+    Ok(run(&script, &source, "zsh", shell.state, fds).last)
 }
 fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
     let mut n = [0; 4];

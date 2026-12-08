@@ -442,6 +442,7 @@ impl Shell<'_> {
         child.eval_context.push("cmdsubst".into());
         child.last = child.evaluate(code, self.name, &cloned, None)?;
         child.dispatch_trap("EXIT", &cloned);
+        child.close_redirections()?;
         let status = child.last;
         self.substitution_status = Some(status);
         let mut f = &*file;
@@ -1834,6 +1835,8 @@ impl Shell<'_> {
                         _ => a.cmp(b),
                     }
                 });
+            } else if flags.contains('i') {
+                fields.sort_by_cached_key(|s| s.to_ascii_lowercase());
             } else if !flags.contains('a') {
                 fields.sort();
             }

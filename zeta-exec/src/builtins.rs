@@ -145,7 +145,7 @@ pub(super) struct Prepared {
     pub(super) exec: Option<ExecOptions>,
     pub(super) words: Vec<Vec<u8>>,
     declaration: Vec<Operand>,
-    nullcmd: bool,
+    pub(super) nullcmd: bool,
     alias: Option<Vec<u8>>,
     pub(super) precommand: Option<&'static str>,
 }
@@ -179,6 +179,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "cprecedences",
     "cshjunkieloops",
     "cshjunkiequotes",
+    "cshnullcmd",
     "cshnullglob",
     "debugbeforecmd",
     "errexit",
@@ -799,6 +800,7 @@ impl Shell<'_> {
         } else {
             None
         };
+        let mut status = 0;
         for (target, value) in keys {
             let name = target.split('[').next().unwrap();
             if !params::identifier(name) {
@@ -806,6 +808,17 @@ impl Shell<'_> {
             }
             let mut p = self.current(name);
             if flags.contains('p') {
+                if !self.variables.contains_key(name) && self.get(name).is_none() {
+                    status = self.report_at(
+                        Fault {
+                            builtin: Some("typeset"),
+                            ..Fault::error(format!("no such variable: {name}"))
+                        },
+                        fds,
+                        self.line,
+                    );
+                    continue;
+                }
                 let mut out = platform::file(fds, 1)?;
                 let local = self.scopes.last().is_some_and(|s| s.contains_key(name));
                 let command = if p.exported && local {
@@ -969,7 +982,7 @@ impl Shell<'_> {
                 self.variables.get_mut(name).unwrap().readonly = true;
             }
         }
-        Ok(0)
+        Ok(status)
     }
 
     pub fn builtin(

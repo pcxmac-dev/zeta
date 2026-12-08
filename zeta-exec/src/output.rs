@@ -526,7 +526,7 @@ impl Shell<'_> {
                 }
                 let position = format_position(fmt, &mut i, remaining.len())?;
                 let mut flags = vec![];
-                while fmt.get(i).is_some_and(|b| b"-+0 #".contains(b)) {
+                while fmt.get(i).is_some_and(|b| b"-+0 #'".contains(b)) {
                     flags.push(fmt[i]);
                     i += 1;
                 }
