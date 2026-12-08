@@ -6,6 +6,30 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn nested_scripts_reuse_the_callers_unmodified_bindings() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let shell = &mut session.shell;
+    shell
+        .evaluate(
+            b"untouched=payload; f() { changed=yes; }",
+            "setup",
+            &fds,
+            None,
+        )
+        .unwrap();
+    let storage = |sh: &Shell<'_>| match &sh.variables["untouched"].data {
+        Data::Scalar(v) => v.as_ptr(),
+        _ => unreachable!(),
+    };
+    let before = storage(shell);
+    shell.evaluate(b"f", "test", &fds, None).unwrap();
+    assert_eq!(before, storage(shell));
+    assert_eq!(shell.get("changed").unwrap().scalar(), b"yes");
+}
+
+#[test]
 fn rc_path_uniqueness_and_alias_printing() {
     expect(
         "typeset -U path fpath; path=(a a b); fpath=(c c d); print $path / $fpath; alias ll='ls -lh'; alias ll",
@@ -1827,12 +1851,12 @@ fn command_default_path_and_lookup_options_compose_after_expansion() {
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
-pub(super) fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
+pub(super) fn eval_in(source: &str, mut state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let script = zeta_parse::parse(source).unwrap();
-    let status = run(&script, source, "zsh", state, fds.clone());
+    let status = run(&script, source, "zsh", &mut state, fds.clone());
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();

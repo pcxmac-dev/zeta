@@ -352,7 +352,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         parse_options: Default::default(),
         encoding: source.encoding(),
         name: "zsh",
-        state,
+        state: ShellState::Borrowed(&mut state),
     };
     shell
         .evaluate(prelude, "zsh", &fds, None)
@@ -374,7 +374,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
-    Ok(run(&script, &source, "zsh", shell.state, fds).last)
+    Ok(run(&script, &source, "zsh", &mut shell.state, fds).last)
 }
 fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
     let mut n = [0; 4];
@@ -424,8 +424,9 @@ impl Shell<'_> {
         for i in finished {
             self.substitutions.remove(i);
         }
-        self.state.substitutions.insert(
-            &self.state.cwd,
+        let runtime = &mut *self.state;
+        runtime.substitutions.insert(
+            &runtime.cwd,
             String::new(),
             Box::new(child),
             JobState::Running,
@@ -744,12 +745,10 @@ impl Shell<'_> {
         self.last_pid = child.last_pid();
         self.local_job_table();
         self.job_warning_delay = 0;
-        let id = self.state.jobs.insert(
-            &self.state.cwd,
-            item.source.into(),
-            child,
-            JobState::Running,
-        );
+        let runtime = &mut *self.state;
+        let id = runtime
+            .jobs
+            .insert(&runtime.cwd, item.source.into(), child, JobState::Running);
         if item.end == Terminator::Disown {
             self.jobs.remove(id);
         } else if self.options.contains("monitor") {
@@ -813,8 +812,9 @@ impl Shell<'_> {
         let state = match wait {
             Ok(state) => state,
             Err(e) => {
-                self.state.jobs.insert(
-                    &self.state.cwd,
+                let runtime = &mut *self.state;
+                runtime.jobs.insert(
+                    &runtime.cwd,
                     text.into(),
                     Box::new(child),
                     JobState::Running,
@@ -824,10 +824,10 @@ impl Shell<'_> {
         };
         let value = result(&child, state);
         if matches!(state, JobState::Stopped(_)) {
-            let id = self
-                .state
+            let runtime = &mut *self.state;
+            let id = runtime
                 .jobs
-                .insert(&self.state.cwd, text.into(), Box::new(child), state);
+                .insert(&runtime.cwd, text.into(), Box::new(child), state);
             if let Some(t) = tty {
                 self.jobs.entries.get_mut(&id).unwrap().modes = Some(t.modes()?);
             }

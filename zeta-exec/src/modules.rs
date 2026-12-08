@@ -205,8 +205,9 @@ impl Shell<'_> {
                 }
                 return Ok(0);
             }
-            let shadowed = Arc::make_mut(&mut self.state.modules.shadowed_autoloads);
-            let table = Arc::make_mut(&mut self.state.modules.autoload);
+            let modules = &mut self.modules;
+            let shadowed = Arc::make_mut(&mut modules.shadowed_autoloads);
+            let table = Arc::make_mut(&mut modules.autoload);
             if opt('u') {
                 for name in rest {
                     if table.remove(&format!("{kind}:{name}")).is_none() && !opt('i') {
@@ -333,7 +334,7 @@ impl Shell<'_> {
                 }
                 // An occupied parameter name prevents installation of its autoload stub.
                 // Keep the registration so a later unload can try again.
-                let state = &mut self.state;
+                let state = &mut *self.state;
                 let shadowed = Arc::make_mut(&mut state.modules.shadowed_autoloads);
                 for (feature, owner) in state.modules.autoload.iter() {
                     if owner == module

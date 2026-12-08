@@ -67,6 +67,10 @@ enum Node {
     Star,
     Sequence(Vec<Node>),
     Alternatives(Vec<Node>),
+    LiteralChoices {
+        words: std::collections::HashMap<Vec<char>, usize>,
+        longest: usize,
+    },
     Exclude(Box<Node>, Vec<Node>),
     Not(Box<Node>),
     Repeat(Box<Node>, bool),
@@ -134,7 +138,7 @@ impl Parser<'_> {
         Some(if branches.len() == 1 {
             branches.pop()?
         } else {
-            Node::Alternatives(branches)
+            Node::alternatives(branches)
         })
     }
     fn exclusion(&self) -> bool {
@@ -418,7 +422,44 @@ fn unique(states: &mut Vec<State>) {
     let mut seen = HashSet::new();
     states.retain(|s| seen.insert(s.key()));
 }
+#[cfg(test)]
+#[test]
+fn compdump_indexes_distinct_literal_branches() {
+    let p = Pattern::compile(b"_a|_ab|_abc|_b|_c|_d|_e|_f", true, Flags::default()).unwrap();
+    assert!(matches!(p.root, Node::LiteralChoices { ref words, .. } if words.len() == 8));
+    assert!(p.matches(b"_ab") && !p.matches(b"_abcd"));
+}
+
 impl Node {
+    fn alternatives(branches: Vec<Node>) -> Self {
+        // compdump joins hundreds of function names into a single pattern.
+        // Index exact literal branches once while retaining their match order.
+        if branches.len() >= 8 {
+            let mut words = std::collections::HashMap::new();
+            let mut longest = 0;
+            for (i, branch) in branches.iter().enumerate() {
+                let Self::Sequence(nodes) = branch else {
+                    return Self::Alternatives(branches);
+                };
+                let mut word = Vec::new();
+                for node in nodes {
+                    match node {
+                        Self::Atom(Atom::Literal(c), flags)
+                            if flags.case == Case::Exact && flags.approximate == 0 =>
+                        {
+                            word.push(*c)
+                        }
+                        _ => return Self::Alternatives(branches),
+                    }
+                }
+                longest = longest.max(word.len());
+                words.entry(word).or_insert(i);
+            }
+            Self::LiteralChoices { words, longest }
+        } else {
+            Self::Alternatives(branches)
+        }
+    }
     fn advance(&self, input: &[char], s: State) -> Vec<State> {
         let initial_dot = s.protect_dot && s.pos == 0;
         match self {
@@ -533,6 +574,38 @@ impl Node {
                     }
                 }
                 states
+            }
+            Self::LiteralChoices { words, longest } => {
+                let mut ends = vec![];
+                if s.pending {
+                    // The first literal completes a transposition begun by the
+                    // previous atom. Empty branches leave it pending.
+                    for (word, &order) in words {
+                        if let Some((first, tail)) = word.split_first() {
+                            if input.get(s.pos - 1) == Some(first)
+                                && input[s.pos + 1..].starts_with(tail)
+                            {
+                                ends.push((
+                                    order,
+                                    State {
+                                        pending: false,
+                                        ..s.at(s.pos + word.len())
+                                    },
+                                ));
+                            }
+                        } else {
+                            ends.push((order, s.clone()));
+                        }
+                    }
+                } else {
+                    for len in 0..=(*longest).min(input.len() - s.pos) {
+                        if let Some(order) = words.get(&input[s.pos..s.pos + len]) {
+                            ends.push((*order, s.at(s.pos + len)));
+                        }
+                    }
+                }
+                ends.sort_unstable_by_key(|&(order, _)| order);
+                ends.into_iter().map(|(_, state)| state).collect()
             }
             Self::Alternatives(branches) => branches
                 .iter()

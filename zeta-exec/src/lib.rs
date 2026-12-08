@@ -139,7 +139,36 @@ struct Shell<'a> {
     parse_options: zeta_parse::Options,
     encoding: SourceEncoding,
     name: &'a str,
-    state: Runtime,
+    state: ShellState<'a>,
+}
+
+// Evaluating another script in the same shell borrows its bindings. Only a
+// subshell needs an independent snapshot of the runtime.
+enum ShellState<'a> {
+    Owned(Box<Runtime>),
+    Borrowed(&'a mut Runtime),
+}
+impl std::ops::Deref for ShellState<'_> {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+}
+impl std::ops::DerefMut for ShellState<'_> {
+    fn deref_mut(&mut self) -> &mut Runtime {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+}
+impl Clone for ShellState<'_> {
+    fn clone(&self) -> Self {
+        Self::Owned(Box::new((**self).clone()))
+    }
 }
 
 type SourceLocation = (String, usize);
@@ -323,7 +352,7 @@ pub fn execute_with_worker(
     let fds = platform::inherited()?;
     let mut state = new_runtime(name, cwd, args);
     state.worker = worker.map(std::path::Path::to_path_buf);
-    Ok(run(script, source, name, state, fds))
+    Ok(run(script, source, name, &mut state, fds))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -388,6 +417,11 @@ pub fn execute_cli_input(
         .then(|| env::args_os().next())
         .flatten();
     let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
+    let mut state = new_runtime(
+        argzero.as_deref().unwrap_or(name),
+        env::current_dir()?,
+        args,
+    );
     let mut shell = Shell {
         script,
         source: src,
@@ -395,11 +429,7 @@ pub fn execute_cli_input(
         parse_options: Default::default(),
         encoding,
         name,
-        state: new_runtime(
-            argzero.as_deref().unwrap_or(name),
-            env::current_dir()?,
-            args,
-        ),
+        state: ShellState::Borrowed(&mut state),
     };
     if !rcs {
         shell.options.insert("norcs".into());
@@ -432,13 +462,13 @@ pub fn execute_cli_input(
     if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
         shell.eval_context = vec!["cmdarg".into()];
     }
-    Ok(run(script, source, name, shell.state, fds))
+    Ok(run(script, source, name, &mut shell.state, fds))
 }
 fn run(
     script: &Script<'_>,
     source: &(impl ParseSource + ?Sized),
     name: &str,
-    state: Runtime,
+    state: &mut Runtime,
     mut fds: Descriptors,
 ) -> Status {
     let (source, encoding) = source.source();
@@ -449,7 +479,7 @@ fn run(
         parse_options: state.parser_options(),
         encoding,
         name,
-        state,
+        state: ShellState::Borrowed(state),
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
@@ -466,7 +496,7 @@ fn run(
     };
     Status {
         last,
-        pipeline: shell.state.pipeline,
+        pipeline: std::mem::take(&mut shell.pipeline),
     }
 }
 
@@ -855,29 +885,30 @@ impl<'a> Shell<'a> {
             parse_options,
             encoding: source.encoding(),
             name,
-            state: self.state.clone(),
+            state: ShellState::Borrowed(&mut self.state),
         };
         let context = std::mem::take(&mut nested.prompt_context);
-        let result = if start_line.is_none() {
-            let cmd = &script.list[0].first.commands[0];
-            let Form::Function { body, .. } = &cmd.form else {
-                return Err(Fault::error("invalid function definition"));
-            };
-            let mut io = Redirections::new(fds.clone(), Connected::new());
-            let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
-                let owner = nested.owns_process;
-                nested.owns_process &= !io.has_relays();
-                let code = nested.list(body, &io.fds);
-                nested.owns_process = owner;
-                code
-            });
-            io.finish()?;
-            result
-        } else {
-            Ok(nested.list(&script.list, fds))
-        };
+        let result = (|| {
+            if start_line.is_none() {
+                let cmd = &script.list[0].first.commands[0];
+                let Form::Function { body, .. } = &cmd.form else {
+                    return Err(Fault::error("invalid function definition"));
+                };
+                let mut io = Redirections::new(fds.clone(), Connected::new());
+                let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
+                    let owner = nested.owns_process;
+                    nested.owns_process &= !io.has_relays();
+                    let code = nested.list(body, &io.fds);
+                    nested.owns_process = owner;
+                    code
+                });
+                io.finish()?;
+                result
+            } else {
+                Ok(nested.list(&script.list, fds))
+            }
+        })();
         nested.prompt_context = context;
-        self.state = nested.state;
         result
     }
     fn source_line(&self, word: &str) -> Option<usize> {

@@ -557,7 +557,7 @@ impl Shell<'_> {
             self.positional = param.data.fields();
             return Ok(());
         }
-        let state = &mut self.state;
+        let state = &mut *self.state;
         if !param.hide_special
             && let Some(editor) = &mut state.editor
             && let Some(result) = editor.set(name, &param.data, &state.history)

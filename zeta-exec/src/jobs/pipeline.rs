@@ -415,8 +415,9 @@ impl Shell<'_> {
         self.last_pid = group.last_pid();
         self.local_job_table();
         self.job_warning_delay = 0;
-        let id = self.state.jobs.insert(
-            &self.state.cwd,
+        let runtime = &mut *self.state;
+        let id = runtime.jobs.insert(
+            &runtime.cwd,
             p.source.into(),
             Box::new(group),
             JobState::Running,

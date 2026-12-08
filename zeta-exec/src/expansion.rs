@@ -1649,32 +1649,37 @@ impl Shell<'_> {
                 .strip_prefix('"')
                 .ok_or_else(|| Fault::error("bad substitution"))?;
         }
-        // Keep ordinary commands[key] probes to one table lookup. The normal
-        // subscript code still handles quoting, flags and subsequent indices.
-        let direct_command = name == "commands"
+        // Widget probes need one entry, even when compinit has installed
+        // hundreds of functions. Flagged and whole-table subscripts use the
+        // normal associative array path below.
+        let keyed_table = matches!(name, "commands" | "aliases" | "functions")
             && rest.starts_with('[')
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
         let mut target = name;
-        let mut value = if direct_command {
+        let mut value = if keyed_table {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];
             if sub.starts_with('(') || matches!(sub, "*" | "@") {
                 self.get(name)
             } else {
                 let key = self.association_key(sub, fds)?;
-                let map = self.command_paths();
+                let entry = match name {
+                    "commands" => self.command_paths().get(&key).cloned(),
+                    "aliases" => self.aliases.get(&key).cloned(),
+                    _ => self.functions.get(&key).map(|f| f.listing()),
+                };
                 target = &expr[..n + end];
                 rest = &rest[end..];
-                map.get(&key).map(|v| {
+                entry.map(|v| {
                     if flags.contains('k') {
                         if flags.contains('v') {
-                            Data::Array(vec![key, v.clone()])
+                            Data::Array(vec![key, v])
                         } else {
                             Data::Scalar(key)
                         }
                     } else {
-                        Data::Scalar(v.clone())
+                        Data::Scalar(v)
                     }
                 })
             }

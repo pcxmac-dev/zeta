@@ -44,7 +44,7 @@ pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
 }
 impl Shell<'_> {
     pub(super) fn line_stack(&mut self) -> &mut Vec<(Vec<u8>, usize)> {
-        let state = &mut self.state;
+        let state = &mut *self.state;
         match &mut state.editor {
             Some(editor) => &mut editor.memory.stack,
             None => &mut state.buffer_stack,
@@ -423,7 +423,7 @@ impl Shell<'_> {
         } else if matches!(w.trim_start_matches('.'), "magic-space" | "expand-history") {
             let magic = w.ends_with("magic-space");
             let comments = self.options.contains("interactivecomments");
-            let state = &mut self.state;
+            let state = &mut *self.state;
             let editor = state.editor.as_mut().unwrap();
             if magic {
                 editor.insert(" ");
@@ -444,7 +444,7 @@ impl Shell<'_> {
             }
         } else {
             let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
-            let s = &mut self.state;
+            let s = &mut *self.state;
             Ok(i32::from(!s.editor.as_mut().unwrap().builtin(
                 w.trim_start_matches('.'),
                 args,
@@ -669,7 +669,7 @@ fn perform<T: Terminal>(
                 }
             }
             "accept-line" | "vi-cmd-mode" if search.vi => {
-                let state = &mut shell.state;
+                let state = &mut *shell.state;
                 if !state
                     .editor
                     .as_mut()
@@ -729,7 +729,7 @@ fn perform<T: Terminal>(
             if e.search.as_ref().is_some_and(|s| s.vi) {
                 return Ok(());
             }
-            let s = &mut shell.state;
+            let s = &mut *shell.state;
             if !s.editor.as_mut().unwrap().search(&s.history, repeat) && !failed {
                 bell(t)?;
             }

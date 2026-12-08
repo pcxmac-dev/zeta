@@ -239,7 +239,7 @@ impl Interactive {
             parse_options: Default::default(),
             encoding: SourceEncoding::Utf8,
             name: "zsh",
-            state: new_runtime("zsh", cwd, &[]),
+            state: ShellState::Owned(Box::new(new_runtime("zsh", cwd, &[]))),
         };
         shell.options.insert("interactive".into());
         shell.options.insert("hashdirs".into());
@@ -413,13 +413,12 @@ impl Interactive {
             parse_options: options,
             encoding: source.encoding(),
             name: sh.name,
-            state: sh.state.clone(),
+            state: ShellState::Borrowed(&mut sh.state),
         };
         nested.active_event = event;
         nested.list(&script.list, &self.fds);
         nested.job_warning_delay = nested.job_warning_delay.saturating_sub(1);
         nested.finish_history_event();
-        sh.state = nested.state;
         sh.update_descriptors(revision, &mut self.fds);
         sh.history_settings()
             .map_err(|e| io::Error::other(e.message))?;
