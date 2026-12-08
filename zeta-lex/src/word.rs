@@ -86,8 +86,8 @@ impl Lexer<'_> {
                 if context != DollarContext::Word {
                     self.quoted_parameter(depth + 1, context)?;
                 } else {
-                    let nest_braces =
-                        !self.options.ignore_braces || self.rest().starts_with([' ', '\t', '|']);
+                    let nest_braces = !self.options.ignore_braces
+                        || self.rest().starts_with([' ', '\t', '|', '{']);
                     self.balanced('}', depth + 1, nest_braces)?;
                 }
             }
@@ -153,7 +153,7 @@ impl Lexer<'_> {
     }
     fn quoted_parameter(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
-        let nofork = self.rest().starts_with([' ', '\t', '|']);
+        let nofork = self.rest().starts_with([' ', '\t', '|', '{']);
         let mut braces = 0usize;
         while let Some(c) = self.bump() {
             match c {

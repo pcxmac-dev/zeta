@@ -125,11 +125,51 @@ fn kill_preserves_trap_exit_and_counts_each_invalid_operand() {
 }
 
 #[test]
+fn kill_clamps_error_counts_before_the_signal_status_range() {
+    for (count, expected) in [(125, 125), (126, 1), (256, 1)] {
+        let (status, _, err) = eval(&format!("kill{}", " invalid".repeat(count)));
+        assert_eq!((status.last, err.lines().count()), (expected, count));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_table_includes_the_host_realtime_signal_range() {
+    let (status, out, err) = eval("COLUMNS=15; kill -L");
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let rows: Vec<_> = out.lines().map(str::trim).collect();
+    let min = libc::SIGRTMIN();
+    let max = libc::SIGRTMAX();
+    assert_eq!(rows[31], format!("{min} RTMIN"));
+    assert_eq!(rows[32], format!("{} RTMIN+1", min + 1));
+    assert_eq!(rows[rows.len() - 2], format!("{} RTMAX-1", max - 1));
+    assert_eq!(rows.last().unwrap(), &format!("{max} RTMAX"));
+    assert_eq!(rows.len(), (32 + max - min) as usize);
+}
+
+#[test]
+fn named_current_shell_substitutions_accept_namespaced_parameters() {
+    expect(
+        r#"print -r -- ${{.ns.val} .ns.val=outside }
+              setopt ignorebraces
+              print -r -- "${{.ns.val} .ns.val='two words' }"
+              eval 'print -r -- ${{.ns.val} .ns.val=last }'"#,
+        0,
+        "outside\ntwo words\nlast\n",
+    );
+}
+
+#[test]
 fn declarations_identify_bindings_outside_the_current_scope() {
     expect(
         "v=world; f() { local -a a=(two words); typeset -p v a; typeset +m v a; }; f",
         0,
         "typeset -g v=world\ntypeset -a a=( two words )\nv\narray local a\n",
+    );
+    expect(
+        "f() { local -ax e=(1 2); typeset -p e; }; f",
+        0,
+        "local -ax e=( 1 2 )\n",
     );
 }
 

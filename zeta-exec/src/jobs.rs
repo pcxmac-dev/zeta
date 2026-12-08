@@ -1034,14 +1034,19 @@ impl Shell<'_> {
                 (columns / 15).min(6)
             };
             let mut out = platform::file(fds, 1)?;
-            for (i, name) in signals::NAMES.iter().enumerate().skip(1) {
-                if i + 1 == signals::NAMES.len() {
-                    writeln!(out, "{i:2} {name}")?;
+            let mut signals = signals::listed_signals().enumerate().peekable();
+            while let Some((index, (number, name))) = signals.next() {
+                if signals.peek().is_none() {
+                    writeln!(out, "{number:2} {name}")?;
                 } else {
                     write!(
                         out,
-                        "{i:2} {name:10}{}",
-                        if i % per_line == 0 { '\n' } else { ' ' }
+                        "{number:2} {name:10}{}",
+                        if (index + 1).is_multiple_of(per_line) {
+                            '\n'
+                        } else {
+                            ' '
+                        }
                     )?;
                 }
             }
@@ -1134,7 +1139,7 @@ impl Shell<'_> {
                 errors += 1;
             }
         }
-        Ok(errors)
+        Ok(if errors < 126 { errors } else { 1 })
     }
     fn kill_error(&mut self, message: String, fds: &Descriptors) {
         self.report_at(

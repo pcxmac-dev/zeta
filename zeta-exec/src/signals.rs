@@ -21,6 +21,32 @@ pub(super) const NAMES: &[&str] = &[
     "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
     "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
 ];
+pub(super) fn listed_signals() -> impl Iterator<Item = (i32, String)> {
+    let standard = NAMES
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, name)| (i as i32, (*name).into()));
+    #[cfg(target_os = "linux")]
+    {
+        let min = libc::SIGRTMIN();
+        let max = libc::SIGRTMAX();
+        standard.chain((min..=max).map(move |sig| {
+            let name = if sig == min {
+                "RTMIN".into()
+            } else if sig == max {
+                "RTMAX".into()
+            } else if sig - min <= max - sig {
+                format!("RTMIN+{}", sig - min)
+            } else {
+                format!("RTMAX-{}", max - sig)
+            };
+            (sig, name)
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    standard
+}
 pub(super) fn number(s: &str) -> Result<i32> {
     let upper = s.to_ascii_uppercase();
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);

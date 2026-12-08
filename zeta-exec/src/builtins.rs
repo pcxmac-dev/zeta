@@ -701,8 +701,10 @@ impl Shell<'_> {
             if flags.contains('p') {
                 let mut out = platform::file(fds, 1)?;
                 let local = self.scopes.last().is_some_and(|s| s.contains_key(name));
-                let command = if p.exported && matches!(p.data, Data::Scalar(_)) {
-                    if local { "local" } else { "export" }
+                let command = if p.exported && local {
+                    "local"
+                } else if p.exported && matches!(p.data, Data::Scalar(_)) {
+                    "export"
                 } else if !local && !self.scopes.is_empty() {
                     "typeset -g"
                 } else {
