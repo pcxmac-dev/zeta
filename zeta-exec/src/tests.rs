@@ -15,6 +15,18 @@ fn literal_association_keys_keep_escaped_wildcards() {
 }
 
 #[test]
+fn posix_local_tagging_preserves_the_parent_and_the_nameref_placeholder() {
+    let (status, out, err) = eval(
+        r#"setopt posixbuiltins typesettounset; outer=value; f() { typeset -h +g -m '*'; unset -m '*'; typeset -t tag; typeset +; }; f; print $outer; typeset -n ptr; typeset -t ptr; typeset -p ptr"#,
+    );
+    assert_eq!(
+        (status.last, out.as_str()),
+        (0, "local tagged tag\nvalue\ntypeset -n ptr\n")
+    );
+    assert_eq!(err, "zsh:1: ptr: can't change type of a named reference\n");
+}
+
+#[test]
 fn ksh_filename_group_is_distinct_from_a_trailing_qualifier() {
     expect(
         "setopt kshglob; : >word; print @(word) @(word)(.)",
@@ -47,6 +59,15 @@ fn parameter_quoting_escapes_double_quotes_and_minimizes_single_quotes() {
         r#"v="isn't \$5"; print -r -- ${(qqq)v} ${(q-)v}"#,
         0,
         "\"isn't \\$5\" isn\\''t $5'\n",
+    );
+}
+
+#[test]
+fn exporting_a_tie_exports_only_the_scalar() {
+    expect(
+        "f() { local -xT LIST items; items=(a b); typeset -p LIST items; }; f",
+        0,
+        "local -xT LIST items=( a b )\ntypeset -aT LIST items=( a b )\n",
     );
 }
 

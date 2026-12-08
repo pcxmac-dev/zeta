@@ -69,6 +69,7 @@ pub(crate) struct Parameter {
     pub right_width: Option<(char, usize)>,
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
+    pub tagged: bool,
     pub hide_special: bool,
     // Set only on the binding supplied by zsh/parameter. A local declaration
     // with the same name starts with the ordinary parameter defaults.
@@ -242,9 +243,10 @@ impl Shell<'_> {
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
-        if let Some(editor) = &self.editor
-            && !self.variables.get(name).is_some_and(|p| p.hide_special)
-        {
+        if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
+            return Some(p.expanded_value());
+        }
+        if let Some(editor) = &self.editor {
             if let Some(p) = editor.parameter(name) {
                 return Some(p.data);
             }
@@ -499,6 +501,7 @@ impl Shell<'_> {
                     }
                     _ => return Err(Fault::error("invalid tied parameter type")),
                 };
+                other.unset = false;
                 if let Some(i) = hidden {
                     let saved = self.scopes[i].get_mut(peer).unwrap();
                     if other.exported
@@ -526,13 +529,26 @@ impl Shell<'_> {
                 return Err(Fault::error("NUL in exported parameter"));
             }
             self.environment.set(name, word::native(&bytes)?);
-        } else {
+        } else if !(cfg!(windows)
+            && param.tied_to.as_ref().is_some_and(|(peer, _)| {
+                peer.eq_ignore_ascii_case(name)
+                    && self
+                        .variables
+                        .get(peer)
+                        .is_some_and(|p| p.exported && !p.unset)
+            }))
+        {
+            // On Windows an array named "outer" shares an environment slot
+            // with the exported scalar "OUTER". Only its scalar owns the slot.
             self.environment.remove(name);
         }
         self.variables.insert(name.to_owned(), param);
         Ok(())
     }
     pub fn current(&self, name: &str) -> Parameter {
+        if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
+            return p.clone();
+        }
         let dynamic = match name {
             "options"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
@@ -1228,7 +1244,7 @@ impl Shell<'_> {
     }
 }
 
-fn declaration_word(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     if !bytes.is_empty()
         && bytes
             .iter()
@@ -1321,6 +1337,7 @@ impl Parameter {
                 "exported",
             ),
             (self.unique, "unique"),
+            (self.tagged, "tagged"),
             (self.tied_to.is_some(), "tied"),
             (self.reference_depth.is_some(), "nameref"),
         ] {
@@ -1350,11 +1367,14 @@ impl Parameter {
         if self.reference_depth.is_some() {
             flags.push('n');
         }
-        if self.readonly {
+        if self.readonly && command != "readonly" {
             flags.push('r');
         }
         if let Some(case) = self.case {
             flags.push(if case { 'u' } else { 'l' });
+        }
+        if self.tagged {
+            flags.push('t');
         }
         if self.unique {
             flags.push('U');

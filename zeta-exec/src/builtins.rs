@@ -384,11 +384,14 @@ impl Shell<'_> {
                 self.positional.clear();
             }
             let storage = params::path_scalar(name).unwrap_or(name);
-            if name == "options" && self.scopes.iter().any(|scope| scope.contains_key(name)) {
+            if (name == "options" || p.hide_special)
+                && self.scopes.iter().any(|scope| scope.contains_key(name))
+            {
                 self.variables.insert(
                     name.into(),
                     Parameter {
                         unset: true,
+                        hide_special: p.hide_special,
                         ..Default::default()
                     },
                 );
@@ -653,6 +656,7 @@ impl Shell<'_> {
         let mut precision = None;
         let mut width = 0;
         let mut keys = vec![];
+        let mut names_only = false;
         let mut tie_separator = None;
         for arg in args {
             match arg {
@@ -660,6 +664,7 @@ impl Shell<'_> {
                     if keys.is_empty() && (v.starts_with(b"-") || v.starts_with(b"+")) =>
                 {
                     let s = String::from_utf8_lossy(&v);
+                    names_only |= s == "+";
                     let end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
                     if end < s.len() {
                         let amount = s[end..]
@@ -673,7 +678,7 @@ impl Shell<'_> {
                         }
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfmhHUTnRZ-".contains(f) {
+                        if !"aAixrFgEulpfmhHUTtnRZ-".contains(f) {
                             return Err(Fault::error(format!("{kind}: bad option: {f}")));
                         }
                     }
@@ -750,6 +755,9 @@ impl Shell<'_> {
         }
         if keys.is_empty() {
             for (name, p) in &self.variables {
+                if p.unset && p.hide_special {
+                    continue;
+                }
                 if (!flags.contains('x') && kind != "export" || p.exported)
                     && (!flags.contains('r') && kind != "readonly" || p.readonly)
                     && (!flags.contains('n') || p.reference_depth.is_some())
@@ -758,6 +766,25 @@ impl Shell<'_> {
                         let mut out = platform::file(fds, 1)?;
                         out.write_all(&p.assignment_text(name, false, false))?;
                         writeln!(out)?;
+                        continue;
+                    }
+                    if flags.contains('p') {
+                        let mut out = platform::file(fds, 1)?;
+                        out.write_all(&p.declaration(name, precision == Some(1), kind, None))?;
+                        writeln!(out)?;
+                        continue;
+                    }
+                    if self.options.contains("posixbuiltins") && kind == "typeset" {
+                        let local = self.scopes.iter().any(|s| s.contains_key(name));
+                        let description = p.type_description(name, local);
+                        let mut out = platform::file(fds, 1)?;
+                        if names_only || p.unset || p.hide_value {
+                            writeln!(out, "{description}")?;
+                        } else {
+                            out.write_all(description.strip_suffix(name).unwrap_or("").as_bytes())?;
+                            out.write_all(&p.assignment_text(name, false, true))?;
+                            writeln!(out)?;
+                        }
                         continue;
                     }
                     writeln!(
@@ -791,6 +818,30 @@ impl Shell<'_> {
                 }
             }
             return Ok(0);
+        }
+        if flags.contains('m') {
+            let mut matched = std::collections::BTreeSet::new();
+            for (spec, value) in keys {
+                if value.is_some() {
+                    return Err(Fault::error("assignment with pattern declaration"));
+                }
+                let pattern = self.compile_pattern(spec.as_bytes())?;
+                matched.extend(
+                    self.parameter_names()
+                        .into_iter()
+                        .filter(|n| params::identifier(n) && pattern.matches(n.as_bytes()))
+                        .map(str::to_owned),
+                );
+            }
+            keys = matched
+                .into_iter()
+                .filter(|n| {
+                    params::path_scalar(n)
+                        .is_none_or(|upper| !self.environment.names().any(|v| v == upper))
+                })
+                .map(|n| (n, None))
+                .collect();
+            flags.retain(|c| c != 'm');
         }
         let tie = if flags.contains('T') {
             if keys.len() != 2 {
@@ -878,8 +929,35 @@ impl Shell<'_> {
                     ..Fault::error("use unset to remove tied variables")
                 });
             }
+            if p.reference_depth.is_some() && (flags == "t" || remove == "t") && value.is_none() {
+                if p.data.clone().scalar().is_empty() {
+                    status = self.report_at(
+                        Fault::error(format!("{name}: can't change type of a named reference")),
+                        fds,
+                        self.line,
+                    );
+                } else {
+                    self.with_reference(name, |sh, dest| {
+                        if !sh.variables.contains_key(dest) && sh.environment.get(dest).is_none() {
+                            let saved = sh.snapshot(dest);
+                            if let Some(scope) = sh.scopes.last_mut() {
+                                scope.entry(dest.to_owned()).or_insert(saved);
+                            }
+                        }
+                        let mut target = sh.current(dest);
+                        target.unset |=
+                            sh.options.contains("typesettounset") && sh.get(dest).is_none();
+                        target.tagged = flags == "t";
+                        sh.store_single(dest, target)
+                    })?;
+                }
+                continue;
+            }
             if flags.contains('n') {
-                if target != name || flags.chars().any(|c| !"nghHru".contains(c)) {
+                if target != name {
+                    return Err(Fault::error("reference variable cannot be an array"));
+                }
+                if flags.chars().any(|c| !"nghHru".contains(c)) {
                     return Err(Fault::error("invalid named reference"));
                 }
                 let depth = self.scopes.len();
@@ -917,6 +995,7 @@ impl Shell<'_> {
             }
             p.hide_special = (p.hide_special || flags.contains('h')) && !remove.contains('h');
             p.hide_value = (p.hide_value || flags.contains('H')) && !remove.contains('H');
+            p.tagged = (p.tagged || flags.contains('t')) && !remove.contains('t');
             p.unique = (p.unique || flags.contains('U')) && !remove.contains('U');
             if flags.contains('A') {
                 if !matches!(p.data, Data::Association(_)) {
@@ -957,7 +1036,7 @@ impl Shell<'_> {
                 p.case = Some(false);
             }
             if flags.contains('x') || kind == "export" {
-                p.exported = true;
+                p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
             }
             if remove.contains('x') {
                 p.exported = false;
