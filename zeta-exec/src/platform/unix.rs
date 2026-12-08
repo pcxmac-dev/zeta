@@ -1,4 +1,29 @@
 use super::*;
+
+#[cfg(target_os = "linux")]
+pub(super) fn with_creation_mask<T: Send>(
+    mask: u32,
+    operation: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    // umask belongs to the filesystem context shared by ordinary threads.
+    // Isolate just this open or spawn so parallel shells keep their own mask.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                // SAFETY: neither call takes pointers. Once unshare succeeds,
+                // changing this thread's mask cannot affect the embedding process.
+                unsafe {
+                    if libc::unshare(libc::CLONE_FS) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    libc::umask(mask as libc::mode_t);
+                }
+                operation()
+            })?
+            .join()
+            .expect("filesystem operation panicked")
+    })
+}
 use std::{
     ffi::CString,
     mem::MaybeUninit,
@@ -159,6 +184,18 @@ impl Drop for Attributes {
 }
 
 pub(super) fn spawn(
+    path: &Path,
+    name: &OsStr,
+    args: &[&OsStr],
+    cwd: &Path,
+    fds: &Descriptors,
+    environment: &Environment,
+    launch: Launch<'_>,
+) -> io::Result<Child> {
+    environment.with_creation_mask(|| spawn_child(path, name, args, cwd, fds, environment, launch))
+}
+
+fn spawn_child(
     path: &Path,
     name: &OsStr,
     args: &[&OsStr],

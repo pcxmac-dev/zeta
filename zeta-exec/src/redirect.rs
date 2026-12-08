@@ -191,12 +191,19 @@ impl Redirections {
                             _ => opts.write(true).truncate(true).create(true),
                         };
                         let path = word::file_path(&shell.cwd, word::native(&bytes)?);
-                        let file = if matches!(redir.operator, ">" | ">&" | "&>")
-                            && !shell.options.contains("clobber")
-                        {
-                            open_exclusive(&path, shell.options.contains("clobberempty"))
+                        let exclusive = matches!(redir.operator, ">" | ">&" | "&>")
+                            && !shell.options.contains("clobber");
+                        let allow_empty = shell.options.contains("clobberempty");
+                        let file = if redir.operator == "<" {
+                            opts.open(&path)
                         } else {
-                            opts.open(path)
+                            shell.environment.with_creation_mask(|| {
+                                if exclusive {
+                                    open_exclusive(&path, allow_empty)
+                                } else {
+                                    opts.open(&path)
+                                }
+                            })
                         };
                         Arc::new(file.map_err(|e| Fault::path(&name, e))?)
                     }

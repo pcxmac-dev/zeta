@@ -149,6 +149,62 @@ fn cumulative_declarations_preserve_raw_and_unset_values() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn umask_controls_new_files_and_stays_in_its_subshell() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir().unwrap();
+    let (status, out, err) = eval_at(
+        "umask 077; (umask 027; print inner > inner); print outer > outer; umask; umask 088 || umask",
+        dir.path(),
+    );
+    assert_eq!((status.last, out.as_str()), (0, "077\n077\n"));
+    assert!(err.contains("expected an octal mask"));
+    for (file, mode) in [("inner", 0o640), ("outer", 0o600)] {
+        assert_eq!(
+            dir.path().join(file).metadata().unwrap().mode() & 0o777,
+            mode
+        );
+    }
+}
+
+#[test]
+fn file_time_predicates_require_both_files_and_compare_timestamps() {
+    let dir = tempdir().unwrap();
+    for (name, sec) in [("earlier", 10), ("later", 20)] {
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(sec);
+        fs::File::create(dir.path().join(name))
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_accessed(timestamp)
+                    .set_modified(timestamp),
+            )
+            .unwrap();
+    }
+    let (status, _, err) = eval_at(
+        "[[ earlier -ot later && later -nt earlier && ! (missing -ot later) && ! -N later ]]",
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_conditions_follow_links_and_inspect_the_inode() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("ordinary");
+    fs::write(&file, []).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o5700)).unwrap();
+    symlink(&file, dir.path().join("link")).unwrap();
+    let (status, _, err) = eval_at(
+        "[[ link -ef ordinary && ! (link -ef missing) && -O link && -u link && -k link && ! -g link && ! -b link && ! -S link && ! -p link && -c /dev/null ]]",
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+}
+
+#[test]
 fn single_word_expansion_preserves_explicit_split_delimiters() {
     expect(
         r#"a='x::y:z'

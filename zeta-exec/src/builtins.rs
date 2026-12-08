@@ -56,6 +56,8 @@ pub(super) const BUILTINS: &[&str] = &[
     "emulate",
     "alias",
     "unalias",
+    #[cfg(target_os = "linux")]
+    "umask",
     "hash",
     "unhash",
 ];
@@ -874,6 +876,46 @@ impl Shell<'_> {
             (name, args)
         };
         Some((|| match name {
+            #[cfg(target_os = "linux")]
+            "umask" => {
+                match args {
+                    [] => {
+                        let mask = match self.environment.creation_mask {
+                            Some(mask) => mask,
+                            None => {
+                                let status = std::fs::read_to_string("/proc/thread-self/status")?;
+                                status
+                                    .lines()
+                                    .find_map(|line| {
+                                        u32::from_str_radix(line.strip_prefix("Umask:")?.trim(), 8)
+                                            .ok()
+                                    })
+                                    .ok_or_else(|| {
+                                        Fault::error("cannot read the inherited umask")
+                                    })?
+                            }
+                        };
+                        writeln!(
+                            platform::file(fds, 1)?,
+                            "{mask:0width$o}",
+                            width = if mask & 0o700 != 0 { 4 } else { 3 }
+                        )?;
+                    }
+                    [arg] => {
+                        let mask = std::str::from_utf8(arg)
+                            .ok()
+                            .filter(|s| {
+                                !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'7'))
+                            })
+                            .and_then(|s| u32::from_str_radix(s, 8).ok())
+                            .filter(|&n| n <= 0o777)
+                            .ok_or_else(|| Fault::error("umask: expected an octal mask"))?;
+                        self.environment.creation_mask = Some(mask);
+                    }
+                    _ => return Err(Fault::error("umask: too many arguments")),
+                }
+                Ok(0)
+            }
             "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
                 builtin: Some("zmodload"),
                 ..e
@@ -1672,6 +1714,29 @@ impl Shell<'_> {
                     b"-z" => v.is_empty(),
                     b"-e" | b"-a" => path.exists(),
                     b"-f" => path.is_file(),
+                    #[cfg(unix)]
+                    b"-b" | b"-c" | b"-p" | b"-S" => {
+                        use std::os::unix::fs::FileTypeExt;
+                        path.metadata().is_ok_and(|m| match op.as_slice() {
+                            b"-b" => m.file_type().is_block_device(),
+                            b"-c" => m.file_type().is_char_device(),
+                            b"-p" => m.file_type().is_fifo(),
+                            _ => m.file_type().is_socket(),
+                        })
+                    }
+                    b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => path
+                        .metadata()
+                        .and_then(|m| platform::file_access(&path, &m, true))
+                        .is_ok_and(|(uid, gid, mode)| match op.as_slice() {
+                            b"-g" => mode & 0o2000 != 0,
+                            b"-k" => mode & 0o1000 != 0,
+                            b"-u" => mode & 0o4000 != 0,
+                            b"-O" => uid == platform::identity("EUID"),
+                            _ => gid == platform::identity("EGID"),
+                        }),
+                    b"-N" => path.metadata().is_ok_and(
+                        |m| matches!((m.modified(), m.accessed()), (Ok(w), Ok(r)) if w > r),
+                    ),
                     b"-d" => path.is_dir(),
                     b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
                     b"-L" | b"-h" => path.is_symlink(),
@@ -1687,6 +1752,32 @@ impl Shell<'_> {
                     b"-v" => self.get(&text(v)).is_some(),
                     _ => return Err(Fault::error(format!("unknown condition: {}", text(op)))),
                 })
+            }
+            [a, op, b] if matches!(op.as_slice(), b"-nt" | b"-ot") => {
+                let modified = |value| -> Result<_> {
+                    Ok(self
+                        .cwd
+                        .join(word::native(value)?)
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok())
+                };
+                Ok(
+                    matches!((modified(a)?, modified(b)?), (Some(l), Some(r)) if if op == b"-nt" { l > r } else { l < r }),
+                )
+            }
+            #[cfg(unix)]
+            [a, op, b] if op == b"-ef" => {
+                use std::os::unix::fs::MetadataExt;
+                let identity = |value| -> Result<_> {
+                    Ok(self
+                        .cwd
+                        .join(word::native(value)?)
+                        .metadata()
+                        .ok()
+                        .map(|m| (m.dev(), m.ino())))
+                };
+                Ok(matches!((identity(a)?, identity(b)?), (Some(l), Some(r)) if l == r))
             }
             [a, op, b] if matches!(op.as_slice(), b"=" | b"==" | b"!=" | b"<" | b">") => {
                 Ok(match op.as_slice() {

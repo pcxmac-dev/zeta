@@ -144,6 +144,8 @@ pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 pub(crate) struct Environment {
     values: Arc<BTreeMap<OsString, OsString>>,
     #[cfg(target_os = "linux")]
+    pub creation_mask: Option<u32>,
+    #[cfg(target_os = "linux")]
     pub limits: BTreeMap<u32, [u64; 2]>,
     #[cfg(target_os = "linux")]
     pub limit_worker: Option<PathBuf>,
@@ -156,10 +158,22 @@ impl Environment {
         Self {
             values: Arc::new(env::vars_os().collect()),
             #[cfg(target_os = "linux")]
+            creation_mask: None,
+            #[cfg(target_os = "linux")]
             limits: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             limit_worker: None,
         }
+    }
+    pub fn with_creation_mask<T: Send>(
+        &self,
+        operation: impl FnOnce() -> io::Result<T> + Send,
+    ) -> io::Result<T> {
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = self.creation_mask {
+            return unix::with_creation_mask(mask, operation);
+        }
+        operation()
     }
     fn key(&self, name: &str) -> OsString {
         #[cfg(windows)]

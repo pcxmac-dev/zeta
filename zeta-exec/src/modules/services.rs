@@ -567,10 +567,10 @@ impl Shell<'_> {
             return Err(Fault::error(format!("read-only variable: {target}")));
         }
         let path = self.cwd.join(word::native(path)?);
-        let file = opts
-            .read(read || !write)
-            .write(write)
-            .open(&path)
+        opts.read(read || !write).write(write);
+        let file = self
+            .environment
+            .with_creation_mask(|| opts.open(&path))
             .map_err(|e| Fault {
                 code: 2,
                 ..Fault::path(&path.to_string_lossy(), e)
