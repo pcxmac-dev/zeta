@@ -182,6 +182,8 @@ impl FileOpen {
 #[derive(Clone, Default)]
 pub(crate) struct Environment {
     pub clear_for_exec: bool,
+    #[cfg(unix)]
+    pub replace_process: bool,
     values: Arc<BTreeMap<OsString, OsString>>,
     #[cfg(target_os = "linux")]
     pub ignore_interrupt: bool,
@@ -203,6 +205,8 @@ impl Environment {
     pub fn inherited() -> Self {
         Self {
             clear_for_exec: false,
+            #[cfg(unix)]
+            replace_process: false,
             values: Arc::new(env::vars_os().collect()),
             #[cfg(target_os = "linux")]
             ignore_interrupt: false,
@@ -380,6 +384,11 @@ pub(crate) fn spawn(
                 continue;
             }
             Ok(_) => {}
+        }
+        #[cfg(unix)]
+        if environment.replace_process && !executable(&candidate, environment) {
+            denied = Some(io::ErrorKind::PermissionDenied.into());
+            continue;
         }
         #[cfg(target_os = "linux")]
         if !environment.limits.is_empty() {

@@ -163,6 +163,7 @@ struct Runtime {
     traps: BTreeMap<String, Vec<u8>>,
     in_trap: bool,
     replaced: bool,
+    owns_process: bool,
     suppress_error: ErrorSuppression,
     error_handled: bool,
     jobs: jobs::Table,
@@ -296,6 +297,21 @@ pub enum CliInput {
     CommandWithProcessName,
 }
 
+/// Select process replacement only when the caller owns the entire process.
+pub struct CliInvocation {
+    pub input: CliInput,
+    pub owns_process: bool,
+}
+
+impl From<CliInput> for CliInvocation {
+    fn from(input: CliInput) -> Self {
+        Self {
+            input,
+            owns_process: false,
+        }
+    }
+}
+
 /// CLI startup shares the same state as the command or script it precedes.
 pub fn execute_cli(
     script: &Script<'_>,
@@ -323,8 +339,12 @@ pub fn execute_cli_input(
     args: &[std::ffi::OsString],
     rcs: bool,
     interactive: bool,
-    input: CliInput,
+    invocation: impl Into<CliInvocation>,
 ) -> io::Result<Status> {
+    let CliInvocation {
+        input,
+        owns_process,
+    } = invocation.into();
     let mut fds = platform::inherited()?;
     let (src, encoding) = source.source();
     let process_name = (input == CliInput::CommandWithProcessName)
@@ -352,6 +372,7 @@ pub fn execute_cli_input(
     }
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
+    shell.owns_process = owns_process;
     if interactive {
         shell.initialize_signals()?;
     }
@@ -479,6 +500,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         traps: Default::default(),
         in_trap: false,
         replaced: false,
+        owns_process: false,
         suppress_error: ErrorSuppression::None,
         error_handled: false,
         jobs: jobs::Table::default(),
@@ -572,6 +594,7 @@ impl<'a> Shell<'a> {
         child.defer_exit = false;
         child.pending_exit_status = None;
         child.host = None;
+        child.owns_process = false;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;
         child.loops = 0;
@@ -693,9 +716,13 @@ impl<'a> Shell<'a> {
                 return Err(Fault::error("invalid function definition"));
             };
             let mut io = Redirections::new(fds.clone(), Connected::new());
-            let result = io
-                .apply(&mut nested, &cmd.redirections)
-                .map(|()| nested.list(body, &io.fds));
+            let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
+                let owner = nested.owns_process;
+                nested.owns_process &= !io.has_relays();
+                let code = nested.list(body, &io.fds);
+                nested.owns_process = owner;
+                code
+            });
             io.finish()?;
             result
         } else {
@@ -1009,6 +1036,7 @@ impl<'a> Shell<'a> {
             self.line = line;
         }
         let mut temporary = HashMap::new();
+        let owner = self.owns_process;
         let result = (|| {
             let words = match &cmd.form {
                 Form::Simple(parts) => Some(
@@ -1052,6 +1080,7 @@ impl<'a> Shell<'a> {
                 }
                 return Ok(Stage::Finished(0));
             }
+            self.owns_process &= !io.has_relays();
             match words {
                 Some(prepared) => {
                     let replacing = prepared.exec.is_some();
@@ -1074,6 +1103,7 @@ impl<'a> Shell<'a> {
                 }
             }
         })();
+        self.owns_process = owner;
         self.restore(temporary);
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
@@ -1764,6 +1794,10 @@ impl<'a> Shell<'a> {
             .collect::<Result<Vec<_>>>()?;
         let mut environment = self.child_environment();
         environment.clear_for_exec = options.clear_env;
+        #[cfg(unix)]
+        {
+            environment.replace_process = options.replace && self.owns_process && !self.in_pipeline;
+        }
         if let Some(zero) = &options.argv0 {
             environment.set("ARGV0", word::native(zero)?);
         } else if options.login && environment.get("ARGV0").is_none() {

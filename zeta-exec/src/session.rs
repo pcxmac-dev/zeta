@@ -84,6 +84,10 @@ impl Shell<'_> {
     }
 }
 impl Interactive {
+    /// Allow an external exec to replace the standalone shell on Unix.
+    pub fn allow_process_replacement(&mut self) {
+        self.shell.owns_process = true;
+    }
     pub fn new(ignore_space: bool) -> io::Result<Self> {
         Self::start(ignore_space, true)
     }

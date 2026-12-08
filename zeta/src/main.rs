@@ -76,6 +76,7 @@ fn run(
             zeta_exec::Interactive::start(ignore_space, rcs)
         }
         .map_err(io_error)?;
+        session.allow_process_replacement();
         if !edit {
             session.disable_editor();
         }
@@ -191,14 +192,17 @@ fn run(
             positional,
             rcs,
             interactive,
-            if command && args.len() == 1 {
-                zeta_exec::CliInput::CommandWithProcessName
-            } else if command {
-                zeta_exec::CliInput::Command
-            } else if args.is_empty() {
-                zeta_exec::CliInput::Stdin
-            } else {
-                zeta_exec::CliInput::Script
+            zeta_exec::CliInvocation {
+                owns_process: true,
+                input: if command && args.len() == 1 {
+                    zeta_exec::CliInput::CommandWithProcessName
+                } else if command {
+                    zeta_exec::CliInput::Command
+                } else if args.is_empty() {
+                    zeta_exec::CliInput::Stdin
+                } else {
+                    zeta_exec::CliInput::Script
+                },
             },
         )
         .map_err(io_error)?

@@ -213,6 +213,18 @@ pub(super) fn spawn(
 ) -> io::Result<Child> {
     #[cfg(target_os = "linux")]
     {
+        if environment.replace_process {
+            return spawn_child(
+                path,
+                name,
+                args,
+                cwd,
+                fds,
+                environment,
+                launch,
+                environment.creation_mask,
+            );
+        }
         environment.with_creation_mask(|fallback| {
             spawn_child(path, name, args, cwd, fds, environment, launch, fallback)
         })
@@ -248,6 +260,7 @@ fn spawn_child(
     let ignore_interrupt = environment.ignore_interrupt;
     #[cfg(not(target_os = "linux"))]
     let ignore_interrupt = false;
+    let replace_process = environment.replace_process;
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
         .entries()
@@ -284,6 +297,45 @@ fn spawn_child(
                 .map(|file| duplicate(file.as_raw_fd(), min))
                 .transpose()?,
         ));
+    }
+    if replace_process {
+        // All source descriptors are owned CLOEXEC duplicates above every target.
+        // After the first remap the interpreter's File objects may alias a
+        // target number. Only execve or _exit may follow that point.
+        unsafe {
+            if libc::chdir(cwd.as_ptr()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(mask) = _fallback_mask {
+                libc::umask(mask as libc::mode_t);
+            }
+            for sig in CHILD_DEFAULT_SIGNALS {
+                let disposition = if sig == libc::SIGINT && ignore_interrupt {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                libc::signal(sig, disposition);
+            }
+            for (fd, copy) in &sources {
+                if let Some(copy) = copy {
+                    if libc::dup2(copy.as_raw_fd(), *fd) < 0 {
+                        libc::_exit(126);
+                    }
+                } else {
+                    libc::close(*fd);
+                }
+            }
+            libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
+            let error = io::Error::last_os_error();
+            let message = format!("{}: {}\n", path.to_string_lossy(), error);
+            libc::write(2, message.as_ptr().cast(), message.len());
+            libc::_exit(if error.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
+        }
     }
     #[cfg(target_os = "linux")]
     if _fallback_mask.is_some() || ignore_interrupt && !interrupt_is_ignored()? {

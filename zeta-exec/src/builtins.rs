@@ -84,6 +84,8 @@ enum Operand<T = Vec<u8>> {
 pub(super) struct ExecOptions {
     pub argv0: Option<Vec<u8>>,
     pub clear_env: bool,
+    #[cfg(unix)]
+    pub replace: bool,
     pub login: bool,
 }
 
@@ -91,7 +93,11 @@ impl ExecOptions {
     fn parse(
         words: &mut std::iter::Peekable<impl Iterator<Item = expansion::Field>>,
     ) -> Result<Self> {
-        let mut options = Self::default();
+        let mut options = Self {
+            #[cfg(unix)]
+            replace: true,
+            ..Default::default()
+        };
         while words
             .peek()
             .is_some_and(|w| w.bytes.starts_with(b"-") && w.bytes.len() > 1)

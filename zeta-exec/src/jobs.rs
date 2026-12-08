@@ -339,6 +339,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
+    shell.owns_process = pipeline_result.is_none();
     shell.pipeline_result = pipeline_result;
     shell.invocation_name = invocation.into();
     shell.argzero = argzero.into();
