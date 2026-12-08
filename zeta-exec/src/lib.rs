@@ -1244,6 +1244,9 @@ impl<'a> Shell<'a> {
             Form::Test(cond) => Ok(i32::from(!self.condition(cond, fds)?)),
             Form::Always { body, cleanup } => {
                 let code = self.list(body, fds);
+                if self.jump == Some(Jump::Exit) {
+                    return Ok(code);
+                }
                 let jump = self.jump.take();
                 self.list(cleanup, fds);
                 if self.jump.is_none() {

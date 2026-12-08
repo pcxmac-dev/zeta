@@ -287,6 +287,11 @@ fn badpattern_controls_malformed_filename_patterns() {
 #[test]
 fn cdablevars_uses_an_absolute_named_prefix_after_directory_lookup() {
     expect(
+        "setopt cdablevars; named=$PWD; f() { local named=$PWD/sub; cd named 2>/dev/null || print local; }; f; cd named && print global",
+        0,
+        "local\nglobal\n",
+    );
+    expect(
         r#"top=$PWD; here=$PWD; rel=sub; setopt cdablevars; cd rel 2>/dev/null && exit 8
               cd here/sub; [[ $PWD == $top/sub ]] || exit 9; cd ..; unsetopt cdablevars
               cd here/sub 2>/dev/null || print disabled"#,
@@ -401,6 +406,36 @@ fn declarations_identify_bindings_outside_the_current_scope() {
         "f() { local -ax e=(1 2); typeset -p e; }; f",
         0,
         "local -ax e=( 1 2 )\n",
+    );
+}
+
+#[test]
+fn invalid_test_patterns_and_set_options_end_the_current_script() {
+    for (command, code, diagnostic) in [
+        (
+            "unsetopt badpattern; [[ a = [a ]] || print unreachable",
+            2,
+            "bad pattern: [a",
+        ),
+        ("set -o bogus", 1, "set:1: no such option: bogus"),
+    ] {
+        let (status, out, err) = eval(&format!("{command}; print after"));
+        assert_eq!((status.last, out.as_str()), (code, ""));
+        assert!(err.contains(diagnostic), "{err}");
+    }
+}
+
+#[test]
+fn top_level_errreturn_exits_before_always_cleanup() {
+    expect(
+        "setopt errreturn; f() { false; }; { f } always { print unreachable; }; print after",
+        1,
+        "",
+    );
+    expect(
+        "f() { { return 3 } always { print cleanup; }; }; f; print $?",
+        0,
+        "cleanup\n3\n",
     );
 }
 

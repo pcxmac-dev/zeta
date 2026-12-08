@@ -1381,7 +1381,15 @@ impl Shell<'_> {
     }
     pub(super) fn named_directory(&mut self, name: &[u8]) -> Option<Vec<u8>> {
         self.named_dirs.get(name).cloned().or_else(|| {
-            match self.get(&String::from_utf8_lossy(name)) {
+            let key = String::from_utf8_lossy(name);
+            if self
+                .scopes
+                .iter()
+                .any(|scope| scope.contains_key(key.as_ref()))
+            {
+                return platform::user_home(name);
+            }
+            match self.get(&key) {
                 Some(Data::Scalar(path))
                     if path.starts_with(b"/")
                         || word::native(&path)
@@ -1643,7 +1651,11 @@ impl Shell<'_> {
                 error.builtin = Some(match cmd {
                     "setopt" => "setopt",
                     "unsetopt" => "unsetopt",
-                    _ => return Err(error),
+                    _ => {
+                        self.abort_expansion();
+                        error.builtin = Some("set");
+                        return Err(error);
+                    }
                 });
                 status = self.report_at(error, fds, self.line);
             }
@@ -1714,7 +1726,12 @@ impl Shell<'_> {
                 let left = self.scalar(left, fds)?;
                 if matches!(*operator, "=" | "==" | "!=") {
                     let source = self.pattern_argument(right, fds)?;
-                    let hit = self.match_pattern(&self.compile_pattern(&source)?, &left, fds)?;
+                    let pattern = self.compile_pattern(&source).map_err(|mut error| {
+                        self.abort_expansion();
+                        error.code = 2;
+                        error
+                    })?;
+                    let hit = self.match_pattern(&pattern, &left, fds)?;
                     Ok(hit != (*operator == "!="))
                 } else {
                     let value = self.scalar(right, fds)?;
