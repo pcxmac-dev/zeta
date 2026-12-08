@@ -99,6 +99,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "autonamedirs",
     "autopushd",
     "banghist",
+    "badpattern",
     "bareglobqual",
     "bashautolist",
     "bashrematch",
@@ -106,6 +107,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "braceccl",
     "bsdecho",
     "cbases",
+    "cdablevars",
     "cdsilent",
     "checkjobs",
     "checkrunningjobs",
@@ -1390,7 +1392,13 @@ impl Shell<'_> {
     pub(super) fn named_directory(&mut self, name: &[u8]) -> Option<Vec<u8>> {
         self.named_dirs.get(name).cloned().or_else(|| {
             match self.get(&String::from_utf8_lossy(name)) {
-                Some(Data::Scalar(path)) if path.starts_with(b"/") => Some(path),
+                Some(Data::Scalar(path))
+                    if path.starts_with(b"/")
+                        || word::native(&path)
+                            .is_ok_and(|p| std::path::Path::new(p).is_absolute()) =>
+                {
+                    Some(path)
+                }
                 _ => platform::user_home(name),
             }
         })

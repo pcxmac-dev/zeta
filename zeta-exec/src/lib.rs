@@ -491,6 +491,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "glob",
             "nomatch",
             "bareglobqual",
+            "badpattern",
             "hup",
             "checkjobs",
             "checkrunningjobs",
@@ -1569,14 +1570,14 @@ impl<'a> Shell<'a> {
         }
         let mut failure = None;
         let mut selected = None;
+        let resolve = if physical {
+            platform::physical_directory
+        } else {
+            platform::directory
+        };
         for dir in search {
             let candidate = self.cwd.join(&dir).join(&dest);
-            let result = if physical {
-                platform::physical_directory(&candidate)
-            } else {
-                platform::directory(&candidate)
-            };
-            match result {
+            match resolve(&candidate) {
                 Ok(path) => {
                     selected = Some((
                         path,
@@ -1589,6 +1590,17 @@ impl<'a> Shell<'a> {
                         failure = Some(e);
                     }
                 }
+            }
+        }
+        let mut parts = dest.components();
+        if selected.is_none()
+            && self.options.contains("cdablevars")
+            && let Some(std::path::Component::Normal(name)) = parts.next()
+            && let Some(bytes) = self.named_directory(name.as_encoded_bytes())
+        {
+            let path = self.cwd.join(word::native(&bytes)?).join(parts.as_path());
+            if let Ok(path) = resolve(&path) {
+                selected = Some((path, self.options.contains("interactive")));
             }
         }
         let (path, searched) = selected.ok_or_else(|| {

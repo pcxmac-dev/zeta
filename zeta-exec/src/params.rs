@@ -450,7 +450,12 @@ impl Shell<'_> {
     }
     pub(super) fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
         if param.exported && !param.unset && matches!(param.data, Data::Scalar(_)) {
-            let bytes = param.data.clone().scalar();
+            let mut bytes = param.data.clone().scalar();
+            match param.case {
+                Some(true) => bytes.make_ascii_uppercase(),
+                Some(false) => bytes.make_ascii_lowercase(),
+                None => {}
+            }
             if bytes.contains(&0) {
                 return Err(Fault::error("NUL in exported parameter"));
             }

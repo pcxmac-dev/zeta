@@ -229,6 +229,7 @@ fn quoted_array_intersection_joins_unless_at_requests_elements() {
         0,
         "[a b] [] []\na b\n",
     );
+    expect("a=(one two); b=(one two); (( ${#a:|b} == 0 ))", 0, "");
 }
 
 #[test]
@@ -255,6 +256,29 @@ fn argument_count_can_be_measured_or_trimmed() {
         "set a b c; print ${##} ${##2}; print \"[${##3}]\"",
         0,
         "1 3\n[]\n",
+    );
+}
+
+#[test]
+fn badpattern_controls_malformed_filename_patterns() {
+    let (status, out, err) = eval("unsetopt badpattern; print dir/[a; setopt badpattern; print [b");
+    assert_eq!((status.last, out.as_str()), (1, "dir/[a\n"));
+    assert_eq!(err, "zsh:1: bad pattern: [b\n");
+    expect(
+        "emulate sh; [[ ! -o badpattern ]] || exit 3; emulate zsh; [[ -o badpattern ]]",
+        0,
+        "",
+    );
+}
+
+#[test]
+fn cdablevars_uses_an_absolute_named_prefix_after_directory_lookup() {
+    expect(
+        r#"top=$PWD; here=$PWD; rel=sub; setopt cdablevars; cd rel 2>/dev/null && exit 8
+              cd here/sub; [[ $PWD == $top/sub ]] || exit 9; cd ..; unsetopt cdablevars
+              cd here/sub 2>/dev/null || print disabled"#,
+        0,
+        "disabled\n",
     );
 }
 

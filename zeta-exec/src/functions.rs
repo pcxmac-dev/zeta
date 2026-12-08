@@ -517,6 +517,7 @@ impl Shell<'_> {
             "glob",
             "nomatch",
             "bareglobqual",
+            "badpattern",
             "shwordsplit",
             "ksharrays",
             "kshautoload",
@@ -529,7 +530,7 @@ impl Shell<'_> {
             let enable = match opt {
                 "glob" => true,
                 "functionargzero" | "multios" | "bareglobqual" => mode == "zsh",
-                "promptpercent" | "nomatch" => matches!(mode, "zsh" | "csh"),
+                "promptpercent" | "nomatch" | "badpattern" => matches!(mode, "zsh" | "csh"),
                 "typesetsilent" | "promptsubst" | "shwordsplit" | "ksharrays" | "ignorebraces"
                 | "posixstrings" => {
                     matches!(mode, "sh" | "ksh")

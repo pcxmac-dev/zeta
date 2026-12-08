@@ -988,6 +988,7 @@ impl Shell<'_> {
         if expr.starts_with(char::is_whitespace) || expr.starts_with(['|', '{']) {
             return self.nofork(expr, quoted, mode, fds);
         }
+        let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
         let mut flags = String::new();
         let mut join = None;
@@ -1255,7 +1256,7 @@ impl Shell<'_> {
             let values = self.get(n).map(Data::fields).unwrap_or_default();
             let fields = if !set {
                 vec![]
-            } else if quoted && !separate {
+            } else if explicitly_quoted && !separate && !length {
                 vec![data.scalar()]
             } else {
                 data.fields()

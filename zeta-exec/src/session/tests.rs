@@ -37,6 +37,21 @@ fn interactive_expansion_errors_return_to_the_next_input() {
 }
 
 #[test]
+fn exported_case_attributes_preserve_an_unpadded_environment_value() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    submit(
+        &mut s,
+        "typeset -R6 -ux fruit=pear; typeset -p fruit; print \"[$fruit]\"",
+    );
+    assert_eq!(
+        s.shell.environment.get("fruit"),
+        Some(std::ffi::OsStr::new("PEAR"))
+    );
+    assert_eq!(stream(&s, 1), "export -R6 -u fruit=pear\n[  PEAR]\n");
+}
+
+#[test]
 fn editor_can_recall_print_continue_and_accept() {
     let d = tempdir().unwrap();
     let mut s = session(d.path());

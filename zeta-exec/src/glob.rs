@@ -345,6 +345,19 @@ enum Segment {
     Recursive(bool),
 }
 
+enum ScanError {
+    Pattern(Fault),
+    Other(Fault),
+}
+
+type GlobMatch = (Vec<u8>, Option<SystemTime>);
+
+impl From<Fault> for ScanError {
+    fn from(error: Fault) -> Self {
+        Self::Other(error)
+    }
+}
+
 #[derive(Clone)]
 struct Cursor {
     path: PathBuf,
@@ -404,7 +417,14 @@ impl Shell<'_> {
             Qualifiers::default()
         };
         q.dots |= self.options.contains("globdots");
-        let mut matches = self.scan(source, &q, ext)?;
+        let mut matches = match self.scan(source, &q, ext) {
+            Ok(matches) => matches,
+            Err(ScanError::Pattern(_)) if !self.options.contains("badpattern") => {
+                out.push(bytes);
+                return Ok(());
+            }
+            Err(ScanError::Pattern(e) | ScanError::Other(e)) => return Err(e),
+        };
         matches.sort_by(|a, b| {
             if q.by_time {
                 b.1.cmp(&a.1).then(a.0.cmp(&b.0))
@@ -447,7 +467,7 @@ impl Shell<'_> {
         source: &[u8],
         q: &Qualifiers,
         ext: bool,
-    ) -> Result<Vec<(Vec<u8>, Option<SystemTime>)>> {
+    ) -> std::result::Result<Vec<GlobMatch>, ScanError> {
         let sections = exclusions(source, ext);
         let mut source = sections[0];
         let mut flags = Flags::filename();
@@ -457,7 +477,9 @@ impl Shell<'_> {
             && let Some(end) = source.windows(2).position(|s| s == b")/")
             && !source[..end].contains(&b')')
         {
-            flags = Pattern::compile(&source[..=end], true, flags)?.flags;
+            flags = Pattern::compile(&source[..=end], true, flags)
+                .map_err(ScanError::Pattern)?
+                .flags;
             source = &source[end + 1..];
         }
         let mut prefix = vec![];
@@ -482,7 +504,7 @@ impl Shell<'_> {
             let segment = if (i + 1 < parts.len() || trailing) && matches!(*part, b"**" | b"***") {
                 Segment::Recursive(*part == b"***")
             } else if magic(part, ext) || flags.scan_literals() {
-                let pat = Pattern::compile(part, ext, flags)?;
+                let pat = Pattern::compile(part, ext, flags).map_err(ScanError::Pattern)?;
                 flags = pat.flags;
                 Segment::Wild(pat)
             } else {
@@ -493,7 +515,8 @@ impl Shell<'_> {
         let except = sections[1..]
             .iter()
             .map(|s| Pattern::compile(s, ext, flags.exclusion()))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .map_err(ScanError::Pattern)?;
         let mut todo = vec![Cursor {
             path,
             name: prefix,
