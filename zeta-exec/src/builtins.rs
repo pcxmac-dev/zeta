@@ -902,14 +902,20 @@ impl Shell<'_> {
                 };
                 let native = word::native(file)?;
                 let direct = word::file_path(&self.cwd, native);
-                let path = if std::path::Path::new(native).has_root() || direct.is_file() {
+                let path = if std::path::Path::new(native).file_name() != Some(native)
+                    || name == "source" && direct.is_file()
+                {
                     direct
                 } else {
-                    let path = self.environment.get("PATH").unwrap_or_default();
-                    env::split_paths(path)
+                    self.environment
+                        .get("PATH")
+                        .into_iter()
+                        .flat_map(env::split_paths)
                         .map(|p| self.cwd.join(p).join(native))
                         .find(|p| p.is_file())
-                        .unwrap_or(direct)
+                        .ok_or_else(|| {
+                            Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
+                        })?
                 };
                 let code = zeta_lex::read_script(&path)
                     .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;

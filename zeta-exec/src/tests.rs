@@ -32,6 +32,29 @@ fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn dot_searches_path_and_source_prefers_the_working_directory() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("marker"), "project=yes").unwrap();
+    fs::write(dir.path().join("lib/marker"), "library=yes").unwrap();
+    for (command, expected) in [
+        (". marker", "/yes"),
+        ("source marker", "yes/"),
+        (". ./marker", "yes/"),
+    ] {
+        let (_, out, err) = eval_at(
+            &format!("path=(lib); {command}; print $project/$library"),
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out.trim_end(), expected);
+    }
+    let (_, out, err) = eval_at("path=(missing); . marker; print x$project", dir.path());
+    assert!(!err.is_empty());
+    assert_eq!(out, "x\n");
+}
+
+#[test]
 fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
     let dir = tempdir().unwrap();
     fs::write(
