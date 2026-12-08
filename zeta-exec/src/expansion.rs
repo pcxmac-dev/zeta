@@ -1365,6 +1365,9 @@ impl Shell<'_> {
                     } else {
                         String::from_utf8_lossy(&bytes)
                     };
+                    if !self.options.contains("interactive") {
+                        self.jump = Some(Jump::Exit);
+                    }
                     return Err(Fault::error(format!("{name}: {message}")));
                 }
                 data = data_to_assign;

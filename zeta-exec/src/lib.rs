@@ -60,6 +60,7 @@ pub struct Status {
 enum Jump {
     Exit,
     DeferredExit(i32),
+    ExpansionExit,
     EndEval,
     EndInput,
     Return,
@@ -67,6 +68,11 @@ enum Jump {
     Break(usize),
     Continue(usize),
     Unsupported,
+}
+impl Jump {
+    fn is_expansion_error(self) -> bool {
+        matches!(self, Self::ExpansionExit | Self::EndEval | Self::EndInput)
+    }
 }
 enum Stage {
     Finished(i32),
@@ -430,7 +436,7 @@ fn run(
         name,
         state,
     };
-    if shell.jump != Some(Jump::Exit) {
+    if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
         shell.list(&script.list, &fds);
         shell.update_descriptors(revision, &mut fds);
@@ -680,7 +686,7 @@ impl<'a> Shell<'a> {
     fn startup(&mut self, fds: &mut Descriptors) -> io::Result<()> {
         for file in [".zshenv", ".zshrc"] {
             if self.options.contains("norcs")
-                || self.jump == Some(Jump::Exit)
+                || matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit))
                 || file == ".zshrc" && !self.options.contains("interactive")
             {
                 break;
@@ -711,7 +717,7 @@ impl<'a> Shell<'a> {
                 self.report(f, fds, None);
             }
             self.update_descriptors(revision, fds);
-            if self.jump != Some(Jump::Exit) {
+            if !matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
                 self.jump = None;
             }
         }
@@ -1032,6 +1038,7 @@ impl<'a> Shell<'a> {
                         && !self.in_trap
                         && !self.error_handled
                         && (self.jump.is_none()
+                            || self.jump.is_some_and(Jump::is_expansion_error)
                             || self.jump == Some(Jump::Return) && self.options.contains("errexit"))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
@@ -1169,7 +1176,7 @@ impl<'a> Shell<'a> {
         } else if self.in_eval {
             Jump::EndEval
         } else {
-            Jump::Exit
+            Jump::ExpansionExit
         });
     }
 
@@ -1212,7 +1219,7 @@ impl<'a> Shell<'a> {
                 Form::Simple(parts) => Some(
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
-                            if !e.fatal {
+                            if !e.fatal && self.jump.is_none() {
                                 self.abort_expansion();
                             }
                         })?,
@@ -1226,6 +1233,7 @@ impl<'a> Shell<'a> {
                         | Jump::DeferredExit(_)
                         | Jump::ErrReturn { .. }
                         | Jump::EndEval
+                        | Jump::ExpansionExit
                         | Jump::EndInput
                         | Jump::Unsupported
                 )
@@ -1546,7 +1554,17 @@ impl<'a> Shell<'a> {
                 if self.jump == Some(Jump::Exit) {
                     return Ok(code);
                 }
-                let jump = self.jump.take();
+                let mut jump = self.jump.take();
+                let error = jump.is_some_and(Jump::is_expansion_error);
+                let saved_error = self.snapshot("TRY_BLOCK_ERROR");
+                self.variables.insert(
+                    "TRY_BLOCK_ERROR".into(),
+                    Parameter {
+                        data: Data::Scalar(if error { b"1" } else { b"0" }.to_vec()),
+                        number: params::Numeric::Integer(10),
+                        ..Default::default()
+                    },
+                );
                 let outer_pending = self.cleanup_status;
                 if let Some(Jump::DeferredExit(status)) = jump {
                     self.cleanup_status = Some(CleanupStatus::Exit(status));
@@ -1555,6 +1573,14 @@ impl<'a> Shell<'a> {
                 }
                 let cleanup_status = self.list(cleanup, fds);
                 self.cleanup_status = outer_pending;
+                if error
+                    && self
+                        .get("TRY_BLOCK_ERROR")
+                        .is_none_or(|value| value.scalar() == b"0")
+                {
+                    jump = None;
+                }
+                self.restore(HashMap::from([("TRY_BLOCK_ERROR".into(), saved_error)]));
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }
@@ -1712,6 +1738,8 @@ impl<'a> Shell<'a> {
         if self.calls >= limit.unwrap_or(500).min(500) {
             if self.math_calls != 0 {
                 self.last_math = arithmetic::Number::Int(0);
+            } else {
+                self.abort_expansion();
             }
             return Err(Fault::error("maximum nested function level reached"));
         }

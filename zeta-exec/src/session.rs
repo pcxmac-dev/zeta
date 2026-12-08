@@ -257,7 +257,7 @@ impl Interactive {
         &self.shell.history
     }
     pub fn exited(&self) -> bool {
-        self.shell.jump == Some(Jump::Exit)
+        matches!(self.shell.jump, Some(Jump::Exit | Jump::ExpansionExit))
     }
     pub fn disable_editor(&mut self) {
         self.shell.options.remove("zle");
@@ -401,7 +401,7 @@ impl Interactive {
             &self.fds,
         );
         sh.update_descriptors(revision, &mut self.fds);
-        if sh.jump == Some(Jump::Exit) {
+        if matches!(sh.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             return Ok(InputResult::Exit);
         }
         let mut nested = Shell {
@@ -421,7 +421,7 @@ impl Interactive {
         sh.update_descriptors(revision, &mut self.fds);
         sh.history_settings()
             .map_err(|e| io::Error::other(e.message))?;
-        if sh.jump == Some(Jump::Exit) {
+        if matches!(sh.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             return Ok(InputResult::Exit);
         }
         sh.jump = None;

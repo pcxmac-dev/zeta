@@ -214,7 +214,7 @@ impl Shell<'_> {
                 .position(|&s| s == sig)
                 .unwrap_or(if sig == "ZERR" { 32 } else { 33 });
             let r = self.call_function(&func, &[n.to_string().into_bytes()], fds);
-            if matches!(r,Ok(n) if n!=0) && sig != "EXIT" {
+            if matches!(r,Ok(n) if n!=0) && sig != "EXIT" && self.jump.is_none() {
                 self.jump = Some(Jump::Return);
             }
             r
@@ -222,7 +222,7 @@ impl Shell<'_> {
         self.eval_context.pop();
         self.in_trap = false;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
-        if self.jump.is_none() {
+        if self.jump.is_none() || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error) {
             self.last = status;
             self.pipeline = pipeline;
             self.jump = jump;

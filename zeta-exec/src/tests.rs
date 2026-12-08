@@ -6,6 +6,64 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn always_can_clear_an_expansion_error_without_changing_its_status() {
+    for (cleanup, result, output) in [
+        (":", 1, "1\n"),
+        ("(( TRY_BLOCK_ERROR = 0 ))", 0, "1\ncontinued:1\n"),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "{{ print ${{*bad substitution*}}; print lost; }} always {{ print $TRY_BLOCK_ERROR; {cleanup}; }}; print continued:$?"
+        ));
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (result, output, "zsh:1: bad substitution\n")
+        );
+    }
+    expect(
+        "TRY_BLOCK_ERROR=7; { false; } always { print $TRY_BLOCK_ERROR; }; print $TRY_BLOCK_ERROR",
+        0,
+        "0\n7\n",
+    );
+}
+
+#[test]
+fn an_expansion_error_in_zerr_preserves_the_original_control_flow() {
+    for trap in [
+        "trap 'print handled; : $missing; print lost' ZERR",
+        "TRAPZERR() { print handled; : $missing; print lost; }",
+    ] {
+        for (command, code, output, errors) in [
+            ("false", 0, "handled\nsurvived\n", 1),
+            (": $missing", 1, "handled\n", 2),
+        ] {
+            let (status, out, err) = eval(&format!("set -u; {trap}; {command}; print survived"));
+            assert_eq!((status.last, out.as_str()), (code, output), "{err}");
+            assert_eq!(err.matches("missing: parameter not set").count(), errors);
+        }
+    }
+}
+
+#[test]
+fn explicit_parameter_error_exits_even_from_eval() {
+    let (status, out, err) = eval("eval ': ${missing:?required}'; print lost");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (1, "", "(eval):1: missing: required\n")
+    );
+}
+
+#[test]
+fn funcnest_ends_noninteractive_input_after_the_diagnostic() {
+    let (status, out, err) =
+        eval("FUNCNEST=3; again() { print call; again; print lost; }; again; print lost");
+    assert_eq!((status.last, out.as_str()), (1, "call\ncall\ncall\n"));
+    assert_eq!(
+        err.matches("maximum nested function level reached").count(),
+        1
+    );
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",
@@ -30,7 +88,10 @@ fn tied_declaration_arity_and_local_subscript_errors_name_the_builtin() {
         "typeset -T x y : extra\ntypeset -T only\nf() { local items[2]=a; print $?; local -a items; typeset items[2]=b; print $items[2]; }; f",
     );
     assert_eq!(out, "1\nb\n");
-    assert_eq!(err, "zsh:typeset:1: too many arguments for -T\nzsh:typeset:2: -T requires names of scalar and array\nf:local: items[2]: can't create local array elements\n");
+    assert_eq!(
+        err,
+        "zsh:typeset:1: too many arguments for -T\nzsh:typeset:2: -T requires names of scalar and array\nf:local: items[2]: can't create local array elements\n"
+    );
 }
 
 #[test]
