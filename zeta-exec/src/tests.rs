@@ -108,10 +108,20 @@ fn eval_lineno_uses_call_site_for_every_line_when_unset() {
 
 #[test]
 fn closed_standard_output_warns_and_preserves_print_status() {
+    expect("print silence >&-; print $?", 0, "0\n");
     let (status, out, err) = eval("(exec >&-\nprint message); print $?");
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
         (0, "0\n", "zsh:2: write error: bad file descriptor\n")
+    );
+}
+
+#[test]
+fn anonymous_function_supplies_argzero_to_nested_calls() {
+    expect(
+        "f() { print $0 }; () { unsetopt functionargzero; f; setopt functionargzero; f; }; print $0",
+        0,
+        "(anon)\nf\nzsh\n",
     );
 }
 

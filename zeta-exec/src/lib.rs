@@ -1747,10 +1747,8 @@ impl<'a> Shell<'a> {
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, args.to_vec());
         let zero = self.argzero.clone();
-        if let Some(name) = name
-            && self.options.contains("functionargzero")
-        {
-            self.argzero = name.into();
+        if self.options.contains("functionargzero") {
+            self.argzero = name.unwrap_or(b"(anon)").into();
         }
         self.scopes.push(HashMap::new());
         let opts = self.options.clone();
