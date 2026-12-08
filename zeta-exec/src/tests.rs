@@ -218,6 +218,35 @@ fn declarations_identify_bindings_outside_the_current_scope() {
 }
 
 #[test]
+fn errreturn_rechecks_failed_functions_in_each_caller() {
+    for caller in [
+        "f",
+        "g() { f; print in-g; }; g",
+        "y=${ f; print reached }",
+        "y=${| f; REPLY=reached }",
+        "y=${ f }",
+        "y=$(f; print reached)",
+        "h() { y=${ f; print reached }; print in-h; }; h",
+    ] {
+        expect(
+            &format!("setopt errreturn; f() {{ false; print in-f; }}; {caller}; print after"),
+            1,
+            "",
+        );
+    }
+    expect(
+        "f() { setopt localoptions errreturn; false; print in-f; }; f; print after $?",
+        0,
+        "after 1\n",
+    );
+    expect(
+        "setopt errreturn; f() { false; }; f || print caught",
+        0,
+        "caught\n",
+    );
+}
+
+#[test]
 fn errreturn_leaves_current_shell_substitutions_and_their_callers() {
     for subst in ["${ false; print inner }", "${| false; REPLY=inner }"] {
         expect(&format!("setopt errreturn; y={subst}; print after"), 1, "");

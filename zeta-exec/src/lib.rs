@@ -1360,7 +1360,7 @@ impl<'a> Shell<'a> {
         if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn)) {
             // The caller evaluates the function's nonzero status in its own
             // ERR_RETURN context after local options have been restored.
-            if self.jump == Some(Jump::ErrReturn) && self.substitution_status.is_some() {
+            if self.jump == Some(Jump::ErrReturn) {
                 self.error_handled = false;
             }
             self.jump = None;
