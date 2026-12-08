@@ -67,6 +67,7 @@ enum Node {
     Exclude(Box<Node>, Vec<Node>),
     Not(Box<Node>),
     Repeat(Box<Node>, bool),
+    Counted(Box<Node>, u64, Option<u64>),
     Group(Box<Node>, Option<usize>),
 }
 
@@ -199,6 +200,21 @@ impl Parser {
             };
             if self.extended && self.eat('#') {
                 node = Node::Repeat(Box::new(node), self.eat('#'));
+            } else if self.extended && self.chars[self.at..].starts_with(&['(', '#', 'c']) {
+                self.at += 3;
+                let min = self.decimal();
+                let max = if self.eat(',') {
+                    self.decimal()
+                } else {
+                    Some(min?)
+                };
+                if min.is_none() && max.is_none()
+                    || max.is_some_and(|n| n < min.unwrap_or(0))
+                    || !self.eat(')')
+                {
+                    return None;
+                }
+                node = Node::Counted(Box::new(node), min.unwrap_or(0), max);
             }
             seq.push(node);
         }
@@ -451,6 +467,46 @@ impl Node {
                         }
                     }
                     i += 1;
+                }
+                out.sort_by_key(|s| std::cmp::Reverse(s.pos));
+                out
+            }
+            Self::Counted(inner, min, max) => {
+                let mut frontier = vec![s];
+                let mut out = vec![];
+                let mut accepted = HashSet::new();
+                let mut count = 0;
+                loop {
+                    if count >= *min {
+                        out.extend(
+                            frontier
+                                .iter()
+                                .filter(|s| accepted.insert(s.key()))
+                                .cloned(),
+                        );
+                    }
+                    if Some(count) == *max || frontier.is_empty() {
+                        break;
+                    }
+                    let mut next: Vec<_> = frontier
+                        .iter()
+                        .flat_map(|s| inner.advance(input, s.clone()))
+                        .collect();
+                    unique(&mut next);
+                    // A nullable pattern can repeat without consuming input.
+                    // Once its endpoints stabilize, larger counts add no matches.
+                    if next
+                        .iter()
+                        .map(State::key)
+                        .eq(frontier.iter().map(State::key))
+                    {
+                        if count < *min {
+                            out.extend(next);
+                        }
+                        break;
+                    }
+                    frontier = next;
+                    count += 1;
                 }
                 out.sort_by_key(|s| std::cmp::Reverse(s.pos));
                 out

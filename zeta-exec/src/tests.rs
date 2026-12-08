@@ -439,6 +439,18 @@ fn declarations_identify_bindings_outside_the_current_scope() {
 }
 
 #[test]
+fn counted_patterns_match_atoms_and_groups_in_conditions() {
+    expect(
+        r#"setopt extendedglob
+           p='[0-9]##.[0-9](#c2)s'; [[ 12.03s = ${~p} && 12.3s != ${~p} ]] || exit 2
+           [[ ababab = (ab)(#c2,3) && ab != (ab)(#c2,3) && abababab != (ab)(#c2,3) ]] || exit 3
+           [[ '' = x(#c,2) && xxx = x(#c2,) && '' = (|a)(#c999999) ]]"#,
+        0,
+        "",
+    );
+}
+
+#[test]
 fn invalid_test_patterns_and_set_options_end_the_current_script() {
     for (command, code, diagnostic) in [
         (
