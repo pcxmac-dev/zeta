@@ -60,6 +60,9 @@ pub(crate) struct Parameter {
     // Keep the binding in scope while parameter expansion treats it as unset.
     pub unset: bool,
     pub case: Option<bool>,
+    // Right justification applies during substitution. Keep the stored spelling
+    // for typeset -p and subsequent substring assignments.
+    pub right_width: Option<(char, usize)>,
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
     pub hide_special: bool,
@@ -323,7 +326,7 @@ impl Shell<'_> {
                 return self
                     .variables
                     .get(name)
-                    .map(|p| p.data.clone())
+                    .map(Parameter::expanded_value)
                     .or_else(|| {
                         self.environment
                             .get(name)
@@ -445,8 +448,8 @@ impl Shell<'_> {
         }
         self.store_single(name, param)
     }
-    fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
-        if param.exported && matches!(param.data, Data::Scalar(_)) {
+    pub(super) fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
+        if param.exported && !param.unset && matches!(param.data, Data::Scalar(_)) {
             let bytes = param.data.clone().scalar();
             if bytes.contains(&0) {
                 return Err(Fault::error("NUL in exported parameter"));
@@ -786,17 +789,6 @@ impl Shell<'_> {
                 };
                 data = Data::Scalar(value.into_bytes());
             }
-            if let Some(upper) = param.case
-                && let Data::Scalar(v) = &mut data
-            {
-                let s = String::from_utf8_lossy(v);
-                *v = if upper {
-                    s.to_uppercase()
-                } else {
-                    s.to_lowercase()
-                }
-                .into_bytes();
-            }
             match name {
                 "HISTSIZE" | "SAVEHIST" => {
                     let n = param
@@ -830,6 +822,11 @@ impl Shell<'_> {
                 _ => {}
             }
             param.data = data;
+        }
+        if let Some((_, width @ 0)) = &mut param.right_width
+            && let Data::Scalar(v) = &param.data
+        {
+            *width = characters(v).len();
         }
         self.store_param(name, param, fds)
     }
@@ -1088,6 +1085,51 @@ fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     out
 }
 impl Parameter {
+    fn expanded_value(&self) -> Data {
+        let Data::Scalar(raw) = &self.data else {
+            return self.data.clone();
+        };
+        let mut value = raw.clone();
+        if let Some((flag, width)) = self.right_width {
+            let chars = characters(raw);
+            if chars.len() > width && width != 0 {
+                value = chars[chars.len() - width..].concat();
+            } else if chars.len() < width {
+                let mut prefix = 0;
+                if flag == 'Z' {
+                    prefix = raw.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+                    if !matches!(self.number, Numeric::None) && raw.get(prefix) == Some(&b'-') {
+                        prefix += 1;
+                    }
+                    if matches!(self.number, Numeric::Integer(_)) {
+                        if let Some(i) = raw.iter().position(|&b| b == b'#') {
+                            prefix = i + 1;
+                        } else if raw[prefix..].starts_with(b"0x") {
+                            prefix += 2;
+                        }
+                    }
+                }
+                let zero = flag == 'Z'
+                    && raw.get(prefix).is_some_and(|b| {
+                        b.is_ascii_digit() || !matches!(self.number, Numeric::None)
+                    });
+                value.splice(
+                    prefix..prefix,
+                    std::iter::repeat_n(if zero { b'0' } else { b' ' }, width - chars.len()),
+                );
+            }
+        }
+        if let Some(upper) = self.case {
+            let text = String::from_utf8_lossy(&value);
+            value = if upper {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            }
+            .into_bytes();
+        }
+        Data::Scalar(value)
+    }
     pub fn type_description(&self, name: &str, local: bool) -> String {
         let mut words = vec![];
         match self.number {
@@ -1139,11 +1181,11 @@ impl Parameter {
         if self.readonly {
             flags.push('r');
         }
-        if self.exported && command != "export" {
-            flags.push('x');
-        }
         if let Some(case) = self.case {
             flags.push(if case { 'u' } else { 'l' });
+        }
+        if self.exported && command != "export" {
+            flags.push('x');
         }
         match self.number {
             Numeric::Integer(_) => flags.push('i'),
@@ -1153,6 +1195,9 @@ impl Parameter {
         }
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
+        if let Some((flag, width)) = self.right_width {
+            out.extend(format!("-{flag}{width} ").bytes());
+        }
         if !flags.is_empty() {
             out.push(b'-');
             out.extend(flags.bytes());
@@ -1163,6 +1208,9 @@ impl Parameter {
     }
     pub fn assignment_text(&self, name: &str, one_per_line: bool, display: bool) -> Vec<u8> {
         let mut out = name.as_bytes().to_vec();
+        if self.unset {
+            return out;
+        }
         out.push(b'=');
         let word = |v: &[u8]| {
             let quoted = declaration_word(v);

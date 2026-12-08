@@ -1220,6 +1220,20 @@ impl Shell<'_> {
                 data = data_to_assign;
                 if kind == b'=' {
                     self.assign(target, data.clone(), false, fds)?;
+                    // zsh reads the result back through the parameter after
+                    // assignment, including the selected slice of an array.
+                    let (base, sub) = target
+                        .split_once('[')
+                        .map_or((target, None), |(base, sub)| (base, sub.strip_suffix(']')));
+                    if let Some(stored) = self.get(base)
+                        && (matches!(stored, Data::Scalar(_)) || flags.contains('A'))
+                    {
+                        data = if let Some(sub) = sub {
+                            self.subscript(stored, sub, fds)?.unwrap_or_default()
+                        } else {
+                            stored
+                        };
+                    }
                 }
             } else if kind == b'+' {
                 data = Data::default();

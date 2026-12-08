@@ -566,6 +566,7 @@ impl Shell<'_> {
         let mut flags = String::new();
         let mut remove = String::new();
         let mut precision = 10;
+        let mut width = 0;
         let mut keys = vec![];
         for arg in args {
             match arg {
@@ -575,13 +576,18 @@ impl Shell<'_> {
                     let s = String::from_utf8_lossy(&v);
                     let end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
                     if end < s.len() {
-                        precision = s[end..]
+                        let amount = s[end..]
                             .parse::<usize>()
                             .map_err(|_| Fault::error("invalid precision"))?
                             .min(1000);
+                        if s[..end].ends_with(['R', 'Z']) {
+                            width = amount;
+                        } else {
+                            precision = amount;
+                        }
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfmhHUTn-".contains(f) {
+                        if !"aAixrFgEulpfmhHUTnRZ-".contains(f) {
                             return Err(Fault::error(format!("{kind}: bad option: {f}")));
                         }
                     }
@@ -594,14 +600,19 @@ impl Shell<'_> {
                 Operand::Word(v) => {
                     let s = String::from_utf8_lossy(&v);
                     if keys.is_empty()
-                        && flags.ends_with(['i', 'F', 'E'])
+                        && flags.ends_with(['i', 'F', 'E', 'R', 'Z'])
                         && !v.is_empty()
                         && v.iter().all(u8::is_ascii_digit)
                     {
-                        precision = s
+                        let amount = s
                             .parse::<usize>()
                             .map_err(|_| Fault::error("invalid numeric argument"))?
                             .min(1000);
+                        if flags.ends_with(['R', 'Z']) {
+                            width = amount;
+                        } else {
+                            precision = amount;
+                        }
                         continue;
                     }
                     if let Some((n, v)) = s.split_once('=') {
@@ -737,6 +748,9 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            let mut declare_unset = value.is_none()
+                && self.options.contains("typesettounset")
+                && self.get(name).is_none();
             if !self.scopes.is_empty() && !flags.contains('g') && kind != "export" {
                 let saved = self.snapshot(name);
                 if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -744,6 +758,7 @@ impl Shell<'_> {
                 {
                     entry.insert(saved);
                     p = Parameter::default();
+                    declare_unset = value.is_none() && self.options.contains("typesettounset");
                 }
             }
             if p.readonly && (value.is_some() || remove.contains('r')) {
@@ -801,6 +816,11 @@ impl Shell<'_> {
             if flags.contains('u') {
                 p.case = Some(true);
             }
+            if let Some(flag) = flags.chars().rev().find(|f| matches!(f, 'R' | 'Z')) {
+                p.right_width = Some((flag, width));
+            } else if remove.contains(['R', 'Z']) {
+                p.right_width = None;
+            }
             if flags.contains('l') {
                 p.case = Some(false);
             }
@@ -811,6 +831,12 @@ impl Shell<'_> {
                 p.exported = false;
             }
             let readonly = kind == "readonly" || flags.contains('r');
+            if declare_unset || p.unset && value.is_none() {
+                p.readonly |= readonly;
+                p.unset = true;
+                self.store_single(name, p)?;
+                continue;
+            }
             let default_numeric = !matches!(p.number, Numeric::None);
             let default = p.data.clone();
             self.store_param(name, p, fds)?;

@@ -125,6 +125,30 @@ fn local_options_associations_shadow_the_live_table_until_return() {
 }
 
 #[test]
+fn typed_assignment_expands_the_stored_value_and_selected_range() {
+    expect(
+        r#"typeset -Z4 padded; print ${padded::=34}
+           padded=; print ${padded[2,3]::=8} $padded
+           typeset -u word=hello; print ${word[2,3]::=ab} $word
+           typeset -E3 sci; n=7; print ${sci::=n}
+           typeset -aU a; d=(a a b c); print ${(A)a::=$d}
+           print ${(A)a[1,2]::=x}"#,
+        0,
+        "0034\n00 0008\nAB HABLO\n7.00e+00\na b c\nx c\n",
+    );
+}
+
+#[test]
+fn cumulative_declarations_preserve_raw_and_unset_values() {
+    expect(
+        r#"f() { setopt localoptions typesettounset; typeset -R4 x; typeset -ux x; typeset -p x; print ${+x}
+                 x=ab; typeset -p x; print -r -- "[$x]"; x=; print -r -- "[$x]" ${+x}; }; f"#,
+        0,
+        "local -R4 -ux x\n0\nlocal -R4 -ux x=ab\n[  AB]\n[    ] 1\n",
+    );
+}
+
+#[test]
 fn single_word_expansion_preserves_explicit_split_delimiters() {
     expect(
         r#"a='x::y:z'
@@ -1036,8 +1060,8 @@ fn trap_scopes_preserve_status_and_suppress_test_failures() {
     );
     expect(
         "f() { setopt errreturn; false; print bad }; f; print status:$?",
-        0,
-        "status:1\n",
+        1,
+        "",
     );
 }
 
