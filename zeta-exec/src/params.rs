@@ -252,6 +252,18 @@ pub(super) fn subscript_flag(flag: &str) -> bool {
     SearchFlags::parse(flag).is_some()
 }
 
+pub(super) fn prompt_storage(name: &str) -> &str {
+    match name {
+        "PROMPT" | "prompt" => "PS1",
+        "PROMPT2" => "PS2",
+        "PROMPT3" => "PS3",
+        "PROMPT4" => "PS4",
+        "RPROMPT" => "RPS1",
+        "RPROMPT2" => "RPS2",
+        _ => name,
+    }
+}
+
 pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
     match name {
         "path" => Some("PATH"),
@@ -325,6 +337,7 @@ impl Shell<'_> {
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Data> {
+        let name = prompt_storage(name);
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
@@ -450,6 +463,7 @@ impl Shell<'_> {
     }
 
     pub fn snapshot(&self, name: &str) -> Saved {
+        let name = prompt_storage(name);
         let storage = path_scalar(name).unwrap_or(name);
         Saved {
             parameter: self.variables.get(storage).cloned(),
@@ -464,7 +478,8 @@ impl Shell<'_> {
         }
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
-        for (mut name, entry) in saved {
+        for (name, entry) in saved {
+            let mut name = prompt_storage(&name).to_owned();
             if let Some(storage) = path_scalar(&name) {
                 name = storage.into();
             }
@@ -511,6 +526,7 @@ impl Shell<'_> {
         mut param: Parameter,
         fds: &Descriptors,
     ) -> Result<()> {
+        let name = prompt_storage(name);
         param.unset = false;
         if param.live_options
             && !param.hide_special
@@ -628,6 +644,7 @@ impl Shell<'_> {
         Ok(())
     }
     pub fn current(&self, name: &str) -> Parameter {
+        let name = prompt_storage(name);
         if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
             return p.clone();
         }
@@ -1090,7 +1107,7 @@ impl Shell<'_> {
         };
         Ok((start, end))
     }
-    fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+    pub(super) fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         // A subscript consumes escapes for paired delimiters and substitutions.
         // Other escaped characters, including wildcards, keep their backslash.
         if !sub.contains('\\') {

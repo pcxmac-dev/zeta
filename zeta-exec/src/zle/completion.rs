@@ -874,8 +874,8 @@ impl Shell<'_> {
             );
             cmds.extend(
                 self.command_paths()
-                    .into_keys()
-                    .map(|s| String::from_utf8_lossy(&s).into_owned()),
+                    .keys()
+                    .map(|s| String::from_utf8_lossy(s.as_slice()).into_owned()),
             );
             return cmds
                 .into_iter()

@@ -163,6 +163,7 @@ struct Definition {
 
 #[derive(Clone)]
 struct Runtime {
+    command_cache: Arc<std::sync::Mutex<Option<modules::CommandCache>>>,
     automatic_fpath: Arc<HashSet<PathBuf>>,
     source_trace_fd: Option<Arc<std::fs::File>>,
     prompt_context: Vec<&'static str>,
@@ -592,6 +593,7 @@ fn runtime_from_environment(
         );
     }
     Runtime {
+        command_cache: Default::default(),
         automatic_fpath: Arc::new(automatic_fpath),
         named_dirs: BTreeMap::new(),
         prompt_context: vec![],

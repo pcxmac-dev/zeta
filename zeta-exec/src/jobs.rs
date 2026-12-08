@@ -108,6 +108,10 @@ pub(super) struct Table {
     subshell: bool,
 }
 impl Table {
+    pub(super) fn count(&self) -> usize {
+        self.entries.len()
+    }
+
     #[cfg(unix)]
     pub(super) fn has_substitution_files(&self) -> bool {
         self.entries.values().any(|job| {

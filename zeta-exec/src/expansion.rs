@@ -1042,7 +1042,7 @@ impl Shell<'_> {
                 }
             } else if c == '$'
                 && (tail.starts_with('{')
-                    || tail.starts_with(['~', '^'])
+                    || tail.starts_with(['~', '^', '='])
                     || self.name_len(tail) > 0
                     || tail.starts_with('+'))
             {
@@ -1053,7 +1053,7 @@ impl Shell<'_> {
                 } else {
                     let prefix = tail
                         .bytes()
-                        .take_while(|c| matches!(c, b'~' | b'^'))
+                        .take_while(|c| matches!(c, b'~' | b'^' | b'='))
                         .count()
                         + usize::from(
                             (tail.starts_with('#') || tail.starts_with('+'))
@@ -1575,6 +1575,8 @@ impl Shell<'_> {
                     }
                 } else if c == 'f' {
                     split = Some(vec![b'\n']);
+                } else if c == '0' {
+                    split = Some(vec![0]);
                 } else if c == 'F' {
                     join = Some(vec![b'\n']);
                 } else if matches!(c, 'C' | 'U' | 'L') {
@@ -1647,7 +1649,36 @@ impl Shell<'_> {
                 .strip_prefix('"')
                 .ok_or_else(|| Fault::error("bad substitution"))?;
         }
-        let mut value = if nested {
+        // Keep ordinary commands[key] probes to one table lookup. The normal
+        // subscript code still handles quoting, flags and subsequent indices.
+        let direct_command = name == "commands"
+            && rest.starts_with('[')
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name);
+        let mut target = name;
+        let mut value = if direct_command {
+            let end = balanced(rest, '[', ']')?;
+            let sub = &rest[1..end - 1];
+            if sub.starts_with('(') || matches!(sub, "*" | "@") {
+                self.get(name)
+            } else {
+                let key = self.association_key(sub, fds)?;
+                let map = self.command_paths();
+                target = &expr[..n + end];
+                rest = &rest[end..];
+                map.get(&key).map(|v| {
+                    if flags.contains('k') {
+                        if flags.contains('v') {
+                            Data::Array(vec![key, v.clone()])
+                        } else {
+                            Data::Scalar(key)
+                        }
+                    } else {
+                        Data::Scalar(v.clone())
+                    }
+                })
+            }
+        } else if nested {
             self.expand_depth += 1;
             let result = self.parameter(
                 &name[2..name.len() - 1],
@@ -1671,7 +1702,6 @@ impl Shell<'_> {
         {
             value = v.first().cloned().map(Data::Scalar);
         }
-        let mut target = name;
         while rest.starts_with('[') {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];

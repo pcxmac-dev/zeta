@@ -6,6 +6,76 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn plugin_expansions_preserve_fields_positions_and_empty_arguments() {
+    expect(
+        r#"f() { print "$#/$*"; }; E=; f $=E x; unset E; f $=E x; E='p q'; f $=E x
+        x=$'a\0b\0c'; print ${${(@0)x}[2]} ${(%):-%j}
+        a='ab$c$'; b=(x y z); print ${a[(ib.4.)\$]} ${b[(ie)y]}
+        [[ 123! =~ ^([A-Za-z_][A-Za-z0-9_]*|[0-9]+) ]] && print "$MATCH/$match[1]/$MBEGIN/$MEND"
+        [[ '!' =~ ^([a-z]|[0-9]) ]] || print miss"#,
+        0,
+        "1/x\n1/x\n3/p q x\nb 0\n5 2\n123/123/1/3\nmiss\n",
+    );
+}
+
+#[test]
+fn command_table_caches_misses_until_rehash_or_path_change() {
+    let dir = tempdir().unwrap();
+    for name in ["first", "second"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    // A rename preserves executable permissions on both systems.
+    let old = dir.path().join("second/tool.EXE");
+    fs::write(&old, []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut session =
+        crate::Interactive::with_io(dir.path().to_owned(), Descriptors::new(), false).unwrap();
+    let shell = &mut session.shell;
+    let fds = Descriptors::new();
+    let evaluate =
+        |s: &mut Shell<'_>, code: &str| s.evaluate(code.as_bytes(), "test", &fds, None).unwrap();
+    assert_eq!(
+        evaluate(shell, "path=(first); [[ -z ${commands[tool.EXE]} ]]"),
+        0
+    );
+    fs::rename(old, dir.path().join("first/tool.EXE")).unwrap();
+    assert_eq!(evaluate(shell, "[[ -z ${commands[tool.EXE]} ]];"), 0);
+    assert_eq!(
+        evaluate(
+            shell,
+            "hash -r && [[ -n ${commands[tool.EXE]} ]] && rehash && :"
+        ),
+        0
+    );
+    assert_eq!(
+        evaluate(shell, "path=(second); [[ -z ${commands[tool.EXE]} ]]"),
+        0
+    );
+}
+
+#[test]
+fn rc_prompt_names_share_storage_in_both_directions() {
+    expect(
+        "PROMPT=P; RPROMPT=R; PROMPT2=B; PROMPT3=C; PROMPT4=D; RPROMPT2=E; print $PS1 $RPS1 $PS2 $PS3 $PS4 $RPS2; f() { local PROMPT=inner; print $PS1; }; f; print $PS1; PS1=next; print $PROMPT; unset RPROMPT; print ${+RPS1}",
+        0,
+        "P R B C D E\ninner\nP\nnext\n0\n",
+    );
+}
+
+#[test]
+fn complist_installs_keymaps_once_and_removes_them_on_unload() {
+    expect(
+        "zmodload zsh/complist; bindkey -M menuselect x pick; zmodload -F zsh/complist; bindkey -M menuselect x; bindkey -M listscroll ' '; zmodload -u zsh/complist; bindkey -M menuselect x 2>/dev/null",
+        1,
+        "\"x\" pick\n\" \" complete-word\n",
+    );
+}
+
+#[test]
 fn rc_options_and_aliases_follow_zsh_defaults() {
     expect(
         "print $options[flowcontrol] $options[autocd] $options[pushdignoredups]; setopt auto_cd pushd_ignore_dups; unsetopt flow_control; setopt no_hashall; print $options[flowcontrol] $options[autocd] $options[pushdignoredups] $options[hashcmds]",

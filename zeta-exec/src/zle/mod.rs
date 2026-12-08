@@ -74,7 +74,7 @@ impl Shell<'_> {
             self.setting("PS1", "%m%# ")
         };
         let right = if continuation {
-            String::new()
+            self.setting("RPS2", "")
         } else {
             self.setting("RPS1", "")
         };
@@ -159,6 +159,7 @@ impl Shell<'_> {
             user: &user,
             host: &host,
             status: self.last,
+            jobs: self.jobs.count(),
             ids: effective_ids(),
             level,
             psvar,
@@ -335,6 +336,14 @@ impl Shell<'_> {
             _ if self.editor.is_none() => Err(Fault::error(
                 "widgets can only be called when ZLE is active",
             )),
+            b"-U" => {
+                let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
+                let [keys] = args else {
+                    return Err(Fault::error("zle -U expects one string"));
+                };
+                self.editor.as_mut().unwrap().pushed_keys.push(keys.clone());
+                Ok(0)
+            }
             b"-K" => {
                 let key = args
                     .first()
@@ -495,6 +504,9 @@ fn perform<T: Terminal>(
     let bell = |t: &mut T| {
         if beep { t.write(b"\x07") } else { Ok(()) }
     };
+    for keys in shell.editor.as_mut().unwrap().pushed_keys.drain(..) {
+        decoder.push(&keys);
+    }
     let e = shell.editor.as_ref().unwrap();
     if let Some(w) = e.pending.clone() {
         if let Input::Byte(b) = decoder.raw(t, None)? {

@@ -215,6 +215,46 @@ impl Keymaps {
         km.names.insert("main".into(), 0);
         km
     }
+    pub(crate) fn complist(&mut self, loaded: bool) {
+        for name in ["menuselect", "listscroll"] {
+            if !loaded {
+                self.names.remove(name);
+                continue;
+            }
+            if self.names.contains_key(name) {
+                continue;
+            }
+            let mut map = Map::new();
+            for (key, widget) in [
+                (&b"\t"[..], "complete-word"),
+                (&b"\n"[..], "accept-line"),
+                (&b"\r"[..], "accept-line"),
+            ] {
+                map.insert(key.into(), Binding::name(widget));
+            }
+            if name == "listscroll" {
+                map.insert(b" ".into(), Binding::name("complete-word"));
+            }
+            for intro in *b"[O" {
+                for (letter, widget) in [
+                    (b'A', "up-line-or-history"),
+                    (b'B', "down-line-or-history"),
+                    (b'C', "forward-char"),
+                    (b'D', "backward-char"),
+                ] {
+                    if name == "menuselect" || letter == b'B' {
+                        map.insert(vec![27, intro, letter], Binding::name(widget));
+                    }
+                }
+            }
+            let id = self.maps.keys().next_back().copied().unwrap_or(0) + 1;
+            self.maps.insert(id, Arc::new(map));
+            self.primary.insert(id, name.into());
+            self.names.insert(name.into(), id);
+        }
+        self.maps.retain(|k, _| self.names.values().any(|v| v == k));
+        self.primary.retain(|k, _| self.maps.contains_key(k));
+    }
     pub fn vi(&mut self) {
         self.names.insert("main".into(), self.names["viins"]);
     }

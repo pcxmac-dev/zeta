@@ -62,6 +62,7 @@ pub(super) const BUILTINS: &[&str] = &[
     #[cfg(target_os = "linux")]
     "umask",
     "hash",
+    "rehash",
     "unhash",
 ];
 enum Initializer {
@@ -513,6 +514,7 @@ impl Shell<'_> {
         index: Option<&str>,
         fds: &Descriptors,
     ) -> Result<()> {
+        let name = params::prompt_storage(name);
         if name == "options"
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
@@ -1498,7 +1500,7 @@ impl Shell<'_> {
             "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
             "enable" => Err(Fault::error("unsupported arguments")),
             "alias" | "unalias" => self.alias_command(name, args, fds),
-            "hash" | "unhash" => self.directory_hash(name, args, fds),
+            "hash" | "unhash" | "rehash" => self.directory_hash(name, args, fds),
             "getopts" => self.getopts(args, fds),
             "continue" | "break" => {
                 let n = match args {
@@ -1923,6 +1925,13 @@ impl Shell<'_> {
             flags.extend_from_slice(option);
         }
         if !flags.contains(&b'd') {
+            if flags.contains(&b'r') || cmd == "rehash" {
+                if !args.is_empty() {
+                    return Err(Fault::error("too many arguments"));
+                }
+                self.command_cache = Default::default();
+                return Ok(0);
+            }
             return Err(Fault::unsupported("command hash table"));
         }
         if flags.contains(&b'r') {
@@ -2374,6 +2383,10 @@ impl Shell<'_> {
                 right,
             } => {
                 let left = self.scalar(left, fds)?;
+                if *operator == "=~" {
+                    let pattern = self.scalar(right, fds)?;
+                    return self.regex_condition(&left, &pattern, fds);
+                }
                 if matches!(*operator, "=" | "==" | "!=") {
                     let source = self.pattern_argument(right, fds)?;
                     let pattern = self.compile_pattern(&source).map_err(|mut error| {
@@ -2389,6 +2402,50 @@ impl Shell<'_> {
                 }
             }
         }
+    }
+    fn regex_condition(&mut self, text: &[u8], pattern: &[u8], fds: &Descriptors) -> Result<bool> {
+        let re = regex::bytes::RegexBuilder::new(&String::from_utf8_lossy(pattern))
+            .case_insensitive(!self.options.contains("casematch"))
+            .dot_matches_new_line(true)
+            .build()
+            .map_err(|e| Fault::error(format!("failed to compile regex: {e}")))?;
+        let Some(captures) = re.captures(text) else {
+            return Ok(false);
+        };
+        let mut groups = vec![];
+        let mut starts = vec![];
+        let mut ends = vec![];
+        let origin = i64::from(!self.options.contains("ksharrays"));
+        let bash = self.options.contains("bashrematch");
+        let offset = |i| String::from_utf8_lossy(&text[..i]).chars().count() as i64 + origin;
+        for (i, group) in captures.iter().enumerate() {
+            let (value, begin, end) = group.map_or((vec![], -1, -1), |m| {
+                (
+                    m.as_bytes().to_vec(),
+                    offset(m.start()),
+                    offset(m.end()) - 1,
+                )
+            });
+            if bash {
+                groups.push(value);
+            } else if i == 0 {
+                self.assign("MATCH", Data::Scalar(value), false, fds)?;
+                self.assign("MBEGIN", Data::Scalar(begin.to_string().into()), false, fds)?;
+                self.assign("MEND", Data::Scalar(end.to_string().into()), false, fds)?;
+            } else {
+                groups.push(value);
+                starts.push(begin.to_string().into());
+                ends.push(end.to_string().into());
+            }
+        }
+        if bash {
+            self.assign("BASH_REMATCH", Data::Array(groups), false, fds)?;
+        } else if !groups.is_empty() {
+            self.assign("match", Data::Array(groups), false, fds)?;
+            self.assign("mbegin", Data::Array(starts), false, fds)?;
+            self.assign("mend", Data::Array(ends), false, fds)?;
+        }
+        Ok(true)
     }
     fn test(&mut self, args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();

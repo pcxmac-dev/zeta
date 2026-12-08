@@ -107,6 +107,17 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
     (e.line.text.iter().collect(), e.line.cursor)
 }
 #[test]
+fn widget_pushed_bytes_precede_pending_terminal_input() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "push() { zle -U -- xy; zle -U ab; }; zle -N push; bindkey '^T' push",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x14!\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "abxy!");
+}
+#[test]
 fn readable_fd_dispatches_without_typing_and_can_unregister_itself() {
     let mut s = session();
     let (read, mut write) = platform::pipe().unwrap();

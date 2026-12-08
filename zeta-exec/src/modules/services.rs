@@ -2,6 +2,7 @@
 // langinfo modules. The per-file upstream notices are in LICENSE.md.
 use super::*;
 use arithmetic::Number;
+use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,6 +105,13 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "pipestatus",
 ];
 
+pub(crate) struct CommandCache {
+    path: Option<OsString>,
+    extensions: Option<OsString>,
+    relative_to: Option<PathBuf>,
+    paths: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
 impl Shell<'_> {
     pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
         self.variables
@@ -113,7 +121,34 @@ impl Shell<'_> {
             .chain(SPECIAL_PARAMETERS.iter().copied())
             .collect()
     }
-    pub(crate) fn command_paths(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    pub(crate) fn command_paths(&self) -> Arc<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let path = self.environment.get("PATH");
+        let extensions = self.environment.get("PATHEXT");
+        let mut cache = self.command_cache.lock().unwrap();
+        if let Some(cached) = cache.as_ref()
+            && cached.path.as_deref() == path
+            && cached.extensions.as_deref() == extensions
+            && cached
+                .relative_to
+                .as_ref()
+                .is_none_or(|dir| dir == &self.cwd)
+        {
+            return cached.paths.clone();
+        }
+        let paths = Arc::new(self.scan_command_paths());
+        *cache = Some(CommandCache {
+            path: path.map(OsString::from),
+            extensions: extensions.map(OsString::from),
+            relative_to: self
+                .environment
+                .search_path()
+                .any(|dir| dir.is_relative())
+                .then(|| self.cwd.clone()),
+            paths: paths.clone(),
+        });
+        paths
+    }
+    fn scan_command_paths(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut paths = BTreeMap::new();
         #[cfg(windows)]
         let extensions = self
@@ -223,7 +258,7 @@ impl Shell<'_> {
                     .map(|(k, v)| (k.clone(), v.listing()))
                     .collect(),
             ),
-            "commands" => Data::Association(self.command_paths()),
+            "commands" => Data::Association((*self.command_paths()).clone()),
             "parameters" => Data::Association(
                 self.parameter_names()
                     .into_iter()

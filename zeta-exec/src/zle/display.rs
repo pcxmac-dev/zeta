@@ -18,6 +18,7 @@ pub(super) struct Prompt<'a> {
     pub user: &'a str,
     pub host: &'a str,
     pub status: i32,
+    pub jobs: usize,
     pub ids: Option<(u32, u32)>,
     pub level: usize,
     pub elapsed: i64,
@@ -70,6 +71,9 @@ impl Prompt<'_> {
                 Some(c @ ('%' | ')')) => s.push(c),
                 Some('h' | '!') => {
                     let _ = write!(s, "{}", self.event);
+                }
+                Some('j') => {
+                    let _ = write!(s, "{}", self.jobs);
                 }
                 Some('L') => {
                     let _ = write!(s, "{}", self.level);
@@ -175,7 +179,8 @@ impl Prompt<'_> {
                             .psvar
                             .get(n.saturating_sub(1))
                             .is_some_and(|s| !s.is_empty()),
-                        Some('e' | 'j') => n == 0,
+                        Some('e') => n == 0,
+                        Some('j') => self.jobs >= n,
                         Some('_') => usize::from(self.continuation) >= n,
                         Some('l') => {
                             let mut layout = Layout::new(usize::MAX);
