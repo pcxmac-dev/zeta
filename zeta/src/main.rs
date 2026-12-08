@@ -20,6 +20,19 @@ fn run(
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
+            Some("--version") => {
+                writeln!(
+                    stdout,
+                    "zsh {} [{}] (zeta {} {}-{})",
+                    zeta_exec::ZSH_VERSION,
+                    zeta_exec::ZSH_PATCHLEVEL,
+                    env!("CARGO_PKG_VERSION"),
+                    env::consts::ARCH,
+                    env::consts::OS
+                )
+                .map_err(|e| (1, e.to_string()))?;
+                return Ok(0);
+            }
             Some("-n") => check = true,
             Some("--dump-ast") => dump = true,
             Some("+Z") => edit = false,
@@ -234,6 +247,16 @@ mod tests {
         let args: Vec<_> = args.iter().map(OsString::from).collect();
         run(&args, input, &mut output)?;
         Ok(String::from_utf8(output).unwrap())
+    }
+    #[test]
+    fn version_includes_compatibility_patchlevel_and_implementation() {
+        let banner = check(&["-f", "--version"], b")").unwrap();
+        assert!(banner.starts_with(&format!(
+            "zsh {} [{}] (zeta ",
+            zeta_exec::ZSH_VERSION,
+            zeta_exec::ZSH_PATCHLEVEL
+        )));
+        assert!(banner.ends_with(")\n"));
     }
     #[test]
     fn check_without_execution() {

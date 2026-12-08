@@ -46,6 +46,9 @@ use std::{
 };
 use zeta_parse::{ParseSource, SourceEncoding, ast::*};
 
+pub const ZSH_VERSION: &str = "5.9.999.3-test";
+pub const ZSH_PATCHLEVEL: &str = "zsh-5.9.0.3-test-534-ga37653f";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {
     pub last: i32,
@@ -387,8 +390,8 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     };
     for (key, value) in [
         ("ZSH_NAME", "zsh"),
-        ("ZSH_VERSION", "5.9.999.3-test"),
-        ("ZSH_PATCHLEVEL", "zsh-5.9.0.3-test-534-ga37653f"),
+        ("ZSH_VERSION", ZSH_VERSION),
+        ("ZSH_PATCHLEVEL", ZSH_PATCHLEVEL),
         ("ZSH_ARGZERO", name),
         ("ZETA_VERSION", env!("CARGO_PKG_VERSION")),
         ("MACHTYPE", env::consts::ARCH),

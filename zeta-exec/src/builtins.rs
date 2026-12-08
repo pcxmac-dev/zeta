@@ -1482,6 +1482,7 @@ impl Shell<'_> {
     }
     fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut args = args;
+        let mut status = 0;
         if args.is_empty() {
             if cmd == "set" {
                 return self.declarations("typeset", vec![], fds);
@@ -1548,13 +1549,20 @@ impl Shell<'_> {
             } else {
                 (s.into_owned(), cmd == "setopt")
             };
-            self.option(&name, enable)?;
+            if let Err(mut error) = self.option(&name, enable) {
+                error.builtin = Some(match cmd {
+                    "setopt" => "setopt",
+                    "unsetopt" => "unsetopt",
+                    _ => return Err(error),
+                });
+                status = self.report_at(error, fds, self.line);
+            }
         }
-        Ok(0)
+        Ok(status)
     }
     pub(super) fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
-        let name = name.to_ascii_lowercase().replace('_', "");
-        let (key, invert) = option_key(&name);
+        let normalized = name.to_ascii_lowercase().replace('_', "");
+        let (key, invert) = option_key(&normalized);
         enable ^= invert;
         if key == "interactive" {
             return if enable == self.options.contains(key) {

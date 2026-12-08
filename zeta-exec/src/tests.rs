@@ -29,6 +29,18 @@ fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
     (status, read(1), read(2))
 }
 #[test]
+fn option_builtins_apply_later_names_after_a_diagnostic() {
+    let (status, out, err) = eval(
+        "setopt bad_name globsubst; print $? $options[globsubst]; unsetopt bad_name globsubst; print $? $options[globsubst]",
+    );
+    assert_eq!((status.last, out.as_str()), (0, "1 on\n1 off\n"));
+    assert_eq!(
+        err,
+        "zsh:setopt:1: no such option: bad_name\nzsh:unsetopt:1: no such option: bad_name\n"
+    );
+}
+
+#[test]
 fn option_parameter_round_trips_enabled_and_disabled_settings() {
     expect(
         "zmodload zsh/parameter; saved=(${(kv)options}); options[nomatch]=off; options[globsubst]=on; [[ ! -o nomatch && -o globsubst ]] || exit 9; print $options[nomatch] $options[globsubst]; options=($saved); [[ -o nomatch && ! -o globsubst ]]",
