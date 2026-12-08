@@ -109,6 +109,47 @@ fn named_descriptors_skip_live_substitution_pipes() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn external_cat_inherits_substitution_pipes_directly_and_through_a_function() {
+    for code in ["cat <(print hi)", r#"f() { cat "$1"; }; f <(print hi)"#] {
+        check(
+            Command::new(SHELL)
+                .args(["-f", "-c", code])
+                .output()
+                .unwrap(),
+            0,
+            b"hi\n",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn later_children_see_the_original_descriptor_table() {
+    if !std::path::Path::new("/proc/self/fd").is_dir() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let code = r#"ls -1 /proc/self/fd >before
+        cat <(print direct) && ls -1 /proc/self/fd >after_direct
+        f() { cat "$1"; }; f <(print function) && ls -1 /proc/self/fd >after_function"#;
+    check(
+        Command::new(SHELL)
+            .args(["-f", "-c", code])
+            .current_dir(dir.path())
+            .output()
+            .unwrap(),
+        0,
+        b"direct\nfunction\n",
+    );
+    let before = fs::read(dir.path().join("before")).unwrap();
+    assert!(!before.is_empty());
+    for name in ["after_direct", "after_function"] {
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), before, "{name}");
+    }
+}
+
 #[test]
 fn script_literals_and_heredocs_preserve_source_bytes() {
     let dir = tempdir().unwrap();
