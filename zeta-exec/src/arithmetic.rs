@@ -210,12 +210,90 @@ enum Operand<'a> {
     Variable(std::borrow::Cow<'a, str>),
     Number(Number),
 }
+#[derive(Clone, Copy)]
+struct OutputFormat {
+    base: u32,
+    prefix: bool,
+    group: usize,
+}
+impl Default for OutputFormat {
+    fn default() -> Self {
+        Self {
+            base: 10,
+            prefix: true,
+            group: 0,
+        }
+    }
+}
+impl OutputFormat {
+    fn update(&mut self, spec: &str) -> Result<()> {
+        let digits = spec.strip_prefix('#').unwrap_or(spec);
+        let (base, spacing) = digits
+            .split_once('_')
+            .map_or((digits, None), |(a, b)| (a, Some(b)));
+        let invalid = || bad("bad output format specification");
+        if !base.is_empty() {
+            self.base = base.parse().map_err(|_| invalid())?;
+            self.prefix = !spec.starts_with('#');
+            if !(2..=36).contains(&self.base) {
+                return Err(Fault::error(format!(
+                    "invalid base (must be 2 to 36 inclusive): {}",
+                    self.base
+                )));
+            }
+        } else if spacing.is_none() {
+            return Err(invalid());
+        }
+        if let Some(spacing) = spacing {
+            self.group = if spacing.is_empty() {
+                3
+            } else {
+                spacing.parse().map_err(|_| invalid())?
+            };
+        }
+        Ok(())
+    }
+
+    fn text(&self, shell: &Shell<'_>, n: Number) -> String {
+        let (text, start, point, end) = match n {
+            Int(i) => {
+                let text = shell.integer_text(i, self.base, self.prefix);
+                if self.group == 0 {
+                    return text;
+                }
+                let plain = shell.integer_text(i, self.base, false);
+                let end = text.len();
+                let start = end - plain.trim_start_matches('-').len();
+                (text, start, end, end)
+            }
+            Float(_) => {
+                let text = n.text();
+                if self.group == 0 || !n.float().is_finite() {
+                    return text;
+                }
+                let start = usize::from(text.starts_with('-'));
+                let end = text.find(['e', 'E']).unwrap_or(text.len());
+                let point = text.find('.').unwrap_or(end);
+                (text, start, point, end)
+            }
+        };
+        let mut output = String::new();
+        for (i, c) in text.char_indices() {
+            if (start < i && i < point && (point - i).is_multiple_of(self.group))
+                || (point + 1 < i && i < end && (i - point - 1).is_multiple_of(self.group))
+            {
+                output.push('_');
+            }
+            output.push(c);
+        }
+        output
+    }
+}
 struct Parser<'a, 'b, 's> {
     rest: &'a str,
     shell: &'b mut Shell<'s>,
     c: bool,
-    output_base: u32,
-    prefix: bool,
+    format: OutputFormat,
 }
 impl<'a> Parser<'a, '_, '_> {
     fn value(&mut self, v: &Operand<'a>, active: bool) -> Result<Number> {
@@ -267,14 +345,14 @@ impl<'a> Parser<'a, '_, '_> {
                 let mut p = self.shell.current(name);
                 p.data = Data::default();
                 p.number = match n {
-                    Int(_) => params::Numeric::Integer(self.output_base),
+                    Int(_) => params::Numeric::Integer(self.format.base),
                     Float(_) => params::Numeric::Scientific(10),
                 };
                 self.shell.store_param(name, p, &Descriptors::new())?;
             }
             let text = match n {
                 Int(i) if matches!(self.shell.current(name).number, params::Numeric::None) => {
-                    self.shell.integer_text(i, self.output_base, self.prefix)
+                    self.format.text(self.shell, Int(i))
                 }
                 _ => n.text(),
             };
@@ -299,18 +377,7 @@ impl<'a> Parser<'a, '_, '_> {
             let (spec, rest) = tail
                 .split_once(']')
                 .ok_or_else(|| bad("bad output format specification"))?;
-            self.prefix = !spec.starts_with('#');
-            self.output_base = spec
-                .strip_prefix('#')
-                .unwrap_or(spec)
-                .parse()
-                .map_err(|_| bad("bad output format specification"))?;
-            if !(2..=36).contains(&self.output_base) {
-                return Err(Fault::error(format!(
-                    "invalid base (must be 2 to 36 inclusive): {}",
-                    self.output_base
-                )));
-            }
+            self.format.update(spec)?;
             self.rest = rest.trim_start();
         }
         let mut lhs = if let Some(tail) = self.rest.strip_prefix("##") {
@@ -546,14 +613,19 @@ impl<'a> Parser<'a, '_, '_> {
 }
 impl Shell<'_> {
     pub fn math_word(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
-        self.math_word_output(expr, fds).map(|(value, _, _)| value)
+        self.math_word_output(expr, fds).map(|(value, _)| value)
     }
 
-    pub(super) fn math_word_output(
+    pub(super) fn math_text(&mut self, expr: &str, fds: &Descriptors) -> Result<String> {
+        let (value, format) = self.math_word_output(expr, fds)?;
+        Ok(format.text(self, value))
+    }
+
+    fn math_word_output(
         &mut self,
         expr: &str,
         fds: &Descriptors,
-    ) -> Result<(Number, u32, bool)> {
+    ) -> Result<(Number, OutputFormat)> {
         if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
             return self.math_output(expr);
         }
@@ -580,12 +652,12 @@ impl Shell<'_> {
         Ok(self.last_math)
     }
     pub fn math(&mut self, text: &str) -> Result<Number> {
-        self.math_output(text).map(|(value, _, _)| value)
+        self.math_output(text).map(|(value, _)| value)
     }
 
-    fn math_output(&mut self, text: &str) -> Result<(Number, u32, bool)> {
+    fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         if text.trim().is_empty() {
-            return Ok((Int(0), 10, true));
+            return Ok((Int(0), OutputFormat::default()));
         }
         // Each active user function suspends one parser. Its recursion is
         // bounded by FUNCNEST independently of recursive parameter values.
@@ -599,8 +671,7 @@ impl Shell<'_> {
                 rest: text,
                 shell: self,
                 c,
-                output_base: 10,
-                prefix: true,
+                format: OutputFormat::default(),
             };
             let v = p.expr(1, true, 0)?;
             if !p.rest.trim().is_empty() {
@@ -610,10 +681,10 @@ impl Shell<'_> {
                     "unexpected token"
                 }));
             }
-            Ok((p.value(&v, true)?, p.output_base, p.prefix))
+            Ok((p.value(&v, true)?, p.format))
         })();
         self.math_depth -= 1;
-        if let Ok((number, _, _)) = result {
+        if let Ok((number, _)) = result {
             self.last_math = number;
         }
         result

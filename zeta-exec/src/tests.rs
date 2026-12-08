@@ -97,6 +97,15 @@ fn posix_identifiers_affect_eval_assignments_expansions_and_pattern_classes() {
 }
 
 #[test]
+fn arithmetic_digit_groups_exclude_sign_radix_and_decimal_point() {
+    expect(
+        "setopt cbases; print $(( [#_] -1000000 )) $(( [#16_4] 65536*32768 )) $(( [#_2] -123.45678 )) $(( [##16_2] 65535 )) $(( [#_0] 1234 )) $(( 1000 ))",
+        0,
+        "-1_000_000 0x8000_0000 -1_23.45_67_8 FF_FF 1234 1000\n",
+    );
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

@@ -699,11 +699,7 @@ impl Shell<'_> {
                     if arithmetic {
                         let n = balanced(tail, '(', ')')?;
                         i += n;
-                        let (value, base, prefix) = self.math_word_output(&tail[2..n - 2], fds)?;
-                        let text = match value {
-                            arithmetic::Number::Int(i) => self.integer_text(i, base, prefix),
-                            _ => value.text(),
-                        };
+                        let text = self.math_text(&tail[2..n - 2], fds)?;
                         field.bytes.extend(text.bytes());
                         continue;
                     }
