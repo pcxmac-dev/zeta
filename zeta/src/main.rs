@@ -68,8 +68,8 @@ fn run(
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
-    if !command && args.is_empty() && (interactive || io::stdin().is_terminal()) && !(check || dump)
-    {
+    if !command && args.is_empty() && !(check || dump) {
+        script_input |= !interactive && !io::stdin().is_terminal();
         let mut session = if script_input {
             zeta_exec::Interactive::start_script(rcs)
         } else {
@@ -77,6 +77,10 @@ fn run(
         }
         .map_err(io_error)?;
         session.allow_process_replacement();
+        if script_input {
+            session.read_script_input().map_err(io_error)?;
+            return session.close().map_err(io_error);
+        }
         if !edit {
             session.disable_editor();
         }
@@ -84,7 +88,7 @@ fn run(
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
         while !session.exited() {
-            if !script_input && io::stdin().is_terminal() {
+            if io::stdin().is_terminal() {
                 if session.editor_enabled() && buffer.is_empty() {
                     let edited = session.edit(&mut zeta_exec::zle::Console::default());
                     return edited.and(session.close()).map_err(io_error);
@@ -110,17 +114,6 @@ fn run(
             if buffer.ends_with(b"\r\n") {
                 buffer.truncate(buffer.len() - 2);
                 buffer.push(b'\n');
-            }
-            if script_input {
-                match session
-                    .submit_script(&buffer, count == 0)
-                    .map_err(io_error)?
-                {
-                    zeta_exec::InputResult::Continue => continue,
-                    zeta_exec::InputResult::Exit => break,
-                    _ => buffer.clear(),
-                }
-                continue;
             }
             match session
                 .submit_with(&buffer, count == 0, |line| {

@@ -26,6 +26,35 @@ fn stream(s: &Interactive, fd: i32) -> String {
 }
 
 #[test]
+fn stdin_script_shares_its_offset_with_shell_reads() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    s.shell.options.remove("interactive");
+    let mut input = platform::file(&s.fds, 0).unwrap();
+    input.write_all(b"f() {\nread -r line\nprint -- \"$line\"\n}\nprint $LINENO\nf\nthis is data\nexit 7\nprint unreachable\n").unwrap();
+    input.rewind().unwrap();
+    s.read_script_input().unwrap();
+    assert_eq!(s.shell.last, 7);
+    assert_eq!(stream(&s, 1), "5\nthis is data\n");
+    assert!(stream(&s, 2).is_empty());
+}
+
+#[test]
+fn exported_tie_supplies_the_scalar_to_child_environments() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    submit(
+        &mut s,
+        "setopt typesettounset; typeset -xT T77_LIST t77_list; t77_list=(red green)",
+    );
+    assert_eq!(
+        s.shell.child_environment().get("T77_LIST"),
+        Some(std::ffi::OsStr::new("red:green"))
+    );
+    assert!(!s.shell.current("t77_list").exported);
+}
+
+#[test]
 fn interactive_expansion_errors_return_to_the_next_input() {
     let dir = tempdir().unwrap();
     let mut s = session(dir.path());

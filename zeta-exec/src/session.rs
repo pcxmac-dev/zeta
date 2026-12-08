@@ -91,7 +91,7 @@ impl Interactive {
     pub fn new(ignore_space: bool) -> io::Result<Self> {
         Self::start(ignore_space, true)
     }
-    /// Read complete commands incrementally on a tty opened with explicit +i.
+    /// Start a noninteractive session that shares stdin with its commands.
     pub fn start_script(rcs: bool) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
         s.shell.options.remove("interactive");
@@ -103,9 +103,57 @@ impl Interactive {
         s.shell.startup(&mut s.fds)?;
         Ok(s)
     }
+    pub fn read_script_input(&mut self) -> io::Result<()> {
+        use std::io::BufRead;
+        let mut reader = io::BufReader::with_capacity(1, self.stdin()?);
+        let mut buffer = Vec::new();
+        let mut first_line = 1;
+        while !self.exited() {
+            let count = reader.read_until(b'\n', &mut buffer)?;
+            if count == 0 && buffer.is_empty() {
+                break;
+            }
+            if buffer.ends_with(b"\r\n") {
+                buffer.truncate(buffer.len() - 2);
+                buffer.push(b'\n');
+            }
+            match self.submit_script_at(&buffer, count == 0, first_line)? {
+                InputResult::Continue => continue,
+                InputResult::Exit => break,
+                _ => {
+                    first_line += buffer.iter().filter(|&&b| b == b'\n').count();
+                    buffer.clear();
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn submit_script(&mut self, bytes: &[u8], eof: bool) -> io::Result<InputResult> {
-        let source = zeta_parse::decode_source(bytes);
-        match zeta_parse::parse(&source) {
+        self.submit_script_at(bytes, eof, 1)
+    }
+    fn submit_script_at(
+        &mut self,
+        bytes: &[u8],
+        eof: bool,
+        first_line: usize,
+    ) -> io::Result<InputResult> {
+        let expanded;
+        let input =
+            if self.shell.options.contains("aliases") && !self.shell.global_aliases.is_empty() {
+                expanded = match self.shell.expand_global_aliases(bytes, &mut vec![]) {
+                    Ok(source) => source,
+                    Err(err) => {
+                        self.shell.last = self.shell.report_at(err, &self.fds, first_line);
+                        return Ok(InputResult::Exit);
+                    }
+                };
+                expanded.as_slice()
+            } else {
+                bytes
+            };
+        let source = zeta_parse::decode_source(input);
+        let options = self.shell.parser_options();
+        let script = match zeta_parse::parse_with(&source, options) {
             Ok(ast) if !eof && ast.documents.iter().any(|doc| !doc.terminated) => {
                 return Ok(InputResult::Continue);
             }
@@ -117,10 +165,23 @@ impl Interactive {
             {
                 return Ok(InputResult::Continue);
             }
-            _ => {}
-        }
+            Ok(ast) => ast,
+            Err(e) => {
+                let line = first_line + source[..e.offset].bytes().filter(|&b| b == b'\n').count();
+                writeln!(platform::file(&self.fds, 2)?, "zsh:{line}: {}", e.message)?;
+                self.shell.last = 1;
+                return Ok(InputResult::Exit);
+            }
+        };
         let revision = self.shell.fd_revision;
-        if let Err(e) = self.shell.evaluate(bytes, "zsh", &self.fds, None) {
+        if let Err(e) = self.shell.evaluate_script(
+            &script,
+            &source,
+            "zsh",
+            &self.fds,
+            Some(first_line),
+            options,
+        ) {
             self.shell.last = self.shell.report(e, &self.fds, None);
             return Ok(InputResult::Exit);
         }
