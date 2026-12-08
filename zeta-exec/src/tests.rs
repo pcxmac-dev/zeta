@@ -74,6 +74,11 @@ fn emulation_reset_restores_rcs_after_fast_start() {
 #[test]
 fn nested_default_operands_retain_glob_quoting() {
     expect(
+        r#"v='\u65\123'; print -r ${(g:o:)v}; v='\u65\0123^X\C-x'; print -r ${(g::)v}; x='^X'; y='\C-\130'; [[ ${(g:c:)x} == ${(g:oe:)y} ]]"#,
+        0,
+        "eS\neS^X\\C-x\n",
+    );
+    expect(
         r#": >sample; setopt globsubst; p='sam*'; print ${p+"$p"} ${p+$p} ${~p+"$p"}; print ${absent:-"sam"*}"#,
         0,
         "sam* sample sample\nsample\n",
@@ -101,6 +106,11 @@ fn arithmetic_character_escapes_consume_one_character() {
 
 #[test]
 fn scalar_append_replaces_an_ordinary_association() {
+    expect(
+        "integer i=1; i+=(2 3); print ${(t)i} $i",
+        0,
+        "array 1 2 3\n",
+    );
     expect(
         "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",
         0,

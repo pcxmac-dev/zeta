@@ -793,6 +793,10 @@ impl Shell<'_> {
                 }
             }
         } else {
+            if matches!(data, Data::Array(_)) && !matches!(param.number, Numeric::None) {
+                param.number = Numeric::None;
+                param.numeric_value = None;
+            }
             if let Data::Association(old) = &param.data {
                 let pairs = data.fields();
                 if !pairs.len().is_multiple_of(2) {

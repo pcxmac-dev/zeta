@@ -55,12 +55,45 @@ pub(crate) fn output(echo: bool, mut args: &[Vec<u8>]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
-    decode_escapes(arg, out, echo, false)
+    decode_escapes(
+        arg,
+        out,
+        if echo {
+            EscapeMode::Echo
+        } else {
+            EscapeMode::Print
+        },
+    )
 }
-fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -> bool {
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum EscapeMode<'a> {
+    Print,
+    Echo,
+    PercentB,
+    Parameter(&'a [u8]),
+}
+
+pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>) -> bool {
+    let echo = mode == EscapeMode::Echo;
+    let flags = if let EscapeMode::Parameter(flags) = mode {
+        Some(flags)
+    } else {
+        None
+    };
+    let octal = flags.map_or(!echo, |f| f.contains(&b'o'));
+    let emacs = flags.map_or(!echo, |f| f.contains(&b'e'));
     let mut chars = arg.iter().copied().peekable();
     let (mut control, mut meta) = (false, false);
     while let Some(c) = chars.next() {
+        if c == b'^'
+            && !control
+            && flags.is_some_and(|f| f.contains(&b'c'))
+            && chars.peek().is_some()
+        {
+            control = true;
+            continue;
+        }
         let byte = if c != b'\\' {
             c
         } else {
@@ -71,7 +104,7 @@ fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -
             match c {
                 b'a' => 7,
                 b'b' => 8,
-                b'c' => return true,
+                b'c' if flags.is_none() => return true,
                 b'e' => 27,
                 b'E' if !echo => 27,
                 b'f' => 12,
@@ -80,7 +113,7 @@ fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -
                 b't' => 9,
                 b'v' => 11,
                 b'\\' => 92,
-                b'C' | b'M' if !echo => {
+                b'C' | b'M' if emacs => {
                     chars.next_if_eq(&b'-');
                     if c == b'C' {
                         control = true;
@@ -89,12 +122,12 @@ fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -
                     }
                     continue;
                 }
-                b'0'..=b'7' | b'x' | b'u' | b'U' if !echo || !matches!(c, b'1'..=b'7') => {
+                b'0'..=b'7' | b'x' | b'u' | b'U' if octal || !matches!(c, b'1'..=b'7') => {
                     let (radix, max, mut n) = match c {
                         b'x' => (16, 2, 0),
                         b'u' => (16, 4, 0),
                         b'U' => (16, 8, 0),
-                        _ if echo || conversion && c == b'0' => (8, 3, 0),
+                        _ if !octal || mode == EscapeMode::PercentB && c == b'0' => (8, 3, 0),
                         _ => (8, 2, u32::from(c - b'0')),
                     };
                     for _ in 0..max {
@@ -117,7 +150,7 @@ fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool, conversion: bool) -
                     n as u8
                 }
                 _ => {
-                    if echo {
+                    if echo || flags.is_some() {
                         out.push(b'\\');
                     }
                     c
@@ -544,7 +577,7 @@ impl Shell<'_> {
                     b'q' => expansion::quote_bytes(arg),
                     b'b' => {
                         let mut out = vec![];
-                        stop = decode_escapes(arg, &mut out, false, true);
+                        stop = decode_escapes(arg, &mut out, EscapeMode::PercentB);
                         out
                     }
                     b'c' => vec![arg.first().copied().unwrap_or(0)],

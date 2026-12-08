@@ -1014,6 +1014,7 @@ impl Shell<'_> {
         let mut flags = String::new();
         let mut join = None;
         let mut split = None;
+        let mut getkeys = None;
         if expr.starts_with('(') {
             let mut it = expr[1..].char_indices();
             loop {
@@ -1022,7 +1023,7 @@ impl Shell<'_> {
                     expr = &expr[i + 2..];
                     break;
                 }
-                if matches!(c, 's' | 'j') {
+                if matches!(c, 's' | 'j' | 'g') {
                     let (_, delim) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
                     let closing = match delim {
                         '(' => ')',
@@ -1038,6 +1039,13 @@ impl Shell<'_> {
                             break;
                         }
                         sep.push(ch);
+                    }
+                    if c == 'g' {
+                        if !sep.bytes().all(|f| b"eoc".contains(&f)) {
+                            return Err(Fault::error("error in flags"));
+                        }
+                        getkeys = Some(sep.into_bytes());
+                        continue;
                     }
                     let sep = if flags.contains('p')
                         && let Some(name) = sep.strip_prefix('$').filter(|n| params::identifier(n))
@@ -1248,6 +1256,7 @@ impl Shell<'_> {
                 } else if matches!(kind, b'+' | b'-')
                     && !length
                     && flags.is_empty()
+                    && getkeys.is_none()
                     && !split_words
                     && join.is_none()
                     && split.is_none()
@@ -1674,6 +1683,17 @@ impl Shell<'_> {
             }
             v => v.fields(),
         };
+        if let Some(key_flags) = &getkeys {
+            for field in &mut fields {
+                let mut decoded = Vec::new();
+                output::decode_escapes(
+                    field,
+                    &mut decoded,
+                    output::EscapeMode::Parameter(key_flags),
+                );
+                *field = decoded;
+            }
+        }
         if flags.contains('z') {
             let mut words = vec![];
             for value in fields {
