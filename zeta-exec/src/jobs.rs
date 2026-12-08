@@ -326,7 +326,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         script: &script,
         source: &source,
         first_line: 1,
-        rc_quotes: false,
+        parse_options: Default::default(),
         encoding: source.encoding(),
         name: "zsh",
         state,
@@ -489,12 +489,27 @@ impl Shell<'_> {
             }
             match func {
                 functions::Function::Defined(def) => {
-                    if def.rc_quotes {
-                        src.extend(b"setopt rcquotes\n");
+                    // Parse this definition with the options in effect when it was read.
+                    let mut options = Vec::new();
+                    for (name, enabled) in [
+                        ("rcquotes", def.parse_options.rc_quotes),
+                        ("cshjunkieloops", def.parse_options.csh_junkie_loops),
+                        ("cshjunkiequotes", def.parse_options.csh_junkie_quotes),
+                        ("ignorebraces", def.parse_options.ignore_braces),
+                        ("ignoreclosebraces", def.parse_options.ignore_close_braces),
+                    ] {
+                        if enabled {
+                            options.push(name);
+                        }
                     }
-                    src.extend_from_slice(&def.definition);
-                    if def.rc_quotes {
-                        src.extend(b"\nunsetopt rcquotes");
+                    let flags = options.join(" ");
+                    if !flags.is_empty() {
+                        src.extend(format!("setopt {flags}\n").bytes());
+                    }
+                    src.extend(b"eval ");
+                    literal(&mut src, &def.definition);
+                    if !flags.is_empty() {
+                        src.extend(format!("\nunsetopt {flags}").bytes());
                     }
                 }
                 functions::Function::Body { source, .. } => {

@@ -115,6 +115,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "clobberempty",
     "completeinword",
     "cprecedences",
+    "cshjunkieloops",
     "cshjunkiequotes",
     "cshnullglob",
     "debugbeforecmd",

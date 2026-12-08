@@ -27,10 +27,7 @@ impl Function {
     ) -> Result<()> {
         if let Self::Defined(def) = self {
             let source = zeta_parse::decode_source(&def.definition);
-            let options = zeta_parse::Options {
-                rc_quotes: def.rc_quotes,
-                ..Default::default()
-            };
+            let options = def.parse_options;
             let script =
                 zeta_parse::parse_with(&source, options).map_err(|e| Fault::error(e.message))?;
             let command = &script.list[0].first.commands[0];
@@ -244,10 +241,7 @@ impl Shell<'_> {
         let bytes = zeta_lex::read_script_from(file)
             .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
         let source = zeta_parse::decode_source(&bytes);
-        let options = zeta_parse::Options {
-            rc_quotes: self.options.contains("rcquotes"),
-            ..Default::default()
-        };
+        let options = self.parser_options();
         let script = zeta_parse::parse_with(&source, options).map_err(|e| {
             Fault::error(format!(
                 "{}:{}: {}",
@@ -285,7 +279,7 @@ impl Shell<'_> {
                         .count(),
                 ),
                 no_alias,
-                rc_quotes: options.rc_quotes,
+                parse_options: options,
                 definition: word::bytes(definition, source.encoding()).into(),
                 documents: script.documents[documents.clone()].to_vec(),
             });
@@ -491,7 +485,7 @@ impl Shell<'_> {
         }
         if reset {
             self.options
-                .retain(|v| matches!(v.as_str(), "interactive" | "norcs" | "zle"));
+                .retain(|v| matches!(v.as_str(), "interactive" | "zle"));
             self.options.extend(
                 [
                     "aliases",

@@ -170,7 +170,7 @@ impl Interactive {
             script: &EMPTY,
             source: "",
             first_line: 1,
-            rc_quotes: false,
+            parse_options: Default::default(),
             encoding: SourceEncoding::Utf8,
             name: "zsh",
             state: new_runtime("zsh", cwd, &[]),
@@ -284,8 +284,7 @@ impl Interactive {
         let options = zeta_parse::Options {
             interactive: true,
             interactive_comments: sh.options.contains("interactivecomments"),
-            rc_quotes: sh.options.contains("rcquotes"),
-            ..Default::default()
+            ..sh.parser_options()
         };
         let parsed = zeta_parse::parse_with(&source, options);
         if !eof
@@ -344,7 +343,7 @@ impl Interactive {
             script: &script,
             source: &source,
             first_line: 1,
-            rc_quotes: options.rc_quotes,
+            parse_options: options,
             encoding: source.encoding(),
             name: sh.name,
             state: sh.state.clone(),

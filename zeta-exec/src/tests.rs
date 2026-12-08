@@ -30,6 +30,24 @@ fn print_consumes_dash_terminator_and_format_overrides_columns() {
 }
 
 #[test]
+fn eval_and_saved_functions_use_csh_loop_syntax() {
+    expect(
+        "setopt cshjunkieloops; eval 'f() { for i in a b; print $i; end }'; unsetopt cshjunkieloops; f",
+        0,
+        "a\nb\n",
+    );
+}
+
+#[test]
+fn emulation_reset_restores_rcs_after_fast_start() {
+    expect(
+        "setopt norcs; emulate -R zsh; [[ -o rcs && ! -o norcs && -o noerrexit && ! -o errexit ]]",
+        0,
+        "",
+    );
+}
+
+#[test]
 fn scalar_append_replaces_an_ordinary_association() {
     expect(
         "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",

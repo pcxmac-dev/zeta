@@ -515,7 +515,7 @@ impl Shell<'_> {
             let tail = &raw[i..];
             let field = fields.last_mut().unwrap();
             if !literal_quotes && quote == Some(c) {
-                if c == '\'' && tail.starts_with('\'') && self.rc_quotes {
+                if c == '\'' && tail.starts_with('\'') && self.parse_options.rc_quotes {
                     field.bytes.push(b'\'');
                     i += 1;
                     continue;
@@ -871,12 +871,7 @@ impl Shell<'_> {
         };
         let bytes = word::bytes(code, self.encoding);
         let source = zeta_parse::decode_source(&bytes);
-        let options = zeta_parse::Options {
-            rc_quotes: self.options.contains("rcquotes"),
-            ignore_braces: self.options.contains("ignorebraces"),
-            ignore_close_braces: self.options.contains("ignoreclosebraces"),
-            ..Default::default()
-        };
+        let options = self.parser_options();
         let script = match zeta_parse::parse_with(&source, options) {
             Ok(script) => script,
             Err(e) => {
@@ -922,14 +917,7 @@ impl Shell<'_> {
         self.scopes.push(scope);
         self.eval_context.push("cmdsubst".into());
         let outer_line = self.line;
-        let status = self.evaluate_script(
-            &script,
-            &source,
-            self.name,
-            &redirected,
-            false,
-            options.rc_quotes,
-        );
+        let status = self.evaluate_script(&script, &source, self.name, &redirected, false, options);
         self.line = outer_line;
         self.eval_context.pop();
         let reply = if !capture && parameter.is_none() {

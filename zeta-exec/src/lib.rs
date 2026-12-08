@@ -125,7 +125,7 @@ struct Shell<'a> {
     script: &'a Script<'a>,
     source: &'a str,
     first_line: usize,
-    rc_quotes: bool,
+    parse_options: zeta_parse::Options,
     encoding: SourceEncoding,
     name: &'a str,
     state: Runtime,
@@ -144,7 +144,7 @@ struct CallFrame {
 struct Definition {
     location: SourceLocation,
     no_alias: bool,
-    rc_quotes: bool,
+    parse_options: zeta_parse::Options,
     definition: Arc<[u8]>,
     documents: Vec<zeta_lex::heredoc::HereDoc>,
 }
@@ -227,6 +227,19 @@ enum ErrorSuppression {
     None,
     Exit,
     ExitAndReturn,
+}
+
+impl Runtime {
+    fn parser_options(&self) -> zeta_parse::Options {
+        zeta_parse::Options {
+            rc_quotes: self.options.contains("rcquotes"),
+            csh_junkie_loops: self.options.contains("cshjunkieloops"),
+            csh_junkie_quotes: self.options.contains("cshjunkiequotes"),
+            ignore_braces: self.options.contains("ignorebraces"),
+            ignore_close_braces: self.options.contains("ignoreclosebraces"),
+            ..Default::default()
+        }
+    }
 }
 
 impl std::ops::Deref for Shell<'_> {
@@ -321,7 +334,7 @@ pub fn execute_cli_input(
         script,
         source: src,
         first_line: 1,
-        rc_quotes: false,
+        parse_options: Default::default(),
         encoding,
         name,
         state: new_runtime(
@@ -373,7 +386,7 @@ fn run(
         script,
         source,
         first_line: 1,
-        rc_quotes: state.options.contains("rcquotes"),
+        parse_options: state.parser_options(),
         encoding,
         name,
         state,
@@ -637,13 +650,7 @@ impl<'a> Shell<'a> {
         function: Option<&Definition>,
     ) -> Result<i32> {
         let source = zeta_parse::decode_source(bytes);
-        let options = zeta_parse::Options {
-            rc_quotes: function
-                .map_or_else(|| self.options.contains("rcquotes"), |def| def.rc_quotes),
-            ignore_braces: function.is_none() && self.options.contains("ignorebraces"),
-            ignore_close_braces: function.is_none() && self.options.contains("ignoreclosebraces"),
-            ..Default::default()
-        };
+        let options = function.map_or_else(|| self.parser_options(), |def| def.parse_options);
         let mut script = match zeta_parse::parse_with(&source, options) {
             Ok(script) => script,
             Err(error) => {
@@ -658,14 +665,7 @@ impl<'a> Shell<'a> {
         if let Some(def) = function {
             script.documents.clone_from(&def.documents);
         }
-        self.evaluate_script(
-            &script,
-            &source,
-            name,
-            fds,
-            function.is_some(),
-            options.rc_quotes,
-        )
+        self.evaluate_script(&script, &source, name, fds, function.is_some(), options)
     }
     fn evaluate_script(
         &mut self,
@@ -674,13 +674,13 @@ impl<'a> Shell<'a> {
         name: &str,
         fds: &Descriptors,
         function: bool,
-        rc_quotes: bool,
+        parse_options: zeta_parse::Options,
     ) -> Result<i32> {
         let mut nested = Shell {
             script,
             source,
             first_line: usize::from(!function),
-            rc_quotes,
+            parse_options,
             encoding: source.encoding(),
             name,
             state: self.state.clone(),
@@ -813,7 +813,7 @@ impl<'a> Shell<'a> {
                 && let Some(gap) = self.source.get(previous_end..start)
             {
                 if gap.contains('\n') {
-                    self.rc_quotes = self.options.contains("rcquotes");
+                    self.parse_options.rc_quotes = self.options.contains("rcquotes");
                 }
                 previous_end = start + item.source.len();
             }
@@ -1265,7 +1265,7 @@ impl<'a> Shell<'a> {
                     let saved = Definition {
                         location: location.clone(),
                         no_alias: self.no_alias,
-                        rc_quotes: self.rc_quotes,
+                        parse_options: self.parse_options,
                         definition: word::bytes(definition, self.encoding).into(),
                         documents: self.script.documents[documents.clone()].to_vec(),
                     };
