@@ -205,6 +205,15 @@ fn file_conditions_follow_links_and_inspect_the_inode() {
 }
 
 #[test]
+fn substring_patterns_select_start_direction_and_match_length() {
+    expect(
+        "x=aXbXc; print ${(S)x#X*} ${(S)x##X*} ${(S)x%X*} ${(S)x%%X*}; print ${(S)x//X*/+} ${x//X*/+}",
+        0,
+        "abXc a aXbc aXb\na+b+c a+\n",
+    );
+}
+
+#[test]
 fn single_word_expansion_preserves_explicit_split_delimiters() {
     expect(
         r#"a='x::y:z'

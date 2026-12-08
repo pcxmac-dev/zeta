@@ -26,6 +26,17 @@ fn stream(s: &Interactive, fd: i32) -> String {
 }
 
 #[test]
+fn interactive_expansion_errors_return_to_the_next_input() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    submit(&mut s, "f() {\n print ${1:?missing}; print unreachable;\n}");
+    submit(&mut s, "f; print unreachable");
+    submit(&mut s, "print next");
+    assert_eq!(stream(&s, 1), "next\n");
+    assert_eq!(stream(&s, 2), "f:1: 1: missing\n");
+}
+
+#[test]
 fn editor_can_recall_print_continue_and_accept() {
     let d = tempdir().unwrap();
     let mut s = session(d.path());

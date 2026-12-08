@@ -934,7 +934,7 @@ impl<'a> Shell<'a> {
     fn abort_expansion(&mut self) {
         self.jump = Some(if self.in_eval {
             Jump::EndEval
-        } else if self.editor.is_some() {
+        } else if self.options.contains("interactive") {
             Jump::Unsupported
         } else {
             Jump::Exit

@@ -1037,7 +1037,7 @@ impl Shell<'_> {
                     split = Some(vec![b'\n']);
                 } else if c == 'F' {
                     join = Some(vec![b'\n']);
-                } else if "AULkv@qQPoit%OnMNzVu~paebwW".contains(c)
+                } else if "AULkv@qQPoit%OnMSNzVu~paebwW".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1435,13 +1435,23 @@ impl Shell<'_> {
             for value in &mut values {
                 let subject = pattern::Subject::new(value);
                 let count = subject.len();
+                let replacement_end = if flags.contains('S') {
+                    pattern::End::Shortest
+                } else {
+                    pattern::End::Longest
+                };
                 if let Some(anchor) = anchor {
                     let range = if anchor == b'#' {
-                        self.match_at(&pat, &subject, 0, pattern::End::Longest, fds)?
+                        self.match_at(&pat, &subject, 0, replacement_end, fds)?
                             .map(|end| 0..end)
                     } else {
                         let mut found = None;
-                        for start in 0..=count {
+                        for step in 0..=count {
+                            let start = if flags.contains('S') {
+                                count - step
+                            } else {
+                                step
+                            };
                             if self
                                 .match_at(&pat, &subject, start, pattern::End::Full, fds)?
                                 .is_some()
@@ -1464,9 +1474,7 @@ impl Shell<'_> {
                     let mut out = vec![];
                     let mut i = 0;
                     loop {
-                        if let Some(end) =
-                            self.match_at(&pat, &subject, i, pattern::End::Longest, fds)?
-                        {
+                        if let Some(end) = self.match_at(&pat, &subject, i, replacement_end, fds)? {
                             out.extend(self.scalar(repl, fds)?);
                             if !longest {
                                 out.extend(subject.slice(end..count));
@@ -1490,53 +1498,31 @@ impl Shell<'_> {
                         }
                     }
                     *value = out;
-                } else if op == b'#' {
-                    let end = if longest {
+                } else {
+                    let substring = flags.contains('S');
+                    let end = if op == b'%' && !substring {
+                        pattern::End::Full
+                    } else if longest {
                         pattern::End::Longest
                     } else {
                         pattern::End::Shortest
                     };
-                    let matched = self.match_at(&pat, &subject, 0, end, fds)?;
-                    if flags.contains('N') {
-                        *value = matched.unwrap_or(0).to_string().into_bytes();
-                    } else if let Some(end) = matched {
-                        *value = subject
-                            .slice(if flags.contains('M') {
-                                0..end
-                            } else {
-                                end..count
-                            })
-                            .to_vec();
-                    } else if flags.contains('M') {
-                        value.clear();
-                    }
-                } else {
+                    let last_start = if op == b'#' && !substring { 0 } else { count };
+                    let reverse = op == b'%' && (substring || !longest);
                     let mut matched = None;
-                    for step in 0..=count {
-                        let start = if longest { step } else { count - step };
-                        if self
-                            .match_at(&pat, &subject, start, pattern::End::Full, fds)?
-                            .is_some()
-                        {
-                            matched = Some(start);
+                    for offset in 0..=last_start {
+                        let start = if reverse { count - offset } else { offset };
+                        if let Some(stop) = self.match_at(&pat, &subject, start, end, fds)? {
+                            matched = Some(start..stop);
                             break;
                         }
                     }
                     if flags.contains('N') {
-                        *value = matched
-                            .map_or(0, |start| count - start)
-                            .to_string()
-                            .into_bytes();
-                    } else if let Some(start) = matched {
-                        *value = subject
-                            .slice(if flags.contains('M') {
-                                start..count
-                            } else {
-                                0..start
-                            })
-                            .to_vec();
+                        *value = matched.map_or(0, |r| r.len()).to_string().into_bytes();
                     } else if flags.contains('M') {
-                        value.clear();
+                        *value = matched.map_or_else(Vec::new, |r| subject.slice(r).to_vec());
+                    } else if let Some(r) = matched {
+                        *value = [subject.slice(0..r.start), subject.slice(r.end..count)].concat();
                     }
                 }
             }
