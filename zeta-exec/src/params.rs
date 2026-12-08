@@ -1042,7 +1042,9 @@ impl Shell<'_> {
             }
             param.data = data;
         }
-        if let Some(Justification { width: width @ 0, .. }) = &mut param.justification
+        if let Some(Justification {
+            width: width @ 0, ..
+        }) = &mut param.justification
             && let Data::Scalar(v) = &param.data
         {
             *width = characters(v).len();
@@ -1359,9 +1361,16 @@ impl Parameter {
             let chars = characters(raw);
             let width = if width == 0 { chars.len() } else { width };
             if left {
-                let skip = chars.iter().take_while(|c| {
-                    if zero { c.as_slice() == b"0" } else { matches!(c.as_slice(), b" " | b"\t") }
-                }).count();
+                let skip = chars
+                    .iter()
+                    .take_while(|c| {
+                        if zero {
+                            c.as_slice() == b"0"
+                        } else {
+                            matches!(c.as_slice(), b" " | b"\t")
+                        }
+                    })
+                    .count();
                 let keep = width.min(chars.len() - skip);
                 value = chars[skip..skip + keep].concat();
                 value.extend(std::iter::repeat_n(b' ', width - keep));
@@ -1438,7 +1447,11 @@ impl Parameter {
         }
         if let Some(j) = self.justification {
             if j.left || !j.zero {
-                words.push(format!("{} justified {}", if j.left { "left" } else { "right" }, j.width));
+                words.push(format!(
+                    "{} justified {}",
+                    if j.left { "left" } else { "right" },
+                    j.width
+                ));
             }
             if j.zero {
                 words.push(format!("zero filled {}", j.width));

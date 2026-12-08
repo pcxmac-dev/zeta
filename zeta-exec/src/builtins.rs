@@ -407,10 +407,16 @@ impl Shell<'_> {
                     let (start, end) = self.indices(index, values.len())?;
                     let start = start.max(0) as usize;
                     if start < values.len() {
-                        let stop = end.saturating_add(1).clamp(start as i64, values.len() as i64);
+                        let stop = end
+                            .saturating_add(1)
+                            .clamp(start as i64, values.len() as i64);
                         values.splice(start..stop as usize, (!scalar).then(Vec::new));
                     }
-                    *data = if scalar { Data::Scalar(values.concat()) } else { Data::Array(values) };
+                    *data = if scalar {
+                        Data::Scalar(values.concat())
+                    } else {
+                        Data::Array(values)
+                    };
                 }
             }
             self.store_param(name, p, fds)?;

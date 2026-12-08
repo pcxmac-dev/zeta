@@ -36,11 +36,16 @@ struct Qualifiers {
     mark_dirs: bool,
     follow_links: bool,
     alternatives: Vec<Qualifiers>,
-    larger: Option<u64>,
+    size: Option<(std::cmp::Ordering, u64, bool)>,
     subscript: Option<String>,
-    modifiers: Vec<u8>,
+    modifiers: Vec<Modifier>,
     tests: Vec<(Vec<u8>, bool)>,
     full: Option<bool>,
+}
+
+enum Modifier {
+    Path(u8),
+    Substitute(super::modifiers::Substitution),
 }
 
 fn unquote(s: &[u8]) -> Vec<u8> {
@@ -60,6 +65,8 @@ fn unquote(s: &[u8]) -> Vec<u8> {
 // groups is a bare qualifier. Slash inside the pair is a file-type test.
 fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<usize> {
     let mut open = None;
+    let mut nested = 0;
+    let mut explicit = false;
     let mut ksh_operator = false;
     let mut escaped = false;
     for (i, &b) in s.iter().enumerate() {
@@ -70,14 +77,23 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<us
         }
         match b {
             b'\\' => escaped = true,
-            b'(' => open = (!ksh_operator).then_some(i),
+            b'(' if explicit => nested += 1,
+            b'(' => {
+                open = (!ksh_operator).then_some(i);
+                explicit = extended && s[i + 1..].starts_with(b"#q");
+            }
+            b')' if nested > 0 => nested -= 1,
+            b'|' if explicit => {}
             b'|' => open = None,
             b')' if i + 1 == s.len() => {
                 return open.filter(|&j| {
                     bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q")
                 });
             }
-            b')' => open = None,
+            b')' => {
+                open = None;
+                explicit = false;
+            }
             _ => {}
         }
         ksh_operator = ksh && b"@+!?*".contains(&b);
@@ -185,15 +201,25 @@ impl Qualifiers {
                     q.by_time = s[0] == b'm';
                     s = &s[1..];
                 }
-                b'L' if s.starts_with(b"+") => {
-                    let len = s[1..].iter().take_while(|c| c.is_ascii_digit()).count();
-                    q.larger = Some(
-                        std::str::from_utf8(&s[1..1 + len])
+                b'L' => {
+                    let comparison = match s.first() {
+                        Some(b'+') => std::cmp::Ordering::Greater,
+                        Some(b'-') => std::cmp::Ordering::Less,
+                        _ => std::cmp::Ordering::Equal,
+                    };
+                    if comparison != std::cmp::Ordering::Equal {
+                        s = &s[1..];
+                    }
+                    let len = s.iter().take_while(|c| c.is_ascii_digit()).count();
+                    q.size = Some((
+                        comparison,
+                        std::str::from_utf8(&s[..len])
                             .ok()
                             .and_then(|s| s.parse().ok())
                             .ok_or_else(|| Fault::error("invalid size qualifier"))?,
-                    );
-                    s = &s[1 + len..];
+                        negate,
+                    ));
+                    s = &s[len..];
                 }
                 b'[' => {
                     let end = s
@@ -207,8 +233,18 @@ impl Qualifiers {
                     );
                     s = &s[end + 1..];
                 }
+                b':' if s.starts_with(b"s") || s.starts_with(b"gs") || s.starts_with(b"fs") => {
+                    let raw = zeta_parse::decode_source(s);
+                    let (sub, tail) = super::modifiers::Substitution::parse(&raw)?;
+                    let used = raw[..raw.len() - tail.len()].chars().count();
+                    s = match raw.encoding() {
+                        zeta_lex::SourceEncoding::SingleByte => &s[used..],
+                        zeta_lex::SourceEncoding::Utf8 => &s[raw.len() - tail.len()..],
+                    };
+                    q.modifiers.push(Modifier::Substitute(sub));
+                }
                 b':' if s.first().is_some_and(|c| b"threP".contains(c)) => {
-                    q.modifiers.push(s[0]);
+                    q.modifiers.push(Modifier::Path(s[0]));
                     s = &s[1..];
                 }
                 _ => {
@@ -247,11 +283,9 @@ impl Qualifiers {
             meta
         };
         if let Some(full) = self.full
-            && (!meta.is_dir()
-                || fs::read_dir(path)
-                    .ok()
-                    .is_some_and(|mut entries| entries.next().is_some())
-                    != full)
+            && (meta.is_dir()
+                && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()))
+                != full
         {
             return Ok(false);
         }
@@ -268,7 +302,9 @@ impl Qualifiers {
                 }
             }
         }
-        Ok(self.larger.is_none_or(|n| meta.len() > n)
+        Ok(self
+            .size
+            .is_none_or(|(cmp, n, negate)| (meta.len().cmp(&n) == cmp) != negate)
             && self.types.iter().all(|b| match b {
                 b'.' => meta.is_file(),
                 b'/' => meta.is_dir(),
@@ -288,8 +324,20 @@ impl Qualifiers {
             }))
     }
 }
-fn modify(mut name: Vec<u8>, mods: &[u8], cwd: &Path) -> Result<Vec<u8>> {
-    for m in mods {
+fn modify(
+    mut name: Vec<u8>,
+    mods: &[Modifier],
+    shell: &mut Shell<'_>,
+    fds: &Descriptors,
+) -> Result<Vec<u8>> {
+    for modifier in mods {
+        let m = match modifier {
+            Modifier::Path(m) => m,
+            Modifier::Substitute(sub) => {
+                sub.apply(shell, &mut name, fds, true)?;
+                continue;
+            }
+        };
         while name.len() > 1 && name.ends_with(b"/") {
             name.pop();
         }
@@ -301,7 +349,7 @@ fn modify(mut name: Vec<u8>, mods: &[u8], cwd: &Path) -> Result<Vec<u8>> {
         match m {
             b'P' => {
                 name = word::directory_bytes(&super::platform::physical_path(
-                    &cwd.join(word::native(&name)?),
+                    &shell.cwd.join(word::native(&name)?),
                 )?)
             }
             b't' => {
@@ -647,7 +695,7 @@ impl Shell<'_> {
                         }
                         for value in values {
                             matches.push((
-                                modify(value, &q.modifiers, &self.cwd)?,
+                                modify(value, &q.modifiers, self, fds)?,
                                 if q.by_time {
                                     meta.modified().ok()
                                 } else {

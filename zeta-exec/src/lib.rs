@@ -12,6 +12,7 @@ mod zutil;
 pub use session::{InputResult, Interactive};
 mod glob;
 mod jobs;
+mod modifiers;
 mod zpty;
 pub use jobs::execute_worker;
 pub mod history;

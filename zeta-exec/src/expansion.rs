@@ -1605,38 +1605,22 @@ impl Shell<'_> {
                     .filter(|v| values.contains(v) == rest.starts_with(":*"))
                     .collect(),
             );
-        } else if rest.starts_with(":gs") || rest.starts_with(":s") && rest.len() > 2 {
+        } else if rest.starts_with(":gs")
+            || rest.starts_with(":fs")
+            || rest.starts_with(":s") && rest.len() > 2
+        {
             let mut modifiers = rest;
             let array = matches!(data, Data::Array(_));
             let mut fields = data.fields();
-            while !modifiers.is_empty() {
-                let global = modifiers.starts_with(":gs");
-                let raw = modifiers
-                    .strip_prefix(if global { ":gs" } else { ":s" })
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| Fault::error("unrecognized modifier"))?;
-                let delim = raw.chars().next().unwrap();
-                let mut parts = raw[delim.len_utf8()..].splitn(3, delim);
-                let from = parts.next().unwrap_or("");
-                let to = parts
-                    .next()
-                    .ok_or_else(|| Fault::error("invalid substitution modifier"))?;
-                let from = self.scalar(from, fds)?;
-                let to = self.scalar(to, fds)?;
-                modifiers = parts.next().unwrap_or("");
+            while let Some(raw) = modifiers.strip_prefix(':') {
+                let (sub, tail) = modifiers::Substitution::parse(raw)?;
                 for value in &mut fields {
-                    let mut pos = 0;
-                    while !from.is_empty()
-                        && let Some(at) = value[pos..].windows(from.len()).position(|v| v == from)
-                    {
-                        let at = pos + at;
-                        value.splice(at..at + from.len(), to.iter().copied());
-                        if !global {
-                            break;
-                        }
-                        pos = at + to.len();
-                    }
+                    sub.apply(self, value, fds, false)?;
                 }
+                modifiers = tail;
+            }
+            if !modifiers.is_empty() {
+                return Err(Fault::error("unrecognized modifier"));
             }
             data = if array {
                 Data::Array(fields)

@@ -61,6 +61,31 @@ fn unset_replaces_array_ranges_with_one_empty_element_and_erases_scalar_ranges()
 }
 
 #[test]
+fn filename_and_parameter_substitutions_share_anchors_captures_and_repetition() {
+    expect(
+        r#": >a.txt; : >b.txt
+        print *.txt(:gs/t/T/)
+        setopt extendedglob histsubstpattern
+        print *.txt(#q:s/#(#b)(?).txt/'x${match[1]}'/)
+        a=(a.txt b.txt); print ${a:s/#%(#b)(?).txt/${match[1]}!/}
+        s=abab; print ${s:fs/ab//}done"#,
+        0,
+        "a.TxT b.TxT\nxa xb\na! b!\ndone\n",
+    );
+}
+
+#[test]
+fn negated_full_directory_and_byte_size_qualifiers() {
+    expect(
+        r#": >empty; print -rn x >one
+        print *(^F); print *(/^F); print *(L0.); print *(L-2.); print *(^L0.)
+        : >sub/item; print *(F); print *(^F)"#,
+        0,
+        "empty one sub\nsub\nempty\nempty one\none\nsub\nempty one\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
