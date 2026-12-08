@@ -199,7 +199,7 @@ pub(crate) fn fixture_directory(path: &Path, inherited_access: &str) {
 #[cfg(test)]
 pub(crate) fn fixture_directory_acl(path: &Path, grants: &str) {
     let sid = current_sid_string().unwrap();
-    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid}){grants}")).unwrap();
+    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P{grants}(A;OICI;FA;;;{sid})")).unwrap();
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,

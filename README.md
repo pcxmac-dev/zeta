@@ -22,6 +22,8 @@ Run `cargo run -p xtask -- oracle --exec` in Linux or WSL to compare the same ca
 
 Run `cargo run -p xtask -- oracle --exec --suites all` on Linux to run every upstream suite under its own driver with both native zsh and zeta. On Windows use `cargo run -p xtask -- exec-corpus --suites all` for the zeta run. Replace `all` with comma-separated file stems such as `A01grammar,A06assign` to rerun specific suites. See the [Windows suite results](docs/T72.md).
 
+History saves require a file owned by the current user. On Windows, a file owned by the Administrators group, for example after an elevated save, is refused. Choose a user-owned `HISTFILE` to resume saving.
+
 ## Loading zsh plugins
 
 Source the plugin's original entry point from your `.zshrc`. Scripts see `ZSH_NAME=zsh`, the fork's `ZSH_VERSION` and `ZSH_PATCHLEVEL`, and zeta's own `ZETA_VERSION`.

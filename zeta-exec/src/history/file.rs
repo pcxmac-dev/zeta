@@ -481,6 +481,57 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"private marker\nprivate marker\n");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn append_rewrites_an_inherited_history_before_adding_records() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("shared");
+        crate::platform::fixture_directory(&parent, "FR");
+        let path = parent.join("history");
+        fs::write(&path, b"old\n").unwrap();
+        let original = parent.join("original");
+        fs::hard_link(&path, &original).unwrap();
+        assert!(!private_history(&File::open(&path).unwrap()).unwrap());
+        let mut history = History::default();
+        history.settings.save = 10;
+        history.record(b"new", 1);
+        history.write_file(&path, WriteMode::Append, false).unwrap();
+        assert_eq!(fs::read(original).unwrap(), b"old\n");
+        assert_eq!(fs::read(&path).unwrap(), b"old\nnew\n");
+        assert!(private_history(&File::open(path).unwrap()).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_refuses_to_grant_write_access_to_a_restricted_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("restricted");
+        // The parent permits replacement, but the inherited ACE denies file data writes.
+        crate::platform::fixture_directory_acl(&parent, "(D;OIIO;0x2;;;WD)");
+        let restricted = parent.join("inherited");
+        drop(
+            File::options()
+                .write(true)
+                .create_new(true)
+                .access_mode(FILE_GENERIC_READ)
+                .open(&restricted)
+                .unwrap(),
+        );
+        // Lock files need an ordinary writable directory. Both links share the DACL.
+        let path = root.path().join("history");
+        fs::hard_link(&restricted, &path).unwrap();
+        let mut history = History::default();
+        history.settings.save = 10;
+        history.record(b"new", 1);
+        let err = history
+            .write_file(&path, WriteMode::Replace, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::read(&path).unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn saves_under_a_broad_mode_restrict_the_new_history() {
