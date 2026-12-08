@@ -1441,7 +1441,10 @@ impl Shell<'_> {
             "let" => {
                 let mut truth = false;
                 for arg in args {
-                    truth = self.math(&String::from_utf8_lossy(arg))?.truth();
+                    truth = self
+                        .math(&String::from_utf8_lossy(arg))
+                        .map_err(|e| Fault { code: 2, ..e })?
+                        .truth();
                 }
                 Ok(i32::from(!truth))
             }

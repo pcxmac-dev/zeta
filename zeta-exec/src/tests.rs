@@ -172,6 +172,20 @@ fn indexed_pattern_flags_select_overlapping_or_global_matches() {
 }
 
 #[test]
+fn let_returns_two_for_math_errors_and_continues_the_script() {
+    let (status, out, err) =
+        eval("setopt nounset; let noexist==0; print status:$?; let 0; print zero:$?; let 1");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            0,
+            "status:2\nzero:1\n",
+            "zsh:1: noexist: parameter not set\n"
+        )
+    );
+}
+
+#[test]
 fn posix_identifiers_creates_scalars_for_untyped_arithmetic_assignments() {
     expect(
         "((a=2)); setopt posix_identifiers; ((b=3)); integer c; ((c=4)); print ${(t)a} ${(t)b} ${(t)c}",
