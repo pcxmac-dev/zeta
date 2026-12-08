@@ -231,6 +231,21 @@ fn worker_preamble_preserves_sticky_and_trace_attributes() {
 }
 
 #[test]
+fn test_builtin_reports_unconsumed_arguments_and_missing_bracket() {
+    for (cmd, name, message) in [
+        ("[ -n foo extra ]", "[", "too many arguments"),
+        ("test -n foo -a -z '' extra", "test", "too many arguments"),
+        ("test -o braceccl extra", "test", "too many arguments"),
+        ("[ -n yes", "[", "']' expected"),
+    ] {
+        let (status, out, err) = eval(&format!("eval \"{cmd}\"; print status=$?"));
+        assert_eq!(status.last, 0);
+        assert_eq!(out, "status=2\n");
+        assert_eq!(err, format!("(eval):{name}:1: {message}\n"));
+    }
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

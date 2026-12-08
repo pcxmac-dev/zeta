@@ -1486,13 +1486,17 @@ impl Shell<'_> {
                 Ok(i32::from(!truth))
             }
             "test" | "[" => {
+                let builtin = Some(if name == "[" { "[" } else { "test" });
                 let args = if name == "[" {
-                    args.strip_suffix(&[b"]".to_vec()])
-                        .ok_or_else(|| Fault::error("']' expected"))?
+                    args.strip_suffix(&[b"]".to_vec()]).ok_or_else(|| Fault {
+                        code: 2,
+                        builtin,
+                        ..Fault::error("']' expected")
+                    })?
                 } else {
                     args
                 };
-                Ok(i32::from(!self.test(args)?))
+                Ok(i32::from(!self.test(args, builtin)?))
             }
             "eval" => {
                 let outer = std::mem::replace(&mut self.in_eval, true);
@@ -2197,7 +2201,7 @@ impl Shell<'_> {
                 for w in arguments {
                     args.push(self.scalar(w, fds)?);
                 }
-                self.test(&args)
+                self.test(&args, None)
             }
             Condition::Binary {
                 left,
@@ -2216,12 +2220,12 @@ impl Shell<'_> {
                     Ok(hit != (*operator == "!="))
                 } else {
                     let value = self.scalar(right, fds)?;
-                    self.test(&[left, operator.as_bytes().into(), value])
+                    self.test(&[left, operator.as_bytes().into(), value], None)
                 }
             }
         }
     }
-    fn test(&mut self, args: &[Vec<u8>]) -> Result<bool> {
+    fn test(&mut self, args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
         match args {
             [] => Ok(false),
@@ -2327,17 +2331,32 @@ impl Shell<'_> {
                 )?
                 .truth())
             }
-            [open, inner @ .., close] if open == b"(" && close == b")" => self.test(inner),
+            [open, inner @ .., close] if open == b"(" && close == b")" => self.test(inner, builtin),
             _ => {
                 for op in [b"-o", b"-a"] {
-                    if let Some(i) = args.iter().position(|a| a == op) {
-                        let l = self.test(&args[..i])?;
-                        let r = self.test(&args[i + 1..])?;
+                    if let Some(i) = args
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find_map(|(i, arg)| (arg == op).then_some(i))
+                    {
+                        let l = self.test(&args[..i], builtin)?;
+                        let r = self.test(&args[i + 1..], builtin)?;
                         return Ok(if op == b"-o" { l || r } else { l && r });
                     }
                 }
                 if args[0] == b"!" {
-                    return Ok(!self.test(&args[1..])?);
+                    return Ok(!self.test(&args[1..], builtin)?);
+                }
+                if builtin.is_some()
+                    && args.len() > 2
+                    && matches!(args[0].as_slice(), [b'-', op] if b"abcdefghknoprstuvwxzLONGS".contains(op))
+                {
+                    return Err(Fault {
+                        code: 2,
+                        builtin,
+                        ..Fault::error("too many arguments")
+                    });
                 }
                 Err(Fault::error("invalid test expression"))
             }
