@@ -28,8 +28,17 @@ pub(crate) struct Redirections {
     pub changed: std::collections::BTreeSet<i32>,
     workers: Vec<thread::JoinHandle<io::Result<()>>>,
 }
-fn open_exclusive(path: &std::path::Path, allow_empty: bool) -> io::Result<File> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+fn open_exclusive(
+    path: &std::path::Path,
+    allow_empty: bool,
+    env: &platform::Environment,
+) -> io::Result<File> {
+    let options = platform::FileOpen {
+        write: true,
+        exclusive: true,
+        ..Default::default()
+    };
+    match options.open(path, env) {
         Err(exists) if exists.kind() == io::ErrorKind::AlreadyExists => {
             let file = OpenOptions::new().write(true).open(path)?;
             let meta = file.metadata()?;
@@ -180,30 +189,36 @@ impl Redirections {
                     }
                     "<" | "<>" | ">" | ">|" | ">!" | ">>" | ">>|" | ">>!" | "&>" | "&>>" | ">&" => {
                         both |= redir.operator == ">&";
-                        let mut opts = OpenOptions::new();
+                        let mut opts = platform::FileOpen::default();
                         match redir.operator {
-                            "<" => opts.read(true),
-                            "<>" => opts.read(true).write(true).create(true),
-                            "&>>" | ">>" => {
-                                opts.append(true).create(shell.options.contains("clobber"))
+                            "<" => opts.read = true,
+                            "<>" => {
+                                opts.read = true;
+                                opts.write = true;
+                                opts.create = true;
                             }
-                            ">>|" | ">>!" => opts.append(true).create(true),
-                            _ => opts.write(true).truncate(true).create(true),
+                            "&>>" | ">>" => {
+                                opts.append = true;
+                                opts.create = shell.options.contains("clobber");
+                            }
+                            ">>|" | ">>!" => {
+                                opts.append = true;
+                                opts.create = true;
+                            }
+                            _ => {
+                                opts.write = true;
+                                opts.truncate = true;
+                                opts.create = true;
+                            }
                         };
                         let path = word::file_path(&shell.cwd, word::native(&bytes)?);
                         let exclusive = matches!(redir.operator, ">" | ">&" | "&>")
                             && !shell.options.contains("clobber");
                         let allow_empty = shell.options.contains("clobberempty");
-                        let file = if redir.operator == "<" {
-                            opts.open(&path)
+                        let file = if exclusive {
+                            open_exclusive(&path, allow_empty, &shell.environment)
                         } else {
-                            shell.environment.with_creation_mask(|| {
-                                if exclusive {
-                                    open_exclusive(&path, allow_empty)
-                                } else {
-                                    opts.open(&path)
-                                }
-                            })
+                            opts.open(&path, &shell.environment)
                         };
                         Arc::new(file.map_err(|e| Fault::path(&name, e))?)
                     }

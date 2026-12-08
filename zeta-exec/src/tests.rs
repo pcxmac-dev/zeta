@@ -13,7 +13,7 @@ fn eval(source: &str) -> (Status, String, String) {
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
-fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
+pub(super) fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();

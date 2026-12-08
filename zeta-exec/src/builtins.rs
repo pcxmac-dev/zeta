@@ -909,18 +909,7 @@ impl Shell<'_> {
                     [] => {
                         let mask = match self.environment.creation_mask {
                             Some(mask) => mask,
-                            None => {
-                                let status = std::fs::read_to_string("/proc/thread-self/status")?;
-                                status
-                                    .lines()
-                                    .find_map(|line| {
-                                        u32::from_str_radix(line.strip_prefix("Umask:")?.trim(), 8)
-                                            .ok()
-                                    })
-                                    .ok_or_else(|| {
-                                        Fault::error("cannot read the inherited umask")
-                                    })?
-                            }
+                            None => platform::inherited_mask()?,
                         };
                         writeln!(
                             platform::file(fds, 1)?,

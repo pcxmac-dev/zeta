@@ -1,9 +1,25 @@
 use super::*;
+#[cfg(target_os = "linux")]
+mod mask;
+#[cfg(target_os = "linux")]
+pub(crate) use mask::inherited_mask;
+#[cfg(target_os = "linux")]
+pub(super) use mask::masked_open;
+
+#[cfg(target_os = "linux")]
+pub(super) fn isolate_fs() -> io::Result<()> {
+    if unsafe { libc::unshare(libc::CLONE_FS) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
 
 #[cfg(target_os = "linux")]
 pub(super) fn with_creation_mask<T: Send>(
     mask: u32,
-    operation: impl FnOnce() -> io::Result<T> + Send,
+    isolate: impl FnOnce() -> io::Result<()> + Send,
+    operation: impl FnOnce(Option<u32>) -> io::Result<T> + Send,
 ) -> io::Result<T> {
     // umask belongs to the filesystem context shared by ordinary threads.
     // Isolate just this open or spawn so parallel shells keep their own mask.
@@ -12,13 +28,16 @@ pub(super) fn with_creation_mask<T: Send>(
             .spawn_scoped(scope, move || {
                 // SAFETY: neither call takes pointers. Once unshare succeeds,
                 // changing this thread's mask cannot affect the embedding process.
+                if let Err(err) = isolate() {
+                    return match err.raw_os_error() {
+                        Some(libc::EPERM | libc::EACCES | libc::ENOSYS) => operation(Some(mask)),
+                        _ => Err(err),
+                    };
+                }
                 unsafe {
-                    if libc::unshare(libc::CLONE_FS) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
                     libc::umask(mask);
                 }
-                operation()
+                operation(None)
             })?
             .join()
             .expect("filesystem operation panicked")
@@ -192,7 +211,17 @@ pub(super) fn spawn(
     environment: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
-    environment.with_creation_mask(|| spawn_child(path, name, args, cwd, fds, environment, launch))
+    #[cfg(target_os = "linux")]
+    {
+        environment.with_creation_mask(|mask| match mask {
+            Some(mask) => {
+                mask::spawn_in_child(path, name, args, cwd, fds, environment, launch, mask)
+            }
+            None => spawn_child(path, name, args, cwd, fds, environment, launch),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    spawn_child(path, name, args, cwd, fds, environment, launch)
 }
 
 fn spawn_child(
@@ -204,6 +233,10 @@ fn spawn_child(
     environment: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(probe) = environment.probe_spawn_mask {
+        return Err(probe(None));
+    }
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
         .entries()

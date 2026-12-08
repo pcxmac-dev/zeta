@@ -473,7 +473,7 @@ impl Shell<'_> {
         }
     }
     fn sysopen(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let mut opts = std::fs::OpenOptions::new();
+        let mut opts = platform::FileOpen::default();
         let mut write = false;
         let mut read = false;
         let mut dest = None;
@@ -490,7 +490,7 @@ impl Shell<'_> {
                     b'r' => read = true,
                     b'w' => write = true,
                     b'a' => {
-                        opts.append(true);
+                        opts.append = true;
                         write = true;
                     }
                     b'u' | b'o' | b'm' => {
@@ -505,11 +505,7 @@ impl Shell<'_> {
                         } else if f == b'm' {
                             let mode = u32::from_str_radix(s, 8)
                                 .map_err(|_| Fault::error("invalid mode"))?;
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::OpenOptionsExt;
-                                opts.mode(mode);
-                            }
+                            opts.mode = Some(mode);
                             #[cfg(windows)]
                             {
                                 if mode != 0o666 {
@@ -520,13 +516,13 @@ impl Shell<'_> {
                             for key in s.split(',') {
                                 match key {
                                     "creat" | "create" => {
-                                        opts.create(true);
+                                        opts.create = true;
                                     }
                                     "trunc" | "truncate" => {
-                                        opts.truncate(true);
+                                        opts.truncate = true;
                                     }
                                     "excl" => {
-                                        opts.create_new(true);
+                                        opts.exclusive = true;
                                     }
                                     _ => {
                                         return Err(Fault::unsupported(format!(
@@ -561,14 +557,12 @@ impl Shell<'_> {
             return Err(Fault::error(format!("read-only variable: {target}")));
         }
         let path = self.cwd.join(word::native(path)?);
-        opts.read(read || !write).write(write);
-        let file = self
-            .environment
-            .with_creation_mask(|| opts.open(&path))
-            .map_err(|e| Fault {
-                code: 2,
-                ..Fault::path(&path.to_string_lossy(), e)
-            })?;
+        opts.read = read || !write;
+        opts.write = write;
+        let file = opts.open(&path, &self.environment).map_err(|e| Fault {
+            code: 2,
+            ..Fault::path(&path.to_string_lossy(), e)
+        })?;
         if variable {
             self.assign(target, scalar(fd), false, fds)?;
         }

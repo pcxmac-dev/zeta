@@ -95,6 +95,8 @@ pub(crate) struct JobStage {
     pub state: JobState,
 }
 #[cfg(target_os = "linux")]
+pub(crate) use unix::inherited_mask;
+#[cfg(target_os = "linux")]
 pub(crate) use unix::locale_info;
 
 pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
@@ -138,6 +140,43 @@ pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
 }
 pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 
+#[derive(Default)]
+pub(crate) struct FileOpen {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub create: bool,
+    pub exclusive: bool,
+    pub truncate: bool,
+    pub mode: Option<u32>,
+}
+
+impl FileOpen {
+    pub fn open(&self, path: &Path, environment: &Environment) -> io::Result<File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(self.read)
+            .write(self.write)
+            .append(self.append)
+            .create(self.create)
+            .create_new(self.exclusive)
+            .truncate(self.truncate);
+        #[cfg(unix)]
+        if let Some(mode) = self.mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(target_os = "linux")]
+        if self.create || self.exclusive {
+            return environment.with_creation_mask(|fallback| match fallback {
+                Some(mask) => unix::masked_open(path, self, &mut opts, mask),
+                None => opts.open(path),
+            });
+        }
+        let _ = environment;
+        opts.open(path)
+    }
+}
+
 // Subshells and upstream pipeline stages inherit a snapshot. Writes are local
 // to that shell until it passes the environment block to an external child.
 #[derive(Clone, Default)]
@@ -145,6 +184,10 @@ pub(crate) struct Environment {
     values: Arc<BTreeMap<OsString, OsString>>,
     #[cfg(target_os = "linux")]
     pub creation_mask: Option<u32>,
+    #[cfg(all(test, target_os = "linux"))]
+    refuse_mask_isolation: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    probe_spawn_mask: Option<fn(Option<u32>) -> io::Error>,
     #[cfg(target_os = "linux")]
     pub limits: BTreeMap<u32, [u64; 2]>,
     #[cfg(target_os = "linux")]
@@ -159,21 +202,35 @@ impl Environment {
             values: Arc::new(env::vars_os().collect()),
             #[cfg(target_os = "linux")]
             creation_mask: None,
+            #[cfg(all(test, target_os = "linux"))]
+            refuse_mask_isolation: false,
+            #[cfg(all(test, target_os = "linux"))]
+            probe_spawn_mask: None,
             #[cfg(target_os = "linux")]
             limits: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             limit_worker: None,
         }
     }
-    pub fn with_creation_mask<T: Send>(
+    #[cfg(target_os = "linux")]
+    fn with_creation_mask<T: Send>(
         &self,
-        operation: impl FnOnce() -> io::Result<T> + Send,
+        operation: impl FnOnce(Option<u32>) -> io::Result<T> + Send,
     ) -> io::Result<T> {
-        #[cfg(target_os = "linux")]
         if let Some(mask) = self.creation_mask {
-            return unix::with_creation_mask(mask, operation);
+            return unix::with_creation_mask(
+                mask,
+                || {
+                    #[cfg(test)]
+                    if self.refuse_mask_isolation {
+                        return Err(io::Error::from_raw_os_error(libc::EPERM));
+                    }
+                    unix::isolate_fs()
+                },
+                operation,
+            );
         }
-        operation()
+        operation(None)
     }
     fn key(&self, name: &str) -> OsString {
         #[cfg(windows)]
