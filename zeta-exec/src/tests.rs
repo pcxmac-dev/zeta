@@ -61,13 +61,11 @@ fn check_math_recursion() {
         "1307674368000\n",
     );
     let (status, out, err) = eval(
-        "FUNCNEST=50; again() { print -r -- $1; (( again($1 + 1) )); }; functions -M again 1 1; print $(( again(1) ))",
+        "FUNCNEST=50; again() { print -r -- $1; (( again($1 + 1) )); }; functions -M again 1 1; (( 7 )); print $(( again(1) )); print after $?",
     );
-    assert_eq!(
-        out.lines().collect::<Vec<_>>(),
-        (1..=50).map(|n| n.to_string()).collect::<Vec<_>>()
-    );
-    assert_ne!(status.last, 0);
+    assert_eq!(status.last, 0, "{err}");
+    let calls: String = (1..=50).map(|n| format!("{n}\n")).collect();
+    assert_eq!(out, format!("{calls}0\nafter 0\n"));
     assert_eq!(err.lines().count(), 1, "{err}");
     assert!(
         err.contains("maximum nested function level reached"),

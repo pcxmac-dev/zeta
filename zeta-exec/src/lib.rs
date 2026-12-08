@@ -1705,7 +1705,7 @@ impl<'a> Shell<'a> {
             .and_then(|v| std::str::from_utf8(&v.scalar()).ok()?.parse::<usize>().ok());
         if self.calls >= limit.unwrap_or(500).min(500) {
             if self.math_calls != 0 {
-                self.abort_expansion();
+                self.last_math = arithmetic::Number::Int(0);
             }
             return Err(Fault::error("maximum nested function level reached"));
         }
