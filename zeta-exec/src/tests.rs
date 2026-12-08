@@ -50,6 +50,17 @@ fn justified_declarations_preserve_raw_values_and_measure_characters() {
 }
 
 #[test]
+fn unset_replaces_array_ranges_with_one_empty_element_and_erases_scalar_ranges() {
+    expect(
+        r#"a=(one two three four); typeset -n r=a; unset 'r[2,3]' 'r[20]'; typeset -p a
+        v=mañana; typeset -n p=v; unset 'p[-4,-3]'; print $v
+        unset 'missing[1]'; print ${+missing}"#,
+        0,
+        "typeset -a a=( one '' four )\nmana\n0\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

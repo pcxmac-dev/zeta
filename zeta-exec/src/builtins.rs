@@ -394,20 +394,24 @@ impl Shell<'_> {
                 Data::Association(map) => {
                     map.remove(&self.scalar(index, fds)?);
                 }
-                Data::Array(values) => {
-                    let i = self.math(index)?.integer();
-                    let i = if i < 0 {
-                        values.len() as i64 + i
-                    } else {
-                        i - 1
-                    };
-                    if let Ok(i) = usize::try_from(i)
-                        && i < values.len()
-                    {
-                        values.remove(i);
+                data => {
+                    if self.get(name).is_none() {
+                        return Ok(());
                     }
+                    let scalar = matches!(data, Data::Scalar(_));
+                    let mut values = match data {
+                        Data::Scalar(bytes) => params::characters(bytes),
+                        Data::Array(values) => std::mem::take(values),
+                        Data::Association(_) => unreachable!(),
+                    };
+                    let (start, end) = self.indices(index, values.len())?;
+                    let start = start.max(0) as usize;
+                    if start < values.len() {
+                        let stop = end.saturating_add(1).clamp(start as i64, values.len() as i64);
+                        values.splice(start..stop as usize, (!scalar).then(Vec::new));
+                    }
+                    *data = if scalar { Data::Scalar(values.concat()) } else { Data::Array(values) };
                 }
-                _ => {}
             }
             self.store_param(name, p, fds)?;
         } else {
