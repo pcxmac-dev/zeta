@@ -1662,7 +1662,8 @@ impl Shell<'_> {
         if flags.contains('e') {
             let mut expanded = Vec::new();
             for field in fields {
-                let words = self.fields(&String::from_utf8_lossy(&field), fds, Mode::Argument)?;
+                let nested_mode = if quoted { Mode::Scalar } else { Mode::Argument };
+                let words = self.fields(&String::from_utf8_lossy(&field), fds, nested_mode)?;
                 array |= words.len() != 1;
                 expanded.extend(words.into_iter().map(|word| word.bytes));
             }

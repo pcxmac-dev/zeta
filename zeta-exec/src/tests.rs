@@ -301,6 +301,26 @@ fn cdablevars_uses_an_absolute_named_prefix_after_directory_lookup() {
 }
 
 #[test]
+fn line_subscripts_select_complete_lines_in_scalar_conditions() {
+    expect(
+        r#"devices=$'a path\n\nb path'; [[ $devices[(f)1] = 'a path' ]] || exit 3
+           print -r -- "$devices[(f)-1]"; print -r -- "$devices[(f)1,(f)2]""#,
+        0,
+        "b path\na path\n\nb path\n",
+    );
+}
+
+#[test]
+fn quoted_evaluation_preserves_multiline_command_substitution() {
+    expect(
+        r#"f() { print hi; }; spec='$(functions)'; definitions=$(typeset -f)
+           [[ "${(e)spec}" = "$definitions" ]] && print same"#,
+        0,
+        "same\n",
+    );
+}
+
+#[test]
 fn single_word_expansion_preserves_explicit_split_delimiters() {
     expect(
         r#"a='x::y:z'

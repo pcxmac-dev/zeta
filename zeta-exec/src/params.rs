@@ -128,7 +128,8 @@ pub(super) fn subscript_flag(flag: &str) -> bool {
     flag.starts_with("ib:")
         || matches!(
             flag,
-            "e" | "r"
+            "f" | "e"
+                | "r"
                 | "re"
                 | "er"
                 | "R"
@@ -900,6 +901,56 @@ impl Shell<'_> {
         } else {
             ("", sub)
         };
+        if flag == "f"
+            || sub
+                .split_once(',')
+                .is_some_and(|(_, end)| end.starts_with("(f)"))
+        {
+            let (first, end) = sub
+                .split_once(',')
+                .map_or((sub, None), |(a, b)| (a, Some(b)));
+            if let Data::Scalar(value) = &data {
+                let lines = expansion::field_ranges(value, b"\n", &[]);
+                let chars = characters(value);
+                let mut offset = 0;
+                let chars: Vec<_> = chars
+                    .iter()
+                    .map(|c| {
+                        let start = offset;
+                        offset += c.len();
+                        start..offset
+                    })
+                    .collect();
+                let mut locate = |expr: &str,
+                                  line: bool|
+                 -> Result<Option<std::ops::Range<usize>>> {
+                    let ranges = if line { &lines } else { &chars };
+                    let text = self.scalar(expr, fds)?;
+                    let (index, _) = self.indices(&String::from_utf8_lossy(&text), ranges.len())?;
+                    Ok(usize::try_from(index)
+                        .ok()
+                        .and_then(|i| ranges.get(i))
+                        .cloned())
+                };
+                let Some(start) = locate(first, flag == "f")? else {
+                    return Ok(None);
+                };
+                let last = if let Some(end) = end {
+                    let expr = end.strip_prefix("(f)");
+                    locate(expr.unwrap_or(end), expr.is_some())?.map_or(value.len(), |r| r.end)
+                } else {
+                    start.end
+                };
+                return Ok(Some(Data::Scalar(
+                    value.get(start.start..last).unwrap_or_default().to_vec(),
+                )));
+            }
+            let subscript = match end {
+                Some(end) => format!("{first},{}", end.strip_prefix("(f)").unwrap_or(end)),
+                None => first.to_owned(),
+            };
+            return self.subscript(data, &subscript, fds);
+        }
         let (flag, from) =
             if let Some(n) = flag.strip_prefix("ib:").and_then(|s| s.strip_suffix(':')) {
                 ("i", self.math(n)?.integer().max(1) as usize - 1)
