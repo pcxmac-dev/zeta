@@ -42,6 +42,7 @@ pub(super) enum Mode {
     HereDoc,
     Scalar,
     ParameterOperand,
+    GlobAssignment,
     Arithmetic,
     Pattern,
 }
@@ -233,6 +234,9 @@ impl Field {
             out.push(b);
         }
         out
+    }
+    pub(super) fn assignment_pattern(&self, extended: bool) -> bool {
+        self.bytes != b"[" && glob::magic(&self.pattern(true), extended)
     }
     pub(super) fn filenames(
         self,
@@ -792,7 +796,10 @@ impl Shell<'_> {
                         || c == '=' && field.bytes.is_empty() && self.options.contains("equals")
                         || matches!(
                             mode,
-                            Mode::Pattern | Mode::Argument | Mode::ParameterOperand
+                            Mode::Pattern
+                                | Mode::Argument
+                                | Mode::ParameterOperand
+                                | Mode::GlobAssignment
                         ) && c.is_ascii()
                             && pattern::META.contains(&(c as u8))
                         || !single

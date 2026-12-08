@@ -64,6 +64,23 @@ fn funcnest_ends_noninteractive_input_after_the_diagnostic() {
 }
 
 #[test]
+fn glob_assign_recreates_only_parameters_assigned_a_pattern() {
+    let dir = tempdir().unwrap();
+    for name in ["item1", "item2"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    let (status, out, err) = eval_at(
+        "setopt globassign; integer n one both; n=2+5; one=*1; both=item*; typeset -p n one both; typeset literal=item*; quoted='item*'; unsetopt globassign; plain=item*; print -r -- $literal $quoted $plain",
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "typeset -i n=7\ntypeset one=item1\ntypeset -a both=( item1 item2 )\nitem* item* item*\n"
+    );
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

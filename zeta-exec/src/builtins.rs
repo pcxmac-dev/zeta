@@ -65,6 +65,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "unhash",
 ];
 enum Initializer {
+    Globbed(Data),
     Value(Data),
     Indexed(Vec<ArrayItem>),
 }
@@ -336,6 +337,32 @@ impl Shell<'_> {
             append,
         })
     }
+    fn glob_assignment(&mut self, raw: &str, fds: &Descriptors) -> Result<Initializer> {
+        let fields = self.fields(raw, fds, expansion::Mode::GlobAssignment)?;
+        if !fields
+            .first()
+            .is_some_and(|f| f.assignment_pattern(self.options.contains("extendedglob")))
+        {
+            let value = fields
+                .into_iter()
+                .map(|f| f.bytes)
+                .collect::<Vec<_>>()
+                .join(&b' ');
+            return Ok(Initializer::Value(Data::Scalar(value)));
+        }
+        let mut matches = vec![];
+        let mut group = glob::Group::default();
+        for field in fields {
+            field.filenames(self, true, &mut group, &mut matches)?;
+        }
+        group.finish()?;
+        Ok(Initializer::Globbed(if matches.len() <= 1 {
+            Data::Scalar(matches.pop().unwrap_or_default())
+        } else {
+            Data::Array(matches)
+        }))
+    }
+
     fn unset_parameter(
         &mut self,
         name: &str,
@@ -418,6 +445,14 @@ impl Shell<'_> {
         let items = match data {
             Initializer::Value(data) if !append => return self.pipeline_assign(name, data, fds),
             Initializer::Value(data) => return self.assign(name, data, append, fds),
+            Initializer::Globbed(data) => {
+                return self.with_reference(name, |shell, target| {
+                    if !target.contains('[') {
+                        shell.unset_parameter(target, None, fds)?;
+                    }
+                    shell.assign(target, data, append, fds)
+                });
+            }
             Initializer::Indexed(items) => items,
         };
         self.with_reference(name, |s, n| s.initialize_indexed(n, items, append, fds))
@@ -598,14 +633,19 @@ impl Shell<'_> {
         group.finish()?;
         // Prefix assignment RHSs expand in order after command arguments.
         for (name, value, append) in prefix {
-            let a = self.assignment_value(name, value, append, fds)?;
+            let data = match value {
+                Value::Scalar(raw) if generate && self.options.contains("globassign") => {
+                    self.glob_assignment(raw, fds)?
+                }
+                _ => self.assignment_value(name, value, append, fds)?.data,
+            };
             let base = name.split('[').next().unwrap();
             if !words.is_empty() {
                 saved
                     .entry(base.to_owned())
                     .or_insert_with(|| self.snapshot(base));
             }
-            self.initialize(name, a.data, append, fds)?;
+            self.initialize(name, data, append, fds)?;
             if !declaring && !words.is_empty() || self.options.contains("allexport") {
                 let mut p = self.current(base);
                 p.exported = true;

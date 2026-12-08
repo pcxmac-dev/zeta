@@ -306,7 +306,7 @@ fn modify(mut name: Vec<u8>, mods: &[u8], cwd: &Path) -> Result<Vec<u8>> {
     Ok(name)
 }
 
-fn magic(s: &[u8], extended: bool) -> bool {
+pub(super) fn magic(s: &[u8], extended: bool) -> bool {
     let mut iter = s.iter().copied().enumerate();
     while let Some((i, c)) = iter.next() {
         if c == b'\\' {
