@@ -63,6 +63,45 @@ fn declarations_identify_bindings_outside_the_current_scope() {
 }
 
 #[test]
+fn current_shell_substitutions_restore_local_bindings_and_share_the_callers_argv() {
+    expect(
+        r#"set -- first second
+           REPLY=outside
+           print -r -- ${| local private=hidden; REPLY=$1; shift; return 17 } $REPLY $? $1 "${+private}"
+           print -rl -- ${{words} words=('a b' c) } "${#words}"
+           saved=${| return 23 }
+           print $?"#,
+        0,
+        "first outside 17 second 0\na b\nc\n2\n23\n",
+    );
+    expect("print never ${ exit 31 }; print unreachable", 31, "");
+}
+
+#[test]
+fn current_shell_stdout_preserves_newlines_according_to_quote_and_emulation() {
+    expect(
+        r#"print -r -- "A${ printf 'x\n\n' }B"
+           captured=${ printf 'x\n\n' }
+           print -r -- "C${captured}D"
+           (emulate ksh; print -r -- "E${ printf 'x\n\n' }F")"#,
+        0,
+        "Ax\n\nB\nCx\nD\nExF\n",
+    );
+}
+
+#[test]
+fn here_document_keeps_literal_quotes_and_nested_command_quoting() {
+    expect(
+        r#"read -rd '' value <<END
+literal \" and "${| REPLY=$'a\nb' }"
+END
+print -rn -- "$value""#,
+        0,
+        "literal \\\" and \"a\nb\"",
+    );
+}
+
+#[test]
 fn named_directory_table_lists_matches_and_expands_tildes() {
     expect(
         "hash -d second=/two-words first=/one; hash -dm 's*'; print ~first/sub; unhash -d first; hash -dL; hash -rd; hash -d",

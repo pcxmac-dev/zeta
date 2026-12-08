@@ -603,6 +603,8 @@ impl<'a> Shell<'a> {
         let options = zeta_parse::Options {
             rc_quotes: function
                 .map_or_else(|| self.options.contains("rcquotes"), |def| def.rc_quotes),
+            ignore_braces: function.is_none() && self.options.contains("ignorebraces"),
+            ignore_close_braces: function.is_none() && self.options.contains("ignoreclosebraces"),
             ..Default::default()
         };
         let mut script = match zeta_parse::parse_with(&source, options) {
@@ -619,16 +621,34 @@ impl<'a> Shell<'a> {
         if let Some(def) = function {
             script.documents.clone_from(&def.documents);
         }
+        self.evaluate_script(
+            &script,
+            &source,
+            name,
+            fds,
+            function.is_some(),
+            options.rc_quotes,
+        )
+    }
+    fn evaluate_script(
+        &mut self,
+        script: &Script<'_>,
+        source: &zeta_parse::DecodedSource<'_>,
+        name: &str,
+        fds: &Descriptors,
+        function: bool,
+        rc_quotes: bool,
+    ) -> Result<i32> {
         let mut nested = Shell {
-            script: &script,
-            source: &source,
-            first_line: usize::from(function.is_none()),
-            rc_quotes: options.rc_quotes,
+            script,
+            source,
+            first_line: usize::from(!function),
+            rc_quotes,
             encoding: source.encoding(),
             name,
             state: self.state.clone(),
         };
-        let result = if function.is_some() {
+        let result = if function {
             let cmd = &script.list[0].first.commands[0];
             let Form::Function { body, .. } = &cmd.form else {
                 return Err(Fault::error("invalid function definition"));
@@ -800,7 +820,7 @@ impl<'a> Shell<'a> {
                             if self.options.contains("errexit") {
                                 self.jump = Some(Jump::Exit);
                             } else if self.options.contains("errreturn") {
-                                self.jump = Some(if self.calls > 0 {
+                                self.jump = Some(if !self.scopes.is_empty() {
                                     Jump::Return
                                 } else {
                                     Jump::Exit
@@ -907,6 +927,16 @@ impl<'a> Shell<'a> {
         })
     }
 
+    fn abort_expansion(&mut self) {
+        self.jump = Some(if self.in_eval {
+            Jump::EndEval
+        } else if self.editor.is_some() {
+            Jump::Unsupported
+        } else {
+            Jump::Exit
+        });
+    }
+
     fn command(
         &mut self,
         cmd: &'a Command<'a>,
@@ -939,18 +969,18 @@ impl<'a> Shell<'a> {
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
                             if !e.fatal {
-                                self.jump = Some(if self.in_eval {
-                                    Jump::EndEval
-                                } else if self.editor.is_some() {
-                                    Jump::Unsupported
-                                } else {
-                                    Jump::Exit
-                                });
+                                self.abort_expansion();
                             }
                         })?,
                 ),
                 _ => None,
             };
+            if matches!(
+                self.jump,
+                Some(Jump::Exit | Jump::EndEval | Jump::Unsupported)
+            ) {
+                return Ok(Stage::Finished(self.last));
+            }
             if let Some(p) = &mut words
                 && p.precommand == Some("builtin")
                 && p.words.first().is_some_and(|w| w == b"exec")

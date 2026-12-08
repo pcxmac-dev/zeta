@@ -39,6 +39,7 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
 pub(super) enum Mode {
     Argument,
     Prompt,
+    HereDoc,
     Scalar,
     Pattern,
 }
@@ -465,7 +466,7 @@ impl Shell<'_> {
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
         let (fields, _) = self.word_fields(raw, fds, mode, 0)?;
-        if matches!(mode, Mode::Pattern | Mode::Prompt) {
+        if matches!(mode, Mode::Pattern | Mode::Prompt | Mode::HereDoc) {
             return Ok(fields);
         }
         let mut out = vec![];
@@ -504,14 +505,15 @@ impl Shell<'_> {
         // An ordinary array splits the word. Only fields before that split
         // participate in a Cartesian product with an array to their left.
         let mut first_split = None;
-        let mut quote = (mode == Mode::Prompt).then_some('"');
+        let literal_quotes = matches!(mode, Mode::Prompt | Mode::HereDoc);
+        let mut quote = literal_quotes.then_some('"');
         let mut i = 0;
         while i < raw.len() {
             let c = raw[i..].chars().next().unwrap();
             i += c.len_utf8();
             let tail = &raw[i..];
             let field = fields.last_mut().unwrap();
-            if mode != Mode::Prompt && quote == Some(c) {
+            if !literal_quotes && quote == Some(c) {
                 if c == '\'' && tail.starts_with('\'') && self.rc_quotes {
                     field.bytes.push(b'\'');
                     i += 1;
@@ -536,7 +538,11 @@ impl Shell<'_> {
                 field.bytes.push(b'\\');
                 continue;
             }
-            if c == '\\' && (quote.is_none() || tail.starts_with(['$', '`', '"', '\\', '\n'])) {
+            if c == '\\'
+                && (quote.is_none()
+                    || tail.starts_with(['$', '`', '\\', '\n'])
+                    || mode != Mode::HereDoc && tail.starts_with('"'))
+            {
                 if let Some(n) = tail.chars().next() {
                     i += n.len_utf8();
                     if n != '\n' {
@@ -667,7 +673,7 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
-                let value = self.parameter(expr, quoted, fds)?;
+                let value = self.parameter(expr, quote.is_some(), mode, fds)?;
                 cross &= matches!(value, Data::Array(_) | Data::Association(_));
                 value.fields()
             } else {
@@ -834,27 +840,147 @@ impl Shell<'_> {
         }
         Ok((out, raw[end..].strip_prefix('/').unwrap_or("")))
     }
-    fn parameter(&mut self, mut expr: &str, quoted: bool, fds: &Descriptors) -> Result<Data> {
+    fn nofork(&mut self, expr: &str, quoted: bool, mode: Mode, fds: &Descriptors) -> Result<Data> {
+        let split = !quoted && mode == Mode::Argument && self.options.contains("shwordsplit");
+        let trim_all = self.emulation != "zsh";
+        let capture = expr.starts_with(char::is_whitespace);
+        let (parameter, code) = if expr.starts_with('{') {
+            let end = balanced(expr, '{', '}')?;
+            let name = &expr[1..end - 1];
+            let base = name.split('[').next().unwrap();
+            let sub = &name[base.len()..];
+            if !params::identifier(base)
+                || !expr[end..].starts_with(char::is_whitespace)
+                || !sub.is_empty() && balanced(sub, '[', ']').ok() != Some(sub.len())
+            {
+                return Err(Fault::error("bad substitution"));
+            }
+            (Some(name), &expr[end..])
+        } else {
+            (None, expr.strip_prefix('|').unwrap_or(expr))
+        };
+        // zsh parses a stdout capture as a redirected brace group. Its closing
+        // delimiter also supplies the location of an incomplete command.
+        let group;
+        let code = if capture {
+            group = format!("{{\n{code}\n;}}");
+            &group
+        } else {
+            code
+        };
+        let bytes = word::bytes(code, self.encoding);
+        let source = zeta_parse::decode_source(&bytes);
+        let options = zeta_parse::Options {
+            rc_quotes: self.options.contains("rcquotes"),
+            ignore_braces: self.options.contains("ignorebraces"),
+            ignore_close_braces: self.options.contains("ignoreclosebraces"),
+            ..Default::default()
+        };
+        let script = match zeta_parse::parse_with(&source, options) {
+            Ok(script) => script,
+            Err(e) => {
+                let line = 1 + source[..e.offset].bytes().filter(|&b| b == b'\n').count();
+                let message =
+                    if capture && e.offset == source.len() && e.message == "parse error near `\\n'"
+                    {
+                        "parse error near `}'"
+                    } else {
+                        &e.message
+                    };
+                writeln!(platform::file(fds, 2)?, "{}:{line}: {message}", self.name)?;
+                self.abort_expansion();
+                self.last = 1;
+                return Ok(Data::default());
+            }
+        };
+        let mut redirected = fds.clone();
+        let output = if capture {
+            let file = Arc::new(tempfile::tempfile()?);
+            redirected.insert(1, Some(file.clone()));
+            Some(file)
+        } else {
+            None
+        };
+        let mut scope = HashMap::new();
+        if parameter.is_none() {
+            let name = if capture { ".zsh.cmdsubst" } else { "REPLY" };
+            scope.insert(name.to_owned(), self.snapshot(name));
+            self.variables.remove(name);
+            self.environment.remove(name);
+            if capture {
+                self.variables.insert(
+                    name.into(),
+                    Parameter {
+                        readonly: true,
+                        readonly_unset: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        self.scopes.push(scope);
+        self.eval_context.push("cmdsubst".into());
+        let outer_line = self.line;
+        let status = self.evaluate_script(
+            &script,
+            &source,
+            self.name,
+            &redirected,
+            false,
+            options.rc_quotes,
+        );
+        self.line = outer_line;
+        self.eval_context.pop();
+        let reply = if !capture && parameter.is_none() {
+            self.get("REPLY")
+        } else {
+            None
+        };
+        let scope = self.scopes.pop().unwrap();
+        self.restore(scope);
+        self.substitution_status = Some(status?);
+        if self.jump == Some(Jump::Return) {
+            self.jump = None;
+        }
+        if let Some(name) = parameter {
+            return self.parameter(name, quoted, mode, fds);
+        }
+        let bytes = if let Some(out) = output {
+            let mut file = &*out;
+            file.rewind()?;
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes)?;
+            if trim_all {
+                while bytes.last() == Some(&b'\n') {
+                    bytes.pop();
+                }
+            } else if !quoted && bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            bytes
+        } else {
+            reply.unwrap_or_default().scalar()
+        };
+        Ok(if split {
+            Data::Array(self.split_fields(&bytes))
+        } else {
+            Data::Scalar(bytes)
+        })
+    }
+    fn parameter(
+        &mut self,
+        mut expr: &str,
+        quoted: bool,
+        mode: Mode,
+        fds: &Descriptors,
+    ) -> Result<Data> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
         }
-        if expr.starts_with(char::is_whitespace) {
-            let out = Arc::new(tempfile::tempfile()?);
-            let mut redirected = fds.clone();
-            redirected.insert(1, Some(out.clone()));
-            let name = self.name;
-            let result =
-                self.evaluate(&word::bytes(expr, self.encoding), name, &redirected, None)?;
-            self.substitution_status = Some(result);
-            let mut f = &*out;
-            f.rewind()?;
-            let mut bytes = vec![];
-            f.read_to_end(&mut bytes)?;
-            while bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            return Ok(Data::Scalar(bytes));
+        if expr.starts_with(char::is_whitespace) || expr.starts_with(['|', '{']) {
+            return self.nofork(expr, quoted, mode, fds);
         }
+        let quoted = quoted || mode != Mode::Argument;
         let mut flags = String::new();
         let mut join = None;
         let mut split = None;
@@ -955,7 +1081,7 @@ impl Shell<'_> {
         let mut rest = &expr[n..];
         let mut value = if nested {
             self.expand_depth += 1;
-            let result = self.parameter(&name[2..name.len() - 1], false, fds);
+            let result = self.parameter(&name[2..name.len() - 1], false, Mode::Argument, fds);
             self.expand_depth -= 1;
             Some(result?)
         } else if command {

@@ -57,6 +57,8 @@ pub(crate) struct Parameter {
     pub numeric_value: Option<arithmetic::Number>,
     pub exported: bool,
     pub readonly: bool,
+    // A shell-owned, unset binding (the private stdout-capture parameter).
+    pub readonly_unset: bool,
     pub case: Option<bool>,
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
@@ -203,6 +205,9 @@ impl Shell<'_> {
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Data> {
+        if self.variables.get(name).is_some_and(|p| p.readonly_unset) {
+            return None;
+        }
         if let Some(editor) = &self.editor
             && !self.variables.get(name).is_some_and(|p| p.hide_special)
         {
@@ -453,7 +458,9 @@ impl Shell<'_> {
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
                 return Parameter {
-                    data: Data::Association(BTreeMap::new()),
+                    data: self
+                        .module_parameter(name)
+                        .expect("options is an association"),
                     ..Default::default()
                 };
             }
@@ -626,6 +633,11 @@ impl Shell<'_> {
             }
         }
         param.exported |= self.options.contains("allexport");
+        if param.readonly_unset {
+            return Err(Fault::error(format!(
+                "{name}: can't modify read-only parameter"
+            )));
+        }
         if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }

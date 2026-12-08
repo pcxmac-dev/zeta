@@ -124,22 +124,12 @@ impl Redirections {
                 let body = if doc.quoted {
                     word::bytes(&doc.text, shell.encoding)
                 } else {
-                    // Here-documents have double-quote backslash rules and literal quotes.
-                    let mut raw = String::from("\"");
-                    let mut it = doc.text.chars().peekable();
-                    while let Some(c) = it.next() {
-                        match c {
-                            '"' => raw.push_str("\\\""),
-                            '\\' if it.peek().is_some_and(|c| "\\$\x60\n".contains(*c)) => {
-                                raw.push(c);
-                                raw.push(it.next().unwrap());
-                            }
-                            '\\' => raw.push_str("\\\\"),
-                            _ => raw.push(c),
-                        }
-                    }
-                    raw.push('"');
-                    shell.scalar(&raw, &self.fds)?
+                    shell
+                        .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)?
+                        .into_iter()
+                        .map(|f| f.bytes)
+                        .collect::<Vec<_>>()
+                        .join(&b' ')
                 };
                 let mut file = tempfile::tempfile()?;
                 file.write_all(&body)?;

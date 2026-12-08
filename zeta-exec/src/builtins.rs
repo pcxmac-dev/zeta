@@ -264,6 +264,14 @@ impl Shell<'_> {
         index: Option<&str>,
         fds: &Descriptors,
     ) -> Result<()> {
+        if name == "options"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+            && let Some(index) = index
+        {
+            let key = self.scalar(index, fds)?;
+            return self.option(&String::from_utf8_lossy(&key), false);
+        }
         let mut p = self.current(name);
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
@@ -480,7 +488,7 @@ impl Shell<'_> {
                     .or_insert_with(|| self.snapshot(base));
             }
             self.initialize(name, a.data, append, fds)?;
-            if !words.is_empty() || self.options.contains("allexport") {
+            if !declaring && !words.is_empty() || self.options.contains("allexport") {
                 let mut p = self.current(base);
                 p.exported = true;
                 self.store_param(base, p)?;
@@ -624,7 +632,7 @@ impl Shell<'_> {
                 }
             }
         }
-        if (flags == "m" || remove == "m")
+        if (flags == "m" && remove.is_empty() || remove == "m" && flags.is_empty())
             && !keys.is_empty()
             && keys.iter().all(|(_, value)| value.is_none())
         {
