@@ -2,6 +2,13 @@
 // Paul Falstad's zsh notice applies. See LICENSE.md.
 use super::*;
 
+#[derive(PartialEq, Eq)]
+pub(super) struct Emulation {
+    mode: String,
+    reset: bool,
+    overrides: BTreeMap<String, bool>,
+}
+
 #[derive(Clone)]
 pub(super) struct MathFunction {
     pub handler: Vec<u8>,
@@ -314,6 +321,7 @@ impl Shell<'_> {
             && names[0].as_bytes() == name
         {
             loaded = Function::Defined(Definition {
+                sticky: self.sticky.clone(),
                 location: (
                     file,
                     1 + source[..definition.as_ptr() as usize - source.as_ptr() as usize]
@@ -355,6 +363,19 @@ impl Shell<'_> {
             } => (*no_alias, location.clone()),
             Function::Pending { .. } => unreachable!(),
         };
+        let mut saved_mode = None;
+        if let Function::Defined(def) = &loaded
+            && let Some(sticky) = &def.sticky
+            && self.sticky.as_ref() != Some(sticky)
+        {
+            saved_mode = Some((
+                self.options.clone(),
+                self.emulation.clone(),
+                self.sticky.clone(),
+            ));
+            self.install_emulation(sticky);
+            self.sticky = Some(sticky.clone());
+        }
         let previous = std::mem::replace(&mut self.no_alias, no_alias);
         let result = self.with_completion_parameters(|sh| {
             sh.function_scope(Some(name), location, args, fds, |sh| {
@@ -362,6 +383,11 @@ impl Shell<'_> {
             })
         });
         self.no_alias = previous;
+        if let Some((options, mode, sticky)) = saved_mode {
+            self.options = options;
+            self.emulation = mode;
+            self.sticky = sticky;
+        }
         result
     }
     fn run_function(&mut self, name: &[u8], function: Function, fds: &Descriptors) -> Result<i32> {
@@ -589,12 +615,60 @@ impl Shell<'_> {
         if !matches!(mode, "zsh" | "sh" | "ksh" | "csh") {
             return Err(Fault::error("invalid emulation"));
         }
+        let mut overrides = BTreeMap::new();
+        let mut rest = rest;
+        while let [flag, opt, tail @ ..] = rest {
+            if !matches!(flag.as_slice(), b"-o" | b"+o") {
+                break;
+            }
+            let name = String::from_utf8_lossy(opt)
+                .to_ascii_lowercase()
+                .replace('_', "");
+            let (key, invert) = builtins::option_key(&name);
+            if !builtins::OPTION_NAMES.contains(&key) {
+                return Err(Fault {
+                    builtin: Some("emulate"),
+                    ..Fault::error(format!("no such option: {name}"))
+                });
+            }
+            overrides.insert(key.to_owned(), (flag == b"-o") ^ invert);
+            rest = tail;
+        }
         let command = match rest {
             [] => None,
             [flag, cmd] if flag == b"-c" => Some(cmd),
             _ => return Err(Fault::error("invalid emulate arguments")),
         };
-        let saved = command.map(|_| (self.options.clone(), self.emulation.clone()));
+        let saved = command.map(|_| {
+            (
+                self.options.clone(),
+                self.emulation.clone(),
+                self.sticky.clone(),
+            )
+        });
+        let spec = Arc::new(Emulation {
+            mode: mode.into(),
+            reset,
+            overrides,
+        });
+        self.install_emulation(&spec);
+        if local {
+            self.options.insert("localoptions".into());
+        }
+        if let (Some(code), Some((options, mode, sticky))) = (command, saved) {
+            self.sticky = Some(spec);
+            let result = self.evaluate(code, "(eval)", fds, None);
+            self.options = options;
+            self.emulation = mode;
+            self.sticky = sticky;
+            return result;
+        }
+        Ok(0)
+    }
+
+    fn install_emulation(&mut self, spec: &Emulation) {
+        let mode = spec.mode.as_str();
+        let reset = spec.reset;
         if reset {
             self.options
                 .retain(|v| matches!(v.as_str(), "interactive" | "zle"));
@@ -661,16 +735,13 @@ impl Shell<'_> {
                 self.options.remove(opt);
             }
         }
-        if local {
-            self.options.insert("localoptions".into());
+        for (name, on) in &spec.overrides {
+            if *on {
+                self.options.insert(name.clone());
+            } else {
+                self.options.remove(name);
+            }
         }
         self.emulation = mode.into();
-        if let (Some(code), Some((options, emulation))) = (command, saved) {
-            let result = self.evaluate(code, "(eval)", fds, None);
-            self.options = options;
-            self.emulation = emulation;
-            return result;
-        }
-        Ok(0)
     }
 }

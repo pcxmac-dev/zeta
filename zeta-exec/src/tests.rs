@@ -86,6 +86,19 @@ fn negated_full_directory_and_byte_size_qualifiers() {
 }
 
 #[test]
+fn sticky_emulations_share_only_identical_function_settings() {
+    expect(
+        r#"emulate -R sh -c 'shfn() { print ${options[shwordsplit]} ${options[banghist]}; }'
+        emulate zsh -o extendedglob -c 'inner() { unsetopt extendedglob; }'
+        emulate zsh -o cbases -o extendedglob -c 'different() { inner; print $options[extendedglob]; }'
+        emulate zsh -o extendedglob -c 'outer() { different; inner; print $options[extendedglob]; shfn; }'
+        outer; print $options[shwordsplit] $options[extendedglob]"#,
+        0,
+        "on\noff\non off\noff off\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

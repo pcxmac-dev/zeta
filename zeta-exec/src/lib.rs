@@ -154,6 +154,7 @@ struct CallFrame {
 
 #[derive(Clone)]
 struct Definition {
+    sticky: Option<Arc<functions::Emulation>>,
     location: SourceLocation,
     no_alias: bool,
     parse_options: zeta_parse::Options,
@@ -208,6 +209,7 @@ struct Runtime {
     no_alias: bool,
     optchar: usize,
     emulation: String,
+    sticky: Option<Arc<functions::Emulation>>,
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
@@ -634,6 +636,7 @@ fn runtime_from_environment(
         no_alias: false,
         optchar: 0,
         emulation: "zsh".into(),
+        sticky: None,
         variables,
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
@@ -1616,6 +1619,7 @@ impl<'a> Shell<'a> {
                 }
                 for key in self.expand_words(names, fds)? {
                     let saved = Definition {
+                        sticky: self.sticky.clone(),
                         location: location.clone(),
                         no_alias: self.no_alias,
                         parse_options: self.parse_options,

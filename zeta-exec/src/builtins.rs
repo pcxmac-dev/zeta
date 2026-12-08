@@ -257,7 +257,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "zle",
 ];
 
-fn option_key(name: &str) -> (&str, bool) {
+pub(super) fn option_key(name: &str) -> (&str, bool) {
     match name {
         "rcs" => ("norcs", true),
         "nounset" | "nomatch" | "norcs" | "notify" => (name, false),
