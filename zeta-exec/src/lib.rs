@@ -205,6 +205,9 @@ struct Runtime {
     seconds: std::time::Instant,
     seconds_offset: i64,
     math_depth: usize,
+    math_functions: BTreeMap<String, functions::MathFunction>,
+    math_fds: Descriptors,
+    last_math: arithmetic::Number,
     expand_depth: usize,
     random: u32,
     substitution_status: Option<i32>,
@@ -580,6 +583,9 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         seconds: std::time::Instant::now(),
         seconds_offset: 0,
         math_depth: 0,
+        math_functions: BTreeMap::new(),
+        math_fds: Descriptors::new(),
+        last_math: arithmetic::Number::Int(0),
         expand_depth: 0,
         random: std::process::id()
             ^ std::time::SystemTime::now()
@@ -1073,6 +1079,10 @@ impl<'a> Shell<'a> {
         }
         let mut temporary = HashMap::new();
         let owner = self.owns_process;
+        let math_fds = std::mem::take(&mut self.math_fds);
+        if !self.math_functions.is_empty() {
+            self.math_fds = io.fds.clone();
+        }
         let result = (|| {
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
@@ -1135,6 +1145,9 @@ impl<'a> Shell<'a> {
                 return Ok(Stage::Finished(0));
             }
             self.owns_process &= !io.has_relays();
+            if !self.math_functions.is_empty() {
+                self.math_fds = io.fds.clone();
+            }
             match words {
                 Some(prepared) => {
                     let replacing = prepared.exec.is_some();
@@ -1148,7 +1161,10 @@ impl<'a> Shell<'a> {
                 None => {
                     let is_loop = usize::from(matches!(
                         cmd.form,
-                        Form::For { .. } | Form::While { .. } | Form::Repeat { .. }
+                        Form::For { .. }
+                            | Form::Select { .. }
+                            | Form::While { .. }
+                            | Form::Repeat { .. }
                     ));
                     self.loops += is_loop;
                     let result = self.form(cmd, &io.fds);
@@ -1158,6 +1174,7 @@ impl<'a> Shell<'a> {
             }
         })();
         self.owns_process = owner;
+        self.math_fds = math_fds;
         self.restore(temporary);
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
@@ -1168,6 +1185,7 @@ impl<'a> Shell<'a> {
                     | Form::If { .. }
                     | Form::Case { .. }
                     | Form::For { .. }
+                    | Form::Select { .. }
                     | Form::While { .. }
                     | Form::Repeat { .. }
             );
@@ -1395,7 +1413,109 @@ impl<'a> Shell<'a> {
                 Ok(code)
             }
             Form::Time(pipe) => self.timed(pipe.as_deref(), fds),
-            Form::Select { .. } => Err(Fault::unsupported("select")),
+            Form::Select { name, words, body } => {
+                let choices = match words {
+                    Some(words) => self.expand_words(words, fds)?,
+                    None => self.positional.clone(),
+                };
+                if choices.is_empty() {
+                    return Ok(0);
+                }
+                let mut page = Some(0usize);
+                let mut next_page = 0;
+                let mut result = 0;
+                loop {
+                    let mut output = platform::file(fds, 2)?;
+                    if let Some(start) = page.take() {
+                        let dimension = |s: &mut Self, key, default| {
+                            s.get(key)
+                                .and_then(|d| {
+                                    String::from_utf8(d.scalar()).ok()?.parse::<usize>().ok()
+                                })
+                                .unwrap_or(default)
+                        };
+                        let columns = dimension(self, "COLUMNS", 80).saturating_sub(1);
+                        let lines = dimension(self, "LINES", 24).saturating_sub(2).max(1);
+                        let width = |v: &[u8]| {
+                            unicode_width::UnicodeWidthStr::width(
+                                String::from_utf8_lossy(v).as_ref(),
+                            )
+                        };
+                        let longest = choices.iter().map(|v| width(v)).max().unwrap_or(1).max(1);
+                        let cells = columns / (longest + choices.len().to_string().len() + 4);
+                        let cell = columns.checked_div(cells).unwrap_or(0);
+                        let rows = choices.len().div_ceil(cells.max(1));
+                        let end = rows.min(start.saturating_add(lines));
+                        for row in start..end {
+                            for i in (row..choices.len()).step_by(rows) {
+                                let label = format!("{}) ", i + 1);
+                                output.write_all(label.as_bytes())?;
+                                output.write_all(&choices[i])?;
+                                write!(
+                                    output,
+                                    "{:width$}",
+                                    "",
+                                    width = cell.saturating_sub(label.len() + width(&choices[i]))
+                                )?;
+                            }
+                            writeln!(output)?;
+                        }
+                        next_page = if end == rows { 0 } else { end };
+                    }
+                    let reply = if let Some((line, _)) = self.line_stack().pop() {
+                        line
+                    } else {
+                        let prompt = self
+                            .get("PS3")
+                            .map(Data::scalar)
+                            .unwrap_or_else(|| b"?# ".to_vec());
+                        output.write_all(&prompt)?;
+                        output.flush()?;
+                        let mut input = platform::file(fds, 0)?;
+                        let mut line = vec![];
+                        let mut ch = [0u8];
+                        loop {
+                            if std::io::Read::read(&mut input, &mut ch)? == 0 {
+                                if line.is_empty() {
+                                    self.assign("REPLY", Data::default(), false, fds)?;
+                                    writeln!(output)?;
+                                    return Ok(result);
+                                }
+                                break;
+                            }
+                            if ch[0] == b'\n' {
+                                break;
+                            }
+                            line.push(ch[0]);
+                        }
+                        line
+                    };
+                    if reply.is_empty() {
+                        page = Some(next_page);
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&reply);
+                    let digits = text
+                        .trim_start()
+                        .trim_start_matches('+')
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .unwrap_or("");
+                    let choice = digits
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .and_then(|i| choices.get(i))
+                        .cloned()
+                        .unwrap_or_default();
+                    self.assign("REPLY", Data::Scalar(reply), false, fds)?;
+                    self.assign(name, Data::Scalar(choice), false, fds)?;
+                    result = self.list(body, fds);
+                    if self.leave_loop() {
+                        return Ok(result);
+                    }
+                }
+            }
             Form::Simple(_) => unreachable!("simple command already prepared"),
         }
     }
@@ -1657,18 +1777,28 @@ impl<'a> Shell<'a> {
                 String::from_utf8_lossy(name)
             ))),
             _ => {
-                return self
-                    .external(
-                        name,
-                        args,
-                        fds,
-                        exec.unwrap_or(&builtins::ExecOptions {
-                            login: precommand == Some("-"),
-                            default_path,
-                            ..Default::default()
-                        }),
-                    )
-                    .map(Stage::Running);
+                let result = self.external(
+                    name,
+                    args,
+                    fds,
+                    exec.unwrap_or(&builtins::ExecOptions {
+                        login: precommand == Some("-"),
+                        default_path,
+                        ..Default::default()
+                    }),
+                );
+                if matches!(&result, Err(e) if e.code == 127)
+                    && !name.contains(&b'/')
+                    && self
+                        .functions
+                        .contains_key(b"command_not_found_handler".as_slice())
+                {
+                    let mut child = self.subshell(false);
+                    return child
+                        .call_function(b"command_not_found_handler", words, fds)
+                        .map(Stage::Finished);
+                }
+                return result.map(Stage::Running);
             }
         }?;
         Ok(Stage::Finished(status))

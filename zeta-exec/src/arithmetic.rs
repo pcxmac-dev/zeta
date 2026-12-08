@@ -406,6 +406,23 @@ impl<'a> Parser<'a, '_, '_> {
                 Operand::Number(Float(f64::INFINITY))
             } else if text[..end].eq_ignore_ascii_case("nan") {
                 Operand::Number(Float(f64::NAN))
+            } else if variable
+                && self.rest.starts_with('(')
+                && self
+                    .shell
+                    .math_functions
+                    .get(&text[..end])
+                    .is_some_and(|f| f.string)
+            {
+                let len = crate::expansion::balanced(self.rest, '(', ')')?;
+                let arg = crate::word::bytes(&self.rest[1..len - 1], self.shell.encoding);
+                self.rest = &self.rest[len..];
+                Operand::Number(if active {
+                    self.shell
+                        .call_math(&text[..end], &[arg], &text[..end + len])?
+                } else {
+                    Int(0)
+                })
             } else if variable && self.rest.starts_with('(') {
                 self.rest = &self.rest[1..];
                 let mut args = vec![];
@@ -425,7 +442,19 @@ impl<'a> Parser<'a, '_, '_> {
                     .strip_prefix(')')
                     .ok_or_else(|| bad("')' expected"))?;
                 Operand::Number(if active {
-                    self.shell.math_function(&text[..end], &args)?
+                    if self.shell.math_functions.contains_key(&text[..end]) {
+                        let values = args
+                            .into_iter()
+                            .map(|n| n.text().into_bytes())
+                            .collect::<Vec<_>>();
+                        self.shell.call_math(
+                            &text[..end],
+                            &values,
+                            &text[..text.len() - self.rest.len()],
+                        )?
+                    } else {
+                        self.shell.math_function(&text[..end], &args)?
+                    }
                 } else {
                     Int(0)
                 })
@@ -537,6 +566,16 @@ impl Shell<'_> {
             .join(&b' ');
         self.math_output(&String::from_utf8_lossy(&bytes))
     }
+    fn call_math(&mut self, name: &str, args: &[Vec<u8>], call: &str) -> Result<Number> {
+        let func = &self.math_functions[name];
+        if args.len() < func.min || func.max.is_some_and(|max| args.len() > max) {
+            return Err(Fault::error(format!("wrong number of arguments: {call}")));
+        }
+        let handler = func.handler.clone();
+        let fds = self.math_fds.clone();
+        self.call_function_as(&handler, name.as_bytes(), args, &fds)?;
+        Ok(self.last_math)
+    }
     pub fn math(&mut self, text: &str) -> Result<Number> {
         self.math_output(text).map(|(value, _, _)| value)
     }
@@ -569,6 +608,9 @@ impl Shell<'_> {
             Ok((p.value(&v, true)?, p.output_base, p.prefix))
         })();
         self.math_depth -= 1;
+        if let Ok((number, _, _)) = result {
+            self.last_math = number;
+        }
         result
     }
 }

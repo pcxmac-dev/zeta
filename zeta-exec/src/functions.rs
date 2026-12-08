@@ -3,6 +3,14 @@
 use super::*;
 
 #[derive(Clone)]
+pub(super) struct MathFunction {
+    pub handler: Vec<u8>,
+    pub min: usize,
+    pub max: Option<usize>,
+    pub string: bool,
+}
+
+#[derive(Clone)]
 pub(super) enum Function {
     Defined(Definition),
     Pending {
@@ -294,7 +302,17 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        let loaded = self.load_function(name)?;
+        self.call_function_as(name, name, args, fds)
+    }
+
+    pub(super) fn call_function_as(
+        &mut self,
+        handler: &[u8],
+        name: &[u8],
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let loaded = self.load_function(handler)?;
         let (no_alias, location) = match &loaded {
             Function::Defined(d) => (d.no_alias, d.location.clone()),
             Function::Body {
@@ -363,6 +381,59 @@ impl Shell<'_> {
             }
             plus |= arg.starts_with(b"+");
             flags.push_str(&String::from_utf8_lossy(&arg[1..]));
+        }
+        if command == "functions" && matches!(flags.as_str(), "M" | "Ms" | "sM") {
+            if plus {
+                let mut status = 0;
+                for arg in args {
+                    status |= i32::from(
+                        self.math_functions
+                            .remove(String::from_utf8_lossy(arg).as_ref())
+                            .is_none(),
+                    );
+                }
+                return Ok(status);
+            }
+            let Some((name, bounds)) = args.split_first() else {
+                let mut out = platform::file(fds, 1)?;
+                for (name, f) in &self.math_functions {
+                    writeln!(
+                        out,
+                        "functions -M{} {name} {} {} {}",
+                        if f.string { "s" } else { "" },
+                        f.min,
+                        f.max.map_or(-1, |v| v as i64),
+                        String::from_utf8_lossy(&expansion::quote_bytes(&f.handler))
+                    )?;
+                }
+                return Ok(0);
+            };
+            let count = |v: &[u8]| {
+                std::str::from_utf8(v)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| Fault::error("invalid argument count"))
+            };
+            let min = bounds.first().map(|v| count(v)).transpose()?.unwrap_or(0);
+            let max = match bounds.get(1) {
+                Some(v) if v == b"-1" => None,
+                Some(v) => Some(count(v)?),
+                None => (min != 0).then_some(min),
+            };
+            let math_name = String::from_utf8_lossy(name);
+            if bounds.len() > 3 || max.is_some_and(|n| n < min) || !params::identifier(&math_name) {
+                return Err(Fault::error("invalid math function declaration"));
+            }
+            self.math_functions.insert(
+                math_name.into_owned(),
+                MathFunction {
+                    handler: bounds.get(2).unwrap_or(name).clone(),
+                    min,
+                    max,
+                    string: flags.contains('s'),
+                },
+            );
+            return Ok(0);
         }
         if command == "functions" && flags == "c" && !plus {
             let [source, destination] = args else {

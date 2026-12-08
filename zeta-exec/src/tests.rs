@@ -15,6 +15,15 @@ fn literal_association_keys_keep_escaped_wildcards() {
 }
 
 #[test]
+fn math_functions_receive_numeric_arguments_or_one_raw_string() {
+    expect(
+        "add() { (( $1 + $2 )); }; width() { (( $#1 )); }; functions -M total 2 2 add; functions -Ms chars 1 1 width; print $(( total(3,2*4) )) $(( chars(a, b) )); functions +M total",
+        0,
+        "11 4\n",
+    );
+}
+
+#[test]
 fn posix_local_tagging_preserves_the_parent_and_the_nameref_placeholder() {
     let (status, out, err) = eval(
         r#"setopt posixbuiltins typesettounset; outer=value; f() { typeset -h +g -m '*'; unset -m '*'; typeset -t tag; typeset +; }; f; print $outer; typeset -n ptr; typeset -t ptr; typeset -p ptr"#,
@@ -24,6 +33,15 @@ fn posix_local_tagging_preserves_the_parent_and_the_nameref_placeholder() {
         (0, "local tagged tag\nvalue\ntypeset -n ptr\n")
     );
     assert_eq!(err, "zsh:1: ptr: can't change type of a named reference\n");
+}
+
+#[test]
+fn missing_command_handler_gets_arguments_in_a_subshell() {
+    expect(
+        "path=(); state=outer; command_not_found_handler() { state=inner; print -l -- \"$@\"; return 42; }; missing 'two words'; print $? $state",
+        0,
+        "missing\ntwo words\n42 outer\n",
+    );
 }
 
 #[test]
@@ -69,6 +87,14 @@ fn exporting_a_tie_exports_only_the_scalar() {
         0,
         "local -xT LIST items=( a b )\ntypeset -aT LIST items=( a b )\n",
     );
+}
+
+#[test]
+fn select_sets_reply_and_handles_eof_after_reading_a_choice() {
+    let (status, out, err) =
+        eval("COLUMNS=20; PS3='pick '; select v in aa bb; do print -- $v/$REPLY; done <<<'2'");
+    assert_eq!((status.last, out.as_str()), (0, "bb/2\n"));
+    assert_eq!(err, "1) aa    2) bb    \npick pick \n");
 }
 
 #[test]
