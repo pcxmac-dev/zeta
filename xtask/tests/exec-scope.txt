@@ -7,6 +7,8 @@ Exit status of pipeline with builtins (true)
 Exit status of pipeline with builtins (false)
 Basic sublist (i)
 Basic sublist (ii)
+Exit and always block with functions: simple
+Exit and always block with functions: nested
 `if ...' (i)
 `if ...' (ii)
 `if ...' (iii)
