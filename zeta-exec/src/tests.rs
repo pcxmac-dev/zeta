@@ -135,10 +135,10 @@ fn alternative_parameter_operands_preserve_word_boundaries_quoting_and_empty_arg
 fn temporary_scalar_shadows_a_ksh_array_after_expanding_its_rhs() {
     expect(
         r#"setopt ksharrays; a=('one two' three)
-        f() { print "${(t)a}" "$a"; }; a="${a[*]}" f
+        f() { print "${(t)a}" "$a"; print -l "${a[@]}"; }; a="${a[*]}" f
         print -l "${a[@]}"; a=changed; print -l "${a[@]}""#,
         0,
-        "scalar-export one two three\none two\nthree\nchanged\nthree\n",
+        "scalar-export one two three\none two three\none two\nthree\nchanged\nthree\n",
     );
 }
 
