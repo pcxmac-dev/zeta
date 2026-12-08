@@ -124,6 +124,13 @@ pub(crate) struct Parameter {
     pub reference_depth: Option<usize>,
 }
 
+impl Runtime {
+    pub(super) fn elapsed_seconds(&self) -> i64 {
+        self.seconds_offset
+            .wrapping_add(self.seconds.elapsed().as_secs() as i64)
+    }
+}
+
 impl Shell<'_> {
     pub(super) fn integer_text(&self, value: i64, base: u32, prefix: bool) -> String {
         if base == 10 {
@@ -407,10 +414,7 @@ impl Shell<'_> {
                 }
                 .into()
             }
-            "SECONDS" => self
-                .seconds_offset
-                .wrapping_add(self.seconds.elapsed().as_secs() as i64)
-                .to_string(),
+            "SECONDS" => self.elapsed_seconds().to_string(),
             "RANDOM" => {
                 self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
                 ((self.random >> 16) & 32767).to_string()

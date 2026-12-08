@@ -325,6 +325,17 @@ fn numeric_filename_ranges_end_before_a_qualifier_and_keep_quoted_angles_literal
 }
 
 #[test]
+fn seconds_prompt_condition_uses_the_assigned_shell_timer() {
+    expect(
+        r#"SECONDS=400; print -P '%(400S.yes.no) %(500S.yes.no)'
+        SECONDS=-300; print -P '%(0S.yes.no)'
+        () { local SECONDS=50; print -P '%(50S.yes.no)'; }; print -P '%(0S.yes.no)'"#,
+        0,
+        "yes no\nno\nyes\nno\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

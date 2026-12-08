@@ -20,7 +20,7 @@ pub(super) struct Prompt<'a> {
     pub status: i32,
     pub ids: Option<(u32, u32)>,
     pub level: usize,
-    pub elapsed: usize,
+    pub elapsed: i64,
     pub psvar: Vec<Vec<u8>>,
     pub continuation: bool,
     pub columns: usize,
@@ -167,7 +167,9 @@ impl Prompt<'_> {
                         Some('g') => self.ids.is_some_and(|(_, gid)| gid as usize == n),
                         Some('!') => self.ids.is_some_and(|(uid, _)| uid == 0),
                         Some('L') => self.level >= n,
-                        Some('S') => self.elapsed >= n,
+                        Some('S') => {
+                            u64::try_from(self.elapsed).is_ok_and(|seconds| seconds >= n as u64)
+                        }
                         Some('v') => self.psvar.len() >= n,
                         Some('V') => self
                             .psvar

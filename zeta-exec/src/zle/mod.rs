@@ -162,7 +162,7 @@ impl Shell<'_> {
             ids: effective_ids(),
             level,
             psvar,
-            elapsed: self.seconds.elapsed().as_secs() as usize,
+            elapsed: self.elapsed_seconds(),
             continuation,
             columns,
         };
