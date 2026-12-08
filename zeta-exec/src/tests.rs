@@ -1591,12 +1591,17 @@ fn filenames_expand_after_substitutions_and_before_redirects() {
     for f in ["a", "b"] {
         fs::write(dir.path().join(f), b"keep").unwrap();
     }
-    let (status, _, err) = eval_at("print lost > [ab]", dir.path());
-    assert_eq!(status.last, 1);
-    assert!(err.contains("ambiguous redirect"));
+    let (status, _, err) = eval_at("unsetopt multios; print literal > [ab]", dir.path());
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(fs::read(dir.path().join("[ab]")).unwrap(), b"literal\n");
     for f in ["a", "b"] {
         assert_eq!(fs::read(dir.path().join(f)).unwrap(), b"keep");
     }
+    let (status, out, err) = eval_at("print both >[ab]; print more >>{a,b}; <{a,b}", dir.path());
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "both\nmore\nboth\nmore\n", "")
+    );
     let (_, _, err) = eval_at("print lost > missing*(N)", dir.path());
     assert!(err.contains("redirection failed (no match)"));
 }

@@ -52,6 +52,42 @@ fn open_exclusive(
     }
 }
 
+fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<File>> {
+    let mut opts = platform::FileOpen::default();
+    match operator {
+        "<" => opts.read = true,
+        "<>" => {
+            opts.read = true;
+            opts.write = true;
+            opts.create = true;
+        }
+        "&>>" | ">>" => {
+            opts.append = true;
+            opts.create = shell.options.contains("clobber");
+        }
+        ">>|" | ">>!" => {
+            opts.append = true;
+            opts.create = true;
+        }
+        _ => {
+            opts.write = true;
+            opts.truncate = true;
+            opts.create = true;
+        }
+    };
+    let path = word::file_path(&shell.cwd, word::native(bytes)?);
+    let exclusive = matches!(operator, ">" | ">&" | "&>") && !shell.options.contains("clobber");
+    let allow_empty = shell.options.contains("clobberempty");
+    let file = if exclusive {
+        open_exclusive(&path, allow_empty, &shell.environment)
+    } else {
+        opts.open(&path, &shell.environment)
+    };
+    Ok(Arc::new(file.map_err(|e| {
+        Fault::path(&String::from_utf8_lossy(bytes), e)
+    })?))
+}
+
 impl Redirections {
     pub fn new(fds: Descriptors, connected: Connected) -> Self {
         Self {
@@ -145,26 +181,25 @@ impl Redirections {
                 file.rewind()?;
                 Arc::new(file)
             } else {
-                let bytes = if matches!(redir.operator, "<<<" | ">&" | "<&") {
-                    shell.scalar(redir.target, &self.fds)?
-                } else {
-                    let mut names = shell.expand_words(&[redir.target], &self.fds)?;
-                    match names.len() {
-                        1 => names.pop().unwrap(),
-                        0 => {
-                            return Err(Fault::error(format!(
-                                "redirection failed (no match): {}",
-                                redir.target
-                            )));
-                        }
-                        _ => {
-                            return Err(Fault::error(format!(
-                                "ambiguous redirect: {}",
-                                redir.target
-                            )));
-                        }
+                if !matches!(redir.operator, "<<<" | ">&" | "<&") {
+                    let names = if shell.options.contains("multios") {
+                        shell.expand_words(&[redir.target], &self.fds)?
+                    } else {
+                        vec![shell.scalar(redir.target, &self.fds)?]
+                    };
+                    if names.is_empty() {
+                        return Err(Fault::error(format!(
+                            "redirection failed (no match): {}",
+                            redir.target
+                        )));
                     }
-                };
+                    for bytes in names {
+                        let file = open_target(shell, redir.operator, &bytes)?;
+                        self.attach(shell, fd, file, input, both)?;
+                    }
+                    continue;
+                }
+                let bytes = shell.scalar(redir.target, &self.fds)?;
                 let name = String::from_utf8_lossy(&bytes);
                 match redir.operator {
                     "<<<" => {
@@ -187,61 +222,45 @@ impl Redirections {
                             .and_then(Clone::clone)
                             .ok_or_else(|| Fault::error(format!("bad file descriptor: {name}")))?
                     }
-                    "<" | "<>" | ">" | ">|" | ">!" | ">>" | ">>|" | ">>!" | "&>" | "&>>" | ">&" => {
-                        both |= redir.operator == ">&";
-                        let mut opts = platform::FileOpen::default();
-                        match redir.operator {
-                            "<" => opts.read = true,
-                            "<>" => {
-                                opts.read = true;
-                                opts.write = true;
-                                opts.create = true;
-                            }
-                            "&>>" | ">>" => {
-                                opts.append = true;
-                                opts.create = shell.options.contains("clobber");
-                            }
-                            ">>|" | ">>!" => {
-                                opts.append = true;
-                                opts.create = true;
-                            }
-                            _ => {
-                                opts.write = true;
-                                opts.truncate = true;
-                                opts.create = true;
-                            }
-                        };
-                        let path = word::file_path(&shell.cwd, word::native(&bytes)?);
-                        let exclusive = matches!(redir.operator, ">" | ">&" | "&>")
-                            && !shell.options.contains("clobber");
-                        let allow_empty = shell.options.contains("clobberempty");
-                        let file = if exclusive {
-                            open_exclusive(&path, allow_empty, &shell.environment)
-                        } else {
-                            opts.open(&path, &shell.environment)
-                        };
-                        Arc::new(file.map_err(|e| Fault::path(&name, e))?)
+                    ">&" => {
+                        both = true;
+                        open_target(shell, redir.operator, &bytes)?
                     }
                     op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
                 }
             };
-            if !shell.options.contains("multios") {
-                self.connected.remove(&fd);
-            }
-            if both {
-                self.changed.insert(2);
-                self.connect(2, file.clone(), Direction::Output)?;
-            }
-            self.connect(
-                fd,
-                file,
-                if input {
-                    Direction::Input
-                } else {
-                    Direction::Output
-                },
-            )?;
+            self.attach(shell, fd, file, input, both)?;
         }
+        Ok(())
+    }
+
+    fn attach(
+        &mut self,
+        shell: &Shell<'_>,
+        fd: i32,
+        file: Arc<File>,
+        input: bool,
+        both: bool,
+    ) -> Result<()> {
+        if !shell.options.contains("multios") {
+            self.connected.remove(&fd);
+        }
+        if both {
+            if !shell.options.contains("multios") {
+                self.connected.remove(&2);
+            }
+            self.changed.insert(2);
+            self.connect(2, file.clone(), Direction::Output)?;
+        }
+        self.connect(
+            fd,
+            file,
+            if input {
+                Direction::Input
+            } else {
+                Direction::Output
+            },
+        )?;
         Ok(())
     }
 
