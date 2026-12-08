@@ -246,6 +246,18 @@ fn test_builtin_reports_unconsumed_arguments_and_missing_bracket() {
 }
 
 #[test]
+fn double_equal_suppresses_inner_word_splitting_in_selected_operands() {
+    expect(
+        r#"setopt shwordsplit; a='one two'; b='three four'
+        print -l ${==missing:-$a $b}
+        print -l ${missing:-"$a" $b}
+        print -l ${(A)==arr=$a $b}; typeset -p arr"#,
+        0,
+        "one two three four\none two\nthree\nfour\none two three four\ntypeset -a arr=( 'one two three four' )\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

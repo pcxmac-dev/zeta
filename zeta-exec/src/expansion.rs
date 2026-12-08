@@ -1466,6 +1466,7 @@ impl Shell<'_> {
         }
         let mut split_words = !quoted && self.options.contains("shwordsplit");
         let mut forced_split = false;
+        let suppress_split = expr.starts_with("==");
         if let Some(s) = expr.strip_prefix("==") {
             split_words = false;
             expr = s;
@@ -1631,7 +1632,7 @@ impl Shell<'_> {
             if op == "::=" || if kind == b'+' { !empty } else { empty } {
                 let nested_mode = if split_words {
                     Mode::SplitOperand
-                } else if mode == Mode::Argument {
+                } else if mode == Mode::Argument && !suppress_split {
                     Mode::Argument
                 } else {
                     Mode::ParameterOperand
@@ -1642,7 +1643,7 @@ impl Shell<'_> {
                         self.fields(
                             &rest[op.len()..],
                             fds,
-                            if nested_mode == Mode::SplitOperand {
+                            if nested_mode == Mode::SplitOperand || suppress_split {
                                 nested_mode
                             } else {
                                 Mode::Argument
