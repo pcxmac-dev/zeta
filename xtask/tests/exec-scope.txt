@@ -16,6 +16,7 @@ rationalisation of arguments to exec -a
 `exec' with -a option from expansion
 @linux `exec' with -c option
 @linux precommand modifiers with quotes
+command -p without -v or -V
 `if ...' (i)
 `if ...' (ii)
 `if ...' (iii)

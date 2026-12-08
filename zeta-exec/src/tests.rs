@@ -237,6 +237,21 @@ fn capitalize_each_alphanumeric_word() {
     );
 }
 
+#[test]
+fn command_default_path_and_lookup_options_compose_after_expansion() {
+    expect(
+        r#"setopt shwordsplit; opts='command -pV'; echo() { print shadowed }; 'command' -p echo ok; unfunction echo; $opts -- echo; command -pv true"#,
+        0,
+        "ok\necho is a shell builtin\ntrue\n",
+    );
+    #[cfg(unix)]
+    expect(
+        "PATH=; command -pv sh | read name; [[ -x $name && -z $PATH ]]",
+        0,
+        "",
+    );
+}
+
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }

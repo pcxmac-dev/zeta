@@ -1554,6 +1554,41 @@ impl<'a> Shell<'a> {
         precommand: Option<&str>,
         exec: Option<&builtins::ExecOptions>,
     ) -> Result<Stage> {
+        let mut words = words;
+        let mut default_path = false;
+        if precommand == Some("command") {
+            let mut describe = None;
+            while let Some((flag, rest)) = words.split_first() {
+                if flag == b"--" {
+                    words = rest;
+                    break;
+                }
+                let Some(options) = flag.strip_prefix(b"-") else {
+                    break;
+                };
+                if options.is_empty() || !options.iter().all(|c| b"pvV".contains(c)) {
+                    break;
+                }
+                for c in options {
+                    match c {
+                        b'p' => default_path = true,
+                        b'V' => describe = Some("type"),
+                        _ => {
+                            describe.get_or_insert("whence");
+                        }
+                    }
+                }
+                words = rest;
+            }
+            if let Some(query) = describe {
+                return self
+                    .describe_commands(query, words, fds, default_path)
+                    .map(Stage::Finished);
+            }
+            if words.is_empty() {
+                return Ok(Stage::Finished(0));
+            }
+        }
         let Some((name, args)) = words.split_first() else {
             // The default non-interactive NULLCMD copies the redirected stream.
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
@@ -1570,13 +1605,6 @@ impl<'a> Shell<'a> {
         }
         if precommand.is_none() && name == b"command" && !args.is_empty() {
             return self.simple(args, fds, Some("command"), None);
-        }
-        if precommand == Some("command") && matches!(name.as_slice(), b"-v" | b"-V") {
-            let lookup: &[u8] = if name == b"-v" { b"whence" } else { b"type" };
-            return self
-                .builtin(lookup, args, fds)
-                .unwrap()
-                .map(Stage::Finished);
         }
         if precommand.is_none() && name.starts_with(b"%") {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);
@@ -1635,6 +1663,7 @@ impl<'a> Shell<'a> {
                         fds,
                         exec.unwrap_or(&builtins::ExecOptions {
                             login: precommand == Some("-"),
+                            default_path,
                             ..Default::default()
                         }),
                     )
@@ -1854,6 +1883,7 @@ impl<'a> Shell<'a> {
             .collect::<Result<Vec<_>>>()?;
         let mut environment = self.child_environment();
         environment.clear_for_exec = options.clear_env;
+        environment.use_default_path = options.default_path;
         #[cfg(unix)]
         {
             environment.replace_process = options.replace

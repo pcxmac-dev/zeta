@@ -182,6 +182,7 @@ impl FileOpen {
 #[derive(Clone, Default)]
 pub(crate) struct Environment {
     pub clear_for_exec: bool,
+    pub use_default_path: bool,
     #[cfg(unix)]
     pub replace_process: bool,
     values: Arc<BTreeMap<OsString, OsString>>,
@@ -205,6 +206,7 @@ impl Environment {
     pub fn inherited() -> Self {
         Self {
             clear_for_exec: false,
+            use_default_path: false,
             #[cfg(unix)]
             replace_process: false,
             values: Arc::new(env::vars_os().collect()),
@@ -448,7 +450,19 @@ pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf
     {
         vec![cwd.to_owned()]
     } else {
-        environment.search_path().map(|dir| cwd.join(dir)).collect()
+        if environment.use_default_path {
+            // The Unix utility path is independent of the shell's PATH. On
+            // Windows use the executable search path inherited by the host.
+            #[cfg(unix)]
+            let default = OsString::from("/bin:/usr/bin");
+            #[cfg(windows)]
+            let default = env::var_os("PATH").unwrap_or_default();
+            env::split_paths(&default)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        } else {
+            environment.search_path().map(|dir| cwd.join(dir)).collect()
+        }
     };
     dirs.into_iter()
         .flat_map(|dir| os::candidates(dir.join(path), environment))

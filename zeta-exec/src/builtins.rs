@@ -84,6 +84,7 @@ enum Operand<T = Vec<u8>> {
 pub(super) struct ExecOptions {
     pub argv0: Option<Vec<u8>>,
     pub clear_env: bool,
+    pub default_path: bool,
     #[cfg(unix)]
     pub replace: bool,
     pub login: bool,
@@ -1279,69 +1280,76 @@ impl Shell<'_> {
                 }
                 result
             }
-            "type" | "which" | "whence" => {
-                let mut verbose = name == "type";
-                let mut kind = false;
-                let mut external = false;
-                let mut status = 0;
-                let mut indent = "\t".to_string();
-                let mut args = args.iter();
-                while let Some(arg) = args.next() {
-                    let n = String::from_utf8_lossy(arg);
-                    if let Some(mut width) = arg.strip_prefix(b"-x") {
-                        if width.is_empty() {
-                            width = args
-                                .next()
-                                .ok_or_else(|| Fault::error("missing tab width"))?;
-                        }
-                        indent = functions::function_indent(width)?;
-                        continue;
-                    }
-                    if n.starts_with('-') {
-                        verbose |= n.contains('v');
-                        kind |= n.contains('w');
-                        external |= n.contains('p');
-                        continue;
-                    }
-                    let (category, path) = if !external && self.functions.contains_key(arg) {
-                        ("function", None)
-                    } else if !external
-                        && (BUILTINS.contains(&&*n)
-                            || DECLARATIONS.contains(&&*n)
-                            || self.modules.available('b', &n))
-                    {
-                        ("builtin", None)
-                    } else if let Some(p) = self.find_command(word::native(arg)?) {
-                        ("command", Some(p))
-                    } else {
-                        status = 1;
-                        ("none", None)
-                    };
-                    let mut out = platform::file(fds, 1)?;
-                    if kind {
-                        writeln!(out, "{n}: {category}")?;
-                    } else if category == "none" {
-                        if verbose || name == "which" {
-                            writeln!(out, "{n} not found")?;
-                        }
-                    } else if let Some(p) = path {
-                        if verbose {
-                            write!(out, "{n} is ")?;
-                        }
-                        writeln!(out, "{}", p.display())?;
-                    } else if verbose || name == "which" && category == "builtin" {
-                        writeln!(out, "{n} is a shell {category}")?;
-                    } else if name == "which" && category == "function" {
-                        self.functions[arg].print_definition(arg, &indent, &mut out)?;
-                        writeln!(out)?;
-                    } else {
-                        writeln!(out, "{n}")?;
-                    }
-                }
-                Ok(status)
-            }
+            "type" | "which" | "whence" => self.describe_commands(name, args, fds, false),
             _ => self.module_builtin(name, args, fds),
         })())
+    }
+    pub(super) fn describe_commands(
+        &self,
+        name: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        default_path: bool,
+    ) -> Result<i32> {
+        let mut verbose = name == "type";
+        let mut kind = false;
+        let mut external = false;
+        let mut status = 0;
+        let mut indent = "\t".to_string();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let n = String::from_utf8_lossy(arg);
+            if let Some(mut width) = arg.strip_prefix(b"-x") {
+                if width.is_empty() {
+                    width = args
+                        .next()
+                        .ok_or_else(|| Fault::error("missing tab width"))?;
+                }
+                indent = functions::function_indent(width)?;
+                continue;
+            }
+            if n.starts_with('-') {
+                verbose |= n.contains('v');
+                kind |= n.contains('w');
+                external |= n.contains('p');
+                continue;
+            }
+            let (category, path) = if !external && self.functions.contains_key(arg) {
+                ("function", None)
+            } else if !external
+                && (BUILTINS.contains(&&*n)
+                    || DECLARATIONS.contains(&&*n)
+                    || self.modules.available('b', &n))
+            {
+                ("builtin", None)
+            } else if let Some(p) = self.find_command(word::native(arg)?, default_path) {
+                ("command", Some(p))
+            } else {
+                status = 1;
+                ("none", None)
+            };
+            let mut out = platform::file(fds, 1)?;
+            if kind {
+                writeln!(out, "{n}: {category}")?;
+            } else if category == "none" {
+                if verbose || name == "which" {
+                    writeln!(out, "{n} not found")?;
+                }
+            } else if let Some(p) = path {
+                if verbose {
+                    write!(out, "{n} is ")?;
+                }
+                writeln!(out, "{}", p.display())?;
+            } else if verbose || name == "which" && category == "builtin" {
+                writeln!(out, "{n} is a shell {category}")?;
+            } else if name == "which" && category == "function" {
+                self.functions[arg].print_definition(arg, &indent, &mut out)?;
+                writeln!(out)?;
+            } else {
+                writeln!(out, "{n}")?;
+            }
+        }
+        Ok(status)
     }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
@@ -1688,8 +1696,10 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    fn find_command(&self, name: &std::ffi::OsStr) -> Option<PathBuf> {
-        platform::paths(name, &self.cwd, &self.environment)
+    fn find_command(&self, name: &std::ffi::OsStr, default_path: bool) -> Option<PathBuf> {
+        let mut env = self.environment.clone();
+        env.use_default_path = default_path;
+        platform::paths(name, &self.cwd, &env)
             .into_iter()
             .find(|p| p.is_file() && platform::executable(p, &self.environment))
     }
