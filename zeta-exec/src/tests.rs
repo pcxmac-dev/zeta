@@ -150,6 +150,24 @@ fn arithmetic_reports_trailing_parentheses_after_expanding_a_parameter() {
 }
 
 #[test]
+fn parameter_padding_truncates_repeats_and_pads_each_array_member() {
+    expect(
+        r#"vals=(χθές ab abcdefgh); print -r -- ${(l.4..¥..«.r.3..£..».)vals}; print -r -- ${(l<3><1->):-}; n=4; print -r -- ${(pr.$n..\x2d.)${:-xy}}"#,
+        0,
+        "¥«χθές» ¥¥«ab»£ abcdefg\n-1-\nxy--\n",
+    );
+}
+
+#[test]
+fn pattern_results_use_character_offsets_and_report_in_zsh_order() {
+    expect(
+        "x='1ë34ë6'; print ${(NEB)x##*ë}; print ${(SMRBEN)x%ë3}; print ${(BEN)x#no}",
+        0,
+        "1 6 5\në3 14ë6 2 4 2\n1 1 0\n",
+    );
+}
+
+#[test]
 fn arithmetic_digit_groups_exclude_sign_radix_and_decimal_point() {
     expect(
         "setopt cbases; print $(( [#_] -1000000 )) $(( [#16_4] 65536*32768 )) $(( [#_2] -123.45678 )) $(( [##16_2] 65535 )) $(( [#_0] 1234 )) $(( 1000 ))",

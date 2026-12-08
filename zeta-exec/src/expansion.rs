@@ -26,6 +26,77 @@ impl Runtime {
     }
 }
 
+fn flag_arg(it: &mut std::str::CharIndices<'_>, open: char) -> Result<String> {
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        c => c,
+    };
+    let mut value = String::new();
+    for (_, c) in it {
+        if c == close {
+            return Ok(value);
+        }
+        value.push(c);
+    }
+    Err(Fault::error("error in flags"))
+}
+
+struct Padding {
+    width: usize,
+    repeat: Vec<Vec<u8>>,
+    once: Vec<Vec<u8>>,
+}
+
+fn padding_chars(bytes: &[u8], multibyte: bool) -> Vec<Vec<u8>> {
+    if multibyte {
+        params::characters(bytes)
+    } else {
+        bytes.iter().map(|&b| vec![b]).collect()
+    }
+}
+
+impl Padding {
+    fn append(&self, out: &mut Vec<u8>, text: &[Vec<u8>], left: bool) -> Result<()> {
+        let gap = self.width.saturating_sub(text.len());
+        let once = gap.min(self.once.len());
+        let repeat = gap - once;
+        let keep = text.len().min(self.width);
+        if !left {
+            out.extend(text[..keep].iter().flatten());
+        }
+        if !left {
+            out.extend(self.once[..once].iter().flatten());
+        }
+        if !self.repeat.is_empty() {
+            let size = self.repeat.len();
+            let rem = repeat % size;
+            let block = self.repeat.concat();
+            let bytes = (repeat / size)
+                .checked_mul(block.len())
+                .ok_or_else(|| Fault::error("padding too large"))?;
+            out.try_reserve(bytes)
+                .map_err(|_| Fault::error("padding too large"))?;
+            if left {
+                out.extend(self.repeat[size - rem..].iter().flatten());
+            }
+            for _ in 0..repeat / size {
+                out.extend_from_slice(&block);
+            }
+            if !left {
+                out.extend(self.repeat[..rem].iter().flatten());
+            }
+        }
+        if left {
+            out.extend(self.once[self.once.len() - once..].iter().flatten());
+            out.extend(text[text.len() - keep..].iter().flatten());
+        }
+        Ok(())
+    }
+}
+
 pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
     let mut depth = 0usize;
     let mut quote = None;
@@ -1158,6 +1229,8 @@ impl Shell<'_> {
         let mut split = None;
         let mut getkeys = None;
         let mut lex_flags = String::new();
+        let mut left_pad = None;
+        let mut right_pad = None;
         if expr.starts_with('(') {
             let mut it = expr[1..].char_indices();
             loop {
@@ -1166,22 +1239,55 @@ impl Shell<'_> {
                     expr = &expr[i + 2..];
                     break;
                 }
-                if matches!(c, 's' | 'j' | 'g' | 'Z') {
+                if matches!(c, 's' | 'j' | 'g' | 'Z' | 'l' | 'r') {
                     let (_, delim) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
-                    let closing = match delim {
-                        '(' => ')',
-                        '[' => ']',
-                        '{' => '}',
-                        '<' => '>',
-                        d => d,
-                    };
-                    let mut sep = String::new();
-                    loop {
-                        let (_, ch) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
-                        if ch == closing {
-                            break;
+                    let sep = flag_arg(&mut it, delim)?;
+                    if matches!(c, 'l' | 'r') {
+                        let expr = self.scalar(&sep, fds)?;
+                        let width = self
+                            .math(&String::from_utf8_lossy(&expr))?
+                            .integer()
+                            .unsigned_abs();
+                        let width = i32::try_from(width)
+                            .map_err(|_| Fault::error("error in flags"))?
+                            as usize;
+                        let multi = self.options.contains("multibyte");
+                        let default = padding_chars(&self.ifs(), multi)
+                            .into_iter()
+                            .take(1)
+                            .collect::<Vec<_>>();
+                        let mut next = || -> Result<Option<Vec<Vec<u8>>>> {
+                            if !it.as_str().starts_with(delim) {
+                                return Ok(None);
+                            }
+                            it.next();
+                            let raw = flag_arg(&mut it, delim)?;
+                            let mut bytes = word::bytes(&raw, self.encoding);
+                            if flags.contains('p') {
+                                let mut decoded = Vec::new();
+                                output::escapes(&bytes, &mut decoded, false);
+                                bytes = decoded;
+                            }
+                            Ok(Some(if bytes.is_empty() {
+                                default.clone()
+                            } else {
+                                padding_chars(&bytes, multi)
+                            }))
+                        };
+                        let repeat = next()?;
+                        let once = next()?.unwrap_or_default();
+                        let padding = (width > 0).then(|| Padding {
+                            width,
+                            repeat: repeat.unwrap_or(default),
+                            once,
+                        });
+                        if c == 'l' {
+                            left_pad = padding;
+                        } else {
+                            right_pad = padding;
                         }
-                        sep.push(ch);
+                        flags.push(c);
+                        continue;
                     }
                     if c == 'Z' {
                         if !sep.bytes().all(|f| b"cCn".contains(&f)) {
@@ -1221,7 +1327,7 @@ impl Shell<'_> {
                 } else if matches!(c, 'C' | 'U' | 'L') {
                     flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
                     flags.push(c);
-                } else if "Akv@qQXPoit%OnMSNzVu~paebcwW".contains(c)
+                } else if "Akv@qQXPoit%OnMRSBENzVu~paebcwW".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1752,13 +1858,26 @@ impl Shell<'_> {
                             break;
                         }
                     }
-                    if flags.contains('N') {
-                        *value = matched.map_or(0, |r| r.len()).to_string().into_bytes();
-                    } else if flags.contains('M') {
-                        *value = matched.map_or_else(Vec::new, |r| subject.slice(r).to_vec());
-                    } else if let Some(r) = matched {
-                        *value = [subject.slice(0..r.start), subject.slice(r.end..count)].concat();
+                    let span = matched.unwrap_or(0..0);
+                    let mut parts = Vec::new();
+                    if flags.contains('M') {
+                        parts.push(subject.slice(span.clone()).to_vec());
                     }
+                    if flags.contains('R') || !flags.contains(['M', 'B', 'E', 'N']) {
+                        parts.push(
+                            [subject.slice(0..span.start), subject.slice(span.end..count)].concat(),
+                        );
+                    }
+                    for (flag, index) in [
+                        ('B', span.start + 1),
+                        ('E', span.end + 1),
+                        ('N', span.len()),
+                    ] {
+                        if flags.contains(flag) {
+                            parts.push(index.to_string().into_bytes());
+                        }
+                    }
+                    *value = parts.join(&b' ');
                 }
             }
             data = if scalar {
@@ -2013,6 +2132,30 @@ impl Shell<'_> {
                 *field = single;
             } else if flags.contains('q') {
                 *field = quote_word(field, self.options.contains("extendedglob"));
+            }
+        }
+        if left_pad.is_some() || right_pad.is_some() {
+            for field in &mut fields {
+                let text = padding_chars(field, self.options.contains("multibyte"));
+                let width = left_pad.as_ref().map_or(0, |p| p.width)
+                    + right_pad.as_ref().map_or(0, |p| p.width);
+                if text.len() == width {
+                    continue;
+                }
+                let middle = if left_pad.is_some() && right_pad.is_some() {
+                    text.len() / 2
+                } else if left_pad.is_some() {
+                    text.len()
+                } else {
+                    0
+                };
+                field.clear();
+                if let Some(pad) = &left_pad {
+                    pad.append(field, &text[..middle], true)?;
+                }
+                if let Some(pad) = &right_pad {
+                    pad.append(field, &text[middle..], false)?;
+                }
             }
         }
         if flags.contains('u') {
