@@ -257,7 +257,7 @@ impl Shell<'_> {
                     }
                 }
             } else {
-                self.modules.load(module, false);
+                self.modules.load(module, wanted.is_empty());
                 let mut status = 0;
                 for w in wanted {
                     let f = w.trim_start_matches(['+', '-']);

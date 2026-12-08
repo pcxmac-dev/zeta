@@ -6,6 +6,24 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn named_widget_queries_stop_at_the_first_missing_widget() {
+    expect(
+        "zle -N a; zle -N b fun; zle -l a; zle -l -L b a missing b; print $?; zle -l -L absent",
+        1,
+        "zle -N b fun\nzle -N a\n1\n",
+    );
+}
+
+#[test]
+fn parameter_module_with_no_feature_operands_exposes_live_tables() {
+    expect(
+        "alias ll=list; f() { :; }; zmodload -F zsh/parameter; print ${+commands} ${+functions[f]} ${+aliases[ll]} ${+options[beep]} ${+parameters[PATH]}",
+        0,
+        "1 1 1 1 1\n",
+    );
+}
+
+#[test]
 fn function_listing_formats_always_and_anonymous_calls_with_arguments() {
     expect(
         r#"f() { { :; } always { function { print "$1"; } 'two words' ""; }; }; functions f"#,

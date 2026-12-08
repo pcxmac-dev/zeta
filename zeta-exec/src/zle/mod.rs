@@ -272,29 +272,62 @@ impl Shell<'_> {
                 Ok(0)
             }
             b"-l" | b"-L" | b"-lL" | b"-Ll" => {
-                for (widget, (base, func)) in &self.completion_widgets {
-                    if name.contains(&b'L') {
-                        writeln!(
-                            platform::file(fds, 1)?,
-                            "zle -C '{}' '.{}' '{}'",
-                            widget.replace('\'', "'\\''"),
-                            base,
-                            String::from_utf8_lossy(func).replace('\'', "'\\''")
-                        )?;
-                    } else {
-                        writeln!(platform::file(fds, 1)?, "{widget}")?;
+                let mut definitions = name.contains(&b'L');
+                let mut args = args;
+                while let Some((flag, tail)) = args.split_first() {
+                    match flag.as_slice() {
+                        b"-L" => definitions = true,
+                        b"-l" => {}
+                        b"--" => {
+                            args = tail;
+                            break;
+                        }
+                        _ => break,
                     }
+                    args = tail;
                 }
-                for (w, f) in &self.widgets {
-                    if name.contains(&b'L') {
-                        writeln!(
-                            platform::file(fds, 1)?,
-                            "zle -N '{}' '{}'",
-                            w.replace('\'', "'\\''"),
-                            String::from_utf8_lossy(f).replace('\'', "'\\''")
+                let listed: Vec<_> = if args.is_empty() {
+                    self.widgets
+                        .keys()
+                        .chain(self.completion_widgets.keys())
+                        .map(String::as_str)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                } else {
+                    args.iter()
+                        .map(|n| std::str::from_utf8(n).unwrap_or(""))
+                        .collect()
+                };
+                let mut out = platform::file(fds, 1)?;
+                for widget in listed {
+                    let function = self.widgets.get(widget);
+                    let completion = self.completion_widgets.get(widget);
+                    if function.is_none() && completion.is_none() {
+                        return Ok(1);
+                    }
+                    if definitions {
+                        write!(
+                            out,
+                            "zle -{} ",
+                            if completion.is_some() { 'C' } else { 'N' }
                         )?;
-                    } else {
-                        writeln!(platform::file(fds, 1)?, "{w}")?;
+                        if widget.starts_with('-') {
+                            out.write_all(b"-- ")?;
+                        }
+                        out.write_all(&expansion::quote_bytes(widget.as_bytes()))?;
+                        if let Some((base, func)) = completion {
+                            write!(out, " .{base} ")?;
+                            out.write_all(&expansion::quote_bytes(func))?;
+                        } else if let Some(func) =
+                            function.filter(|f| f.as_slice() != widget.as_bytes())
+                        {
+                            out.write_all(b" ")?;
+                            out.write_all(&expansion::quote_bytes(func))?;
+                        }
+                        writeln!(out)?;
+                    } else if args.is_empty() {
+                        writeln!(out, "{widget}")?;
                     }
                 }
                 Ok(0)
