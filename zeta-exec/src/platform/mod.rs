@@ -115,6 +115,8 @@ fn script_fallback_distinguishes_binary_text_and_interpreter_arguments() {
         Some(ScriptHeader::Shell)
     );
     assert_eq!(script_header(b"\x7fELF\0"), None);
+    assert_eq!(script_header(b"\x7fELF\n\x01\0"), None);
+    assert_eq!(script_header(b"ABC\nlowercase\0"), None);
     assert_eq!(script_header(b"#!truncated"), None);
 }
 

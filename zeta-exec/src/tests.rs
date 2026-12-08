@@ -74,6 +74,54 @@ fn executable_fixture(dir: &std::path::Path, name: &str, bytes: &[u8]) {
 
 #[cfg(unix)]
 #[test]
+fn executable_text_falls_back_to_sh_plainly_and_via_exec() {
+    let dir = tempdir().unwrap();
+    executable_fixture(dir.path(), "plain", b"echo text-script \"$#\" \"$1\"\n");
+    for prefix in ["", "exec "] {
+        let (status, out, err) = eval_at(&format!("{prefix}./plain 'two words' c"), dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "text-script 2 two words\n", "")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_headers_are_refused_at_launch() {
+    let dir = tempdir().unwrap();
+    for bytes in [b"ABC\x01\0echo BAD\n".as_slice(), b"\x7fELF\n\x01\0"] {
+        executable_fixture(dir.path(), "binary", bytes);
+        for invocation in ["./binary", "exec ./binary"] {
+            let (status, out, err) = eval_at(invocation, dir.path());
+            assert_eq!(status.last, 126, "{out} {err}");
+            assert!(out.is_empty(), "{out}");
+            assert!(!err.contains("BAD"), "{err}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn slashless_shebang_retries_with_the_interpreter_from_path() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    executable_fixture(
+        &bin,
+        "t77-runner",
+        b"#!/bin/sh\necho \"$#\" \"$1\" \"${2##*/}\" \"$3\"\n",
+    );
+    executable_fixture(dir.path(), "script", b"#!t77-runner -a b\n");
+    let (status, out, err) = eval_at("path=($PWD/bin); ./script arg", dir.path());
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "3 -a b script arg\n", "")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn missing_shebang_interpreter_reports_126_without_running_the_handler() {
     let dir = tempdir().unwrap();
     for (header, name) in [
