@@ -838,7 +838,7 @@ fn widget_refresh_paints_a_temporary_region_before_the_widget_clears_it() {
     let mut s = session();
     eval(
         &mut s,
-        "flash() { BUFFER=abc; region_highlight=('0 3 bg=magenta'); zle -R; region_highlight=(); }; zle -N flash; bindkey '^T' flash",
+        "flash() { BUFFER=abc; region_highlight=('0 3 bg=magenta,memo=temporary'); zle -R; region_highlight=(); }; zle -N flash; bindkey '^T' flash",
     );
     let mut t = Scripted::default();
     t.keys(b"\x14\x03\x04");

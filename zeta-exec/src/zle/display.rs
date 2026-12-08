@@ -610,6 +610,7 @@ impl Region {
                     let (base, ext) = match kind {
                         "fg" => (30, 38),
                         "bg" => (40, 48),
+                        "memo" => continue,
                         _ => return None,
                     };
                     if let Some(idx) = [
