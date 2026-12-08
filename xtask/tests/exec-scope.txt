@@ -242,6 +242,8 @@ Nested math substitutions.  Yes, I know, very useful.
 Null string in arithmetic evaluation after command substitution
 ## without following character
 ## followed by a space
+[C04funcdef.ztst]
+@linux Process substitution with anonymous functions
 [D04parameter.ztst]
 (users/28784) substituting a single-quoted backslash, part #1: slash
 (users/28784) substituting a single-quoted backslash, part #2: single quote
