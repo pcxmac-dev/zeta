@@ -287,7 +287,9 @@ fn spawn_child(
         if let Some(probe) = probe {
             return Err(probe(Some(mask)));
         }
-        return mask::spawn_in_child(&path, &cwd, &argvp, &envp, &sources, min, launch, mask);
+        return mask::spawn_in_child(&cwd, &sources, min, launch, mask, || unsafe {
+            libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
+        });
     }
     // SAFETY: each opaque object is initialized before use and destroyed by its
     // guard. The C strings and duplicate fds live until posix_spawn returns.

@@ -156,16 +156,15 @@ fn open_in_child(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// The callback runs after fork. It must use only async-signal-safe operations
+// and return only on failure, with errno set by execve.
 pub(super) fn spawn_in_child(
-    path: &std::ffi::CStr,
     cwd: &std::ffi::CStr,
-    argvp: &[*mut libc::c_char],
-    envp: &[*mut libc::c_char],
     copies: &[(i32, Option<OwnedFd>)],
     min: i32,
     launch: Launch<'_>,
     mask: u32,
+    exec: impl FnOnce(),
 ) -> io::Result<Child> {
     let (mut reader, writer) = pipe()?;
     let errors = duplicate(writer.as_raw_fd(), min)?;
@@ -230,7 +229,7 @@ pub(super) fn spawn_in_child(
                     libc::close(fd);
                 }
             }
-            libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
+            exec();
             fail();
         }
         drop(errors);
@@ -328,6 +327,43 @@ mod tests {
             0
         );
         assert_eq!(prior.metadata().unwrap().mode() & 0o777, 0o600);
+        // Exercise the helper even on hosts whose inherited mask is zero.
+        let mask = host ^ 0o666;
+        let opts = FileOpen {
+            write: true,
+            exclusive: true,
+            ..Default::default()
+        };
+        let file = open_in_child(&dir.path().join("helper"), &opts, mask).unwrap();
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o666 & !mask);
+        assert_eq!(inherited_mask().unwrap(), host);
+    }
+
+    #[test]
+    fn open_helper_cannot_reopen_an_inherited_descriptor() {
+        let file = tempfile::tempfile().unwrap();
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let opts = FileOpen {
+            read: true,
+            ..Default::default()
+        };
+        assert!(File::open(&path).is_ok());
+        assert_eq!(
+            open_in_child(&path, &opts, 0).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+    }
+
+    #[test]
+    fn fallback_launch_sets_umask_before_exec() {
+        let host = inherited_mask().unwrap();
+        let mask = host ^ 0o077;
+        // Observe the real child at the exec boundary without launching a program.
+        let child = spawn_in_child(c".", &[], 3, Launch::Inherited, mask, || unsafe {
+            libc::_exit(i32::from(libc::umask(0) != mask));
+        })
+        .unwrap();
+        assert_eq!(child.wait().unwrap(), 0);
         assert_eq!(inherited_mask().unwrap(), host);
     }
 }
