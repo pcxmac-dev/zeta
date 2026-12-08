@@ -768,6 +768,7 @@ impl Shell<'_> {
             "shwordsplit",
             "ksharrays",
             "kshautoload",
+            "kshoptionprint",
             "ignorebraces",
             "bsdecho",
             "extendedglob",
@@ -784,7 +785,7 @@ impl Shell<'_> {
                 | "posixstrings" => {
                     matches!(mode, "sh" | "ksh")
                 }
-                "kshautoload" => mode == "ksh",
+                "kshautoload" | "kshoptionprint" => mode == "ksh",
                 "bsdecho" => mode == "sh",
                 _ => false,
             };

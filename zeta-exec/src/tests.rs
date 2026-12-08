@@ -258,6 +258,29 @@ fn double_equal_suppresses_inner_word_splitting_in_selected_operands() {
 }
 
 #[test]
+fn option_listings_print_changes_or_the_ksh_emulation_table() {
+    let (status, out, err) = eval("setopt globassign; unsetopt multibyte; setopt");
+    assert_eq!(status.last, 0);
+    assert!(err.is_empty());
+    assert!(out.lines().any(|l| l == "globassign"));
+    assert!(out.lines().any(|l| l == "nomultibyte"));
+    assert!(!out.lines().any(|l| l == "aliases"));
+    for (setup, option) in [
+        ("setopt kshoptionprint", "kshoptionprint        on"),
+        ("emulate ksh", "nokshoptionprint      off"),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "{setup}; setopt globassign; unsetopt multibyte; unsetopt"
+        ));
+        assert_eq!(status.last, 0);
+        assert!(err.is_empty());
+        assert!(out.lines().any(|l| l == option));
+        assert!(out.lines().any(|l| l == "globassign            on"));
+        assert!(out.lines().any(|l| l == "nomultibyte           on"));
+    }
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

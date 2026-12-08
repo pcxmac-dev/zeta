@@ -217,6 +217,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "ksharrays",
     "kshautoload",
     "kshglob",
+    "kshoptionprint",
     "kshtypeset",
     "kshzerosubscript",
     "listrowsfirst",
@@ -257,6 +258,33 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "xtrace",
     "zle",
 ];
+
+// Emulation defaults determine the spelling in setopt and unsetopt listings
+// (Src/options.c, printoptionnode), even when the live setting was overridden.
+fn option_default(name: &str, mode: &str) -> bool {
+    match name {
+        "aliases" | "alwayslastprompt" | "appendhistory" | "autolist" | "automenu" | "beep"
+        | "clobber" | "debugbeforecmd" | "exec" | "glob" | "multibyte" | "rcs" => true,
+        "bareglobqual" | "checkjobs" | "checkrunningjobs" | "equals" | "evallineno"
+        | "globalexport" | "hup" | "multifuncdef" | "multios" | "notify" => mode == "zsh",
+        "ksharrays" | "kshautoload" | "posixbuiltins" | "posixidentifiers" | "posixstrings"
+        | "promptsubst" | "shglob" | "shwordsplit" | "typesetsilent" | "typesettounset" => {
+            matches!(mode, "sh" | "ksh")
+        }
+        "badpattern" | "banghist" | "functionargzero" | "nomatch" | "promptpercent" => {
+            matches!(mode, "zsh" | "csh")
+        }
+        "kshglob" | "kshoptionprint" | "localoptions" | "localtraps" | "sharehistory" => {
+            mode == "ksh"
+        }
+        "bsdecho" | "ignorebraces" | "octalzeroes" => mode == "sh",
+        "cshjunkieloops" | "cshjunkiequotes" | "cshnullcmd" | "cshnullglob" | "extendedhistory"
+        | "globassign" => mode == "csh",
+        "cprecedences" | "globsubst" => mode != "zsh",
+        "unset" => mode != "csh",
+        _ => false,
+    }
+}
 
 pub(super) fn option_key(name: &str) -> (&str, bool) {
     match name {
@@ -2069,10 +2097,34 @@ impl Shell<'_> {
             if cmd == "set" {
                 return self.declarations("typeset", vec![], fds);
             }
-            let mut names = self.options.iter().collect::<Vec<_>>();
-            names.sort();
-            for n in names {
-                writeln!(platform::file(fds, 1)?, "{n}")?;
+            let mut names: Vec<_> = OPTION_NAMES
+                .iter()
+                .map(|&name| match name {
+                    "norcs" => "rcs",
+                    "nounset" => "unset",
+                    name => name,
+                })
+                .collect();
+            names.sort_unstable();
+            let set = cmd == "setopt";
+            let ksh = self.options.contains("kshoptionprint");
+            let mut out = platform::file(fds, 1)?;
+            for name in names {
+                let (key, invert) = option_key(name);
+                let enabled = self.options.contains(key) != invert;
+                let default = option_default(name, &self.emulation);
+                if ksh {
+                    let label = if default {
+                        format!("no{name}")
+                    } else {
+                        name.to_owned()
+                    };
+                    let value = if enabled != default { "on" } else { "off" };
+                    writeln!(out, "{label:<21} {value}")?;
+                } else if set == (enabled != default) {
+                    let prefix = if set != enabled { "no" } else { "" };
+                    writeln!(out, "{prefix}{name}")?;
+                }
             }
             return Ok(0);
         }
