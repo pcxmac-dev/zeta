@@ -154,7 +154,6 @@ struct CallFrame {
 
 #[derive(Clone)]
 struct Definition {
-    sticky: Option<Arc<functions::Emulation>>,
     location: SourceLocation,
     no_alias: bool,
     parse_options: zeta_parse::Options,
@@ -210,6 +209,7 @@ struct Runtime {
     optchar: usize,
     emulation: String,
     sticky: Option<Arc<functions::Emulation>>,
+    local_trace: bool,
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
@@ -637,6 +637,7 @@ fn runtime_from_environment(
         optchar: 0,
         emulation: "zsh".into(),
         sticky: None,
+        local_trace: false,
         variables,
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
@@ -1598,13 +1599,14 @@ impl<'a> Shell<'a> {
                 definition,
                 documents,
             } => {
-                if *traced {
-                    return Err(Fault::unsupported("traced functions"));
-                }
+                let trace = functions::Trace {
+                    local: *traced,
+                    nested: false,
+                };
                 let location = self.file_location(self.source_line(definition).unwrap_or(1));
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
-                    let status = self.function_scope(None, location, &args, fds, |sh| {
+                    let status = self.function_scope(None, location, &args, fds, trace, |sh| {
                         let source = std::mem::replace(&mut sh.source, definition);
                         let name = std::mem::replace(&mut sh.name, "(anon)");
                         let first_line = std::mem::replace(&mut sh.first_line, 0);
@@ -1619,14 +1621,22 @@ impl<'a> Shell<'a> {
                 }
                 for key in self.expand_words(names, fds)? {
                     let saved = Definition {
-                        sticky: self.sticky.clone(),
                         location: location.clone(),
                         no_alias: self.no_alias,
                         parse_options: self.parse_options,
                         definition: word::bytes(definition, self.encoding).into(),
                         documents: self.script.documents[documents.clone()].to_vec(),
                     };
-                    self.define_function(key, functions::Function::Defined(saved))?;
+                    let mut attrs = self.functions.get(&key).map_or(trace, |f| f.trace);
+                    attrs.local |= trace.local;
+                    self.define_function(
+                        key,
+                        functions::Function {
+                            kind: functions::FunctionKind::Defined(saved),
+                            sticky: self.sticky.clone(),
+                            trace: attrs,
+                        },
+                    )?;
                 }
                 Ok(0)
             }
@@ -1827,6 +1837,7 @@ impl<'a> Shell<'a> {
         location: SourceLocation,
         args: &[Vec<u8>],
         fds: &Descriptors,
+        trace: functions::Trace,
         work: impl FnOnce(&mut Self) -> Result<i32>,
     ) -> Result<i32> {
         let limit = self
@@ -1857,6 +1868,13 @@ impl<'a> Shell<'a> {
         }
         self.scopes.push(HashMap::new());
         let opts = self.options.clone();
+        let parent_trace = self.local_trace;
+        self.local_trace = trace.local || (name.is_none() && parent_trace);
+        if trace.nested || self.local_trace {
+            self.options.insert("xtrace".into());
+        } else if parent_trace {
+            self.options.remove("xtrace");
+        }
         let emulation = self.emulation.clone();
         self.push_frame(name.unwrap_or(b"(anon)"), location);
         let optind = self.snapshot("OPTIND");
@@ -1915,9 +1933,14 @@ impl<'a> Shell<'a> {
         {
             self.jump = None;
         }
+        self.local_trace = parent_trace;
         if self.options.contains("localoptions") {
             self.options = opts;
             self.emulation = emulation;
+        } else if opts.contains("xtrace") {
+            self.options.insert("xtrace".into());
+        } else {
+            self.options.remove("xtrace");
         }
         let scope = self.scopes.pop().unwrap();
         self.restore(scope);

@@ -189,6 +189,48 @@ fn parameter_display_quoting_handles_apostrophes_controls_and_invalid_bytes() {
 }
 
 #[test]
+fn function_trace_attributes_scope_output_and_follow_copies() {
+    let (status, out, err) = eval(
+        r#"PS4='+%N> '; g(){ print inside; }; f(){ g; }
+        typeset -ft f; f; functions +t f; f
+        functions -T f; functions -c f h; h; g; functions h"#,
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(
+        out,
+        "inside\ninside\ninside\ninside\nh () {\n\t# traced\n\tg\n}\n"
+    );
+    assert_eq!(err, "+f> g\n+g> print inside\n+h> g\n");
+}
+
+#[test]
+fn sticky_autoload_parses_and_runs_under_registration_options() {
+    expect(
+        r#"fpath=(.); print -r -- '{ print loaded; }; [[ -o extendedglob ]]' >f
+        emulate zsh -o extendedglob -c 'autoload -Uz f'
+        setopt ignorebraces; f; print $? ${options[ignorebraces]} ${options[extendedglob]}"#,
+        0,
+        "loaded\n0 on off\n",
+    );
+}
+
+#[test]
+fn worker_preamble_preserves_sticky_and_trace_attributes() {
+    let dir = tempdir().unwrap();
+    let fds: Descriptors = (0..3)
+        .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    session.shell.evaluate(b"emulate zsh -o extendedglob -c 'f() { [[ -o extendedglob ]] && print sticky; }'; functions -t f", "parent", &fds, None).unwrap();
+    let mut preamble = session.shell.worker_source();
+    preamble.extend(b"PS4='+%N> '; f");
+    let (status, out, err) = eval_at(std::str::from_utf8(&preamble).unwrap(), dir.path());
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "sticky\n");
+    assert!(err.contains("+f> print sticky"), "{err}");
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

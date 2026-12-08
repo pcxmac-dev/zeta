@@ -481,7 +481,7 @@ impl Shell<'_> {
             }
         }
     }
-    fn worker_source(&self) -> Vec<u8> {
+    pub(super) fn worker_source(&self) -> Vec<u8> {
         let mut src = vec![];
         if self.traps.get("INT").is_some_and(Vec::is_empty) {
             src.extend(b"trap '' INT\n");
@@ -507,8 +507,9 @@ impl Shell<'_> {
             if name == b"TRAPEXIT" {
                 continue;
             }
-            match func {
-                functions::Function::Defined(def) => {
+            let start = src.len();
+            match &func.kind {
+                functions::FunctionKind::Defined(def) => {
                     // Parse this definition with the options in effect when it was read.
                     let mut options = Vec::new();
                     for (name, enabled) in [
@@ -532,18 +533,44 @@ impl Shell<'_> {
                         src.extend(format!("\nunsetopt {flags}").bytes());
                     }
                 }
-                functions::Function::Body { source, .. } => {
+                functions::FunctionKind::Body { source, .. } => {
                     literal(&mut src, name);
                     src.extend(b"() {\n");
                     src.extend_from_slice(source);
                     src.extend(b"\n}");
                 }
-                functions::Function::Pending { .. } => {
+                functions::FunctionKind::Pending { .. } => {
                     src.extend(b"autoload -Uz ");
                     literal(&mut src, name);
                 }
             }
+            if let Some(spec) = &func.sticky {
+                let definition = src.split_off(start);
+                src.extend(b"emulate ");
+                if spec.reset {
+                    src.extend(b"-R ");
+                }
+                src.extend(spec.mode.bytes());
+                for (key, on) in &spec.overrides {
+                    src.extend(if *on { b" -o " } else { b" +o " });
+                    src.extend(key.bytes());
+                }
+                src.extend(b" -c ");
+                literal(&mut src, &definition);
+            }
             src.push(b'\n');
+            if func.trace.local || func.trace.nested {
+                src.extend(b"functions -");
+                if func.trace.local {
+                    src.push(b'T');
+                }
+                if func.trace.nested {
+                    src.push(b't');
+                }
+                src.extend(b" -- ");
+                literal(&mut src, name);
+                src.push(b'\n');
+            }
         }
         src.extend(b"set --");
         for value in &self.positional {

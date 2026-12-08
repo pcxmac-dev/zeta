@@ -4,9 +4,9 @@ use super::*;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Emulation {
-    mode: String,
-    reset: bool,
-    overrides: BTreeMap<String, bool>,
+    pub mode: String,
+    pub reset: bool,
+    pub overrides: BTreeMap<String, bool>,
 }
 
 #[derive(Clone)]
@@ -18,7 +18,31 @@ pub(super) struct MathFunction {
 }
 
 #[derive(Clone)]
-pub(super) enum Function {
+pub(super) struct Function {
+    pub kind: FunctionKind,
+    pub sticky: Option<Arc<Emulation>>,
+    pub trace: Trace,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Trace {
+    pub nested: bool,
+    pub local: bool,
+}
+
+impl Trace {
+    pub fn set(&mut self, flags: &str, on: bool) {
+        if flags.contains('t') {
+            self.nested = on;
+        }
+        if flags.contains('T') {
+            self.local = on;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum FunctionKind {
     Defined(Definition),
     Pending {
         path: Option<PathBuf>,
@@ -40,7 +64,7 @@ impl Function {
         indent: &str,
         out: &mut impl Write,
     ) -> Result<()> {
-        if let Self::Defined(def) = self {
+        if let FunctionKind::Defined(def) = &self.kind {
             let source = zeta_parse::decode_source(&def.definition);
             let options = def.parse_options;
             let script =
@@ -52,6 +76,11 @@ impl Function {
                 out.write_all(&expansion::quote_bytes(name))?;
                 out.write_all(b" () {")?;
                 let mut text = String::new();
+                if self.trace.local || self.trace.nested {
+                    text.push('\n');
+                    text.push_str(indent);
+                    text.push_str("# traced");
+                }
                 let mut documents: Vec<_> = def.documents.iter().map(Some).collect();
                 list_text(body, indent, 1, &mut documents, &mut text);
                 out.write_all(&word::bytes(&text, source.encoding()))?;
@@ -70,10 +99,10 @@ impl Function {
     }
 
     pub fn listing(&self) -> Vec<u8> {
-        match self {
-            Self::Defined(d) => d.definition.to_vec(),
-            Self::Body { source, .. } => source.to_vec(),
-            Self::Pending { .. } => b"builtin autoload -X".into(),
+        match &self.kind {
+            FunctionKind::Defined(d) => d.definition.to_vec(),
+            FunctionKind::Body { source, .. } => source.to_vec(),
+            FunctionKind::Pending { .. } => b"builtin autoload -X".into(),
         }
     }
 }
@@ -272,11 +301,11 @@ impl Shell<'_> {
                 String::from_utf8_lossy(name)
             )));
         };
-        let Function::Pending {
+        let FunctionKind::Pending {
             path,
             ksh,
             no_alias,
-        } = entry
+        } = entry.kind
         else {
             return Ok(entry);
         };
@@ -302,7 +331,7 @@ impl Shell<'_> {
         })?;
         // A file containing just its own definition is accepted in both styles.
         let file = String::from_utf8_lossy(&word::directory_bytes(&path)).into_owned();
-        let mut loaded = Function::Body {
+        let mut loaded = FunctionKind::Body {
             location: (file.clone(), 0),
             source: bytes.as_slice().into(),
             no_alias,
@@ -320,8 +349,7 @@ impl Shell<'_> {
             && names.len() == 1
             && names[0].as_bytes() == name
         {
-            loaded = Function::Defined(Definition {
-                sticky: self.sticky.clone(),
+            loaded = FunctionKind::Defined(Definition {
                 location: (
                     file,
                     1 + source[..definition.as_ptr() as usize - source.as_ptr() as usize]
@@ -335,6 +363,10 @@ impl Shell<'_> {
                 documents: script.documents[documents.clone()].to_vec(),
             });
         }
+        let loaded = Function {
+            kind: loaded,
+            ..entry
+        };
         self.functions.insert(name.into(), loaded.clone());
         Ok(loaded)
     }
@@ -355,34 +387,35 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        let loaded = self.load_function(handler)?;
-        let (no_alias, location) = match &loaded {
-            Function::Defined(d) => (d.no_alias, d.location.clone()),
-            Function::Body {
-                no_alias, location, ..
-            } => (*no_alias, location.clone()),
-            Function::Pending { .. } => unreachable!(),
-        };
         let mut saved_mode = None;
-        if let Function::Defined(def) = &loaded
-            && let Some(sticky) = &def.sticky
-            && self.sticky.as_ref() != Some(sticky)
+        if let Some(sticky) = self.functions.get(handler).and_then(|f| f.sticky.clone())
+            && self.sticky.as_ref() != Some(&sticky)
         {
             saved_mode = Some((
                 self.options.clone(),
                 self.emulation.clone(),
                 self.sticky.clone(),
             ));
-            self.install_emulation(sticky);
+            self.install_emulation(&sticky);
             self.sticky = Some(sticky.clone());
         }
-        let previous = std::mem::replace(&mut self.no_alias, no_alias);
-        let result = self.with_completion_parameters(|sh| {
-            sh.function_scope(Some(name), location, args, fds, |sh| {
-                sh.run_function(name, loaded, fds)
-            })
+        let result = self.load_function(handler).and_then(|loaded| {
+            let (no_alias, location) = match &loaded.kind {
+                FunctionKind::Defined(d) => (d.no_alias, d.location.clone()),
+                FunctionKind::Body {
+                    no_alias, location, ..
+                } => (*no_alias, location.clone()),
+                FunctionKind::Pending { .. } => unreachable!(),
+            };
+            let previous = std::mem::replace(&mut self.no_alias, no_alias);
+            let result = self.with_completion_parameters(|sh| {
+                sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
+                    sh.run_function(name, loaded, fds)
+                })
+            });
+            self.no_alias = previous;
+            result
         });
-        self.no_alias = previous;
         if let Some((options, mode, sticky)) = saved_mode {
             self.options = options;
             self.emulation = mode;
@@ -392,12 +425,14 @@ impl Shell<'_> {
     }
     fn run_function(&mut self, name: &[u8], function: Function, fds: &Descriptors) -> Result<i32> {
         let label = String::from_utf8_lossy(name);
-        match function {
-            Function::Defined(def) => self.evaluate(&def.definition, &label, fds, Some(&def)),
-            Function::Body { source, ksh, .. } => {
+        match function.kind {
+            FunctionKind::Defined(def) => self.evaluate(&def.definition, &label, fds, Some(&def)),
+            FunctionKind::Body { source, ksh, .. } => {
                 let status = self.evaluate(&source, &label, fds, None)?;
                 if ksh {
-                    let Some(Function::Defined(def)) = self.functions.get(name).cloned() else {
+                    let Some(FunctionKind::Defined(def)) =
+                        self.functions.get(name).cloned().map(|f| f.kind)
+                    else {
                         return Err(Fault::error(format!(
                             "{label}: function not defined by file"
                         )));
@@ -406,7 +441,7 @@ impl Shell<'_> {
                 }
                 Ok(status)
             }
-            Function::Pending { .. } => unreachable!(),
+            FunctionKind::Pending { .. } => unreachable!(),
         }
     }
 
@@ -504,6 +539,21 @@ impl Shell<'_> {
             self.define_function(destination.clone(), function)?;
             return Ok(0);
         }
+        if command == "functions"
+            && !args.is_empty()
+            && !flags.is_empty()
+            && flags.chars().all(|c| matches!(c, 't' | 'T'))
+        {
+            let mut missing = false;
+            for name in args {
+                if let Some(f) = self.functions.get_mut(name) {
+                    f.trace.set(&flags, !plus);
+                } else {
+                    missing = true;
+                }
+            }
+            return Ok(i32::from(missing));
+        }
         if flags.chars().any(|c| !"UzkXwrRu".contains(c)) {
             return Err(Fault::error("invalid function option"));
         }
@@ -521,7 +571,7 @@ impl Shell<'_> {
                     status = 1;
                     continue;
                 };
-                if registering && !matches!(f, Function::Pending { .. }) {
+                if registering && !matches!(f.kind, FunctionKind::Pending { .. }) {
                     continue;
                 }
                 let mut out = platform::file(fds, 1)?;
@@ -534,6 +584,7 @@ impl Shell<'_> {
             }
             return Ok(status);
         }
+        let sticky = self.sticky.clone();
         let ksh =
             flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
         if flags.contains('X') && !plus {
@@ -544,10 +595,14 @@ impl Shell<'_> {
                 .ok_or_else(|| Fault::error("autoload -X outside function"))?;
             self.functions.insert(
                 name.clone(),
-                Function::Pending {
-                    path: None,
-                    ksh,
-                    no_alias: flags.contains('U'),
+                Function {
+                    kind: FunctionKind::Pending {
+                        path: None,
+                        ksh,
+                        no_alias: flags.contains('U'),
+                    },
+                    sticky: sticky.clone(),
+                    trace: Default::default(),
                 },
             );
             let f = self.load_function(&name)?;
@@ -577,10 +632,14 @@ impl Shell<'_> {
                 };
                 self.functions.insert(
                     name.clone(),
-                    Function::Pending {
-                        path,
-                        ksh,
-                        no_alias: flags.contains('U'),
+                    Function {
+                        kind: FunctionKind::Pending {
+                            path,
+                            ksh,
+                            no_alias: flags.contains('U'),
+                        },
+                        sticky: sticky.clone(),
+                        trace: Default::default(),
                     },
                 );
             }

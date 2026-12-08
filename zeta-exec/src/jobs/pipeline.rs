@@ -216,7 +216,7 @@ impl Shell<'_> {
             {
                 return None;
             }
-            let functions::Function::Defined(def) = function else {
+            let functions::FunctionKind::Defined(def) = &function.kind else {
                 return None;
             };
             let source = zeta_parse::decode_source(&def.definition);

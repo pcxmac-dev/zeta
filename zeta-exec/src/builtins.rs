@@ -835,6 +835,8 @@ impl Shell<'_> {
         }
         if remove.contains('f') || flags.contains('f') {
             let mut selected = std::collections::BTreeSet::new();
+            let changing_trace =
+                !keys.is_empty() && (flags.contains(['T', 't']) || remove.contains(['T', 't']));
             if keys.is_empty() {
                 selected.extend(self.functions.keys().cloned());
             }
@@ -855,6 +857,12 @@ impl Shell<'_> {
             }
             let mut out = platform::file(fds, 1)?;
             for name in selected {
+                if changing_trace {
+                    let f = self.functions.get_mut(&name).unwrap();
+                    f.trace.set(&flags, true);
+                    f.trace.set(&remove, false);
+                    continue;
+                }
                 if remove.contains('f') {
                     out.write_all(&name)?;
                 } else {
