@@ -126,6 +126,72 @@ fn script_literals_and_heredocs_preserve_source_bytes() {
 }
 
 #[test]
+fn background_job_owns_file_substitutions_until_wait() {
+    let dir = tempdir().unwrap();
+    // Use the shell binary as a portable external reader. The parent opens
+    // the gate only after the background launch and its expansion have returned.
+    let code = r#"zeta -f -c 'repeat 10000; do [[ -e ready ]] && break; done
+        print -r -- "$1" >name
+        <"$1"' reader =(print bg) &
+        : >ready
+        wait $! || exit 1
+        read -r saved <name && [[ -n $saved && ! -e $saved ]]"#;
+    check(
+        Command::new(SHELL)
+            .args(["-f", "-c", code])
+            .env("PATH", std::path::Path::new(SHELL).parent().unwrap())
+            .current_dir(dir.path())
+            .output()
+            .unwrap(),
+        0,
+        b"bg\n",
+    );
+}
+
+#[test]
+fn background_file_substitution_is_cleaned_after_the_launching_shell_exits() {
+    let dir = tempdir().unwrap();
+    let code = r#"zeta -f -c 'repeat 10000; do [[ -e ready ]] && break; done
+        [[ -e ready ]] || exit 1
+        print -r -- "$1" >name; <"$1"' reader =(print bg) &"#;
+    let mut shell = Command::new(SHELL)
+        .args(["-f", "-c", code])
+        .env("PATH", std::path::Path::new(SHELL).parent().unwrap())
+        .current_dir(dir.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(shell.wait().unwrap().success());
+    fs::write(dir.path().join("ready"), "").unwrap();
+    check(shell.wait_with_output().unwrap(), 0, b"bg\n");
+    let saved = fs::read_to_string(dir.path().join("name")).unwrap();
+    assert!(!saved.trim_end().is_empty());
+    assert!(!std::path::Path::new(saved.trim_end()).exists());
+}
+
+#[test]
+fn embedded_native_job_retains_expanded_files_without_a_worker() {
+    let dir = tempdir().unwrap();
+    let path = |p: &std::path::Path| quote(&p.to_string_lossy().replace('\\', "/"));
+    let code = format!(
+        r#"cd {}; path=({})
+        zeta -f -c 'repeat 10000; do [[ -e ready ]] && break; done
+            print -r -- "$1" >name; <"$1" >content' reader =(print bg) &
+        : >ready
+        wait $!"#,
+        path(dir.path()),
+        path(std::path::Path::new(SHELL).parent().unwrap())
+    );
+    let script = zeta_parse::parse(code.as_str()).unwrap();
+    let status = zeta_exec::execute(&script, code.as_str(), "zsh").unwrap();
+    assert_eq!(status.last, 0);
+    assert_eq!(fs::read(dir.path().join("content")).unwrap(), b"bg\n");
+    let saved = fs::read_to_string(dir.path().join("name")).unwrap();
+    assert!(!std::path::Path::new(saved.trim_end()).exists());
+}
+
+#[test]
 fn unsupported_arguments_fail_before_truncating_output() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("keep"), b"original").unwrap();

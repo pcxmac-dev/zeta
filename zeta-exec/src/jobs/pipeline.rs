@@ -13,6 +13,7 @@ pub(super) struct NativePipeline {
     last_pid: u32,
     members: Mutex<Vec<Member>>,
     pipefail: bool,
+    substitution_files: Vec<Arc<tempfile::TempPath>>,
 }
 impl NativePipeline {
     fn statuses(&self) -> Vec<i32> {
@@ -58,6 +59,10 @@ impl NativePipeline {
     }
 }
 impl JobBackend for NativePipeline {
+    fn has_substitution_files(&self) -> bool {
+        !self.substitution_files.is_empty()
+    }
+
     fn pid(&self) -> u32 {
         self.leader
     }
@@ -292,6 +297,7 @@ impl Shell<'_> {
             last_pid: 0,
             members: Mutex::new(vec![]),
             pipefail: self.options.contains("pipefail"),
+            substitution_files: self.substitution_files.clone(),
         };
         let mut input = None;
         for (i, cmd) in p.commands.iter().enumerate() {
@@ -314,7 +320,15 @@ impl Shell<'_> {
                 } else {
                     platform::Launch::Join(group.leader)
                 };
-                if !self.native_command(cmd) {
+                // Expand a file substitution inside the job when a worker is
+                // available. Its command scope then owns the path even if the
+                // launching shell exits or disowns the job before it opens it.
+                let file_argument = matches!(&cmd.form, Form::Simple(parts) if
+                    parts.iter().any(|p| matches!(p, Part::Word(w) if w.starts_with("=("))))
+                    || cmd.redirections.iter().any(|r| r.target.starts_with("=("));
+                if !self.native_command(cmd)
+                    || self.worker.is_some() && p.commands.len() == 1 && file_argument
+                {
                     let mut source = word::bytes(cmd.source, self.encoding);
                     if link == Some(&Pipe::StdoutStderr) {
                         source.extend(b" 2>&1");
@@ -342,6 +356,15 @@ impl Shell<'_> {
                     .ok_or_else(|| Fault::error("missing command"))?;
                 let result =
                     shell.launch_external(name, args, &io.fds, &Default::default(), launch);
+                if result.is_ok() {
+                    // Stage expansion runs in a short-lived clone. Keep its new
+                    // paths until the whole pipeline has finished.
+                    group.substitution_files.extend(
+                        shell
+                            .substitution_files
+                            .drain(self.substitution_files.len()..),
+                    );
+                }
                 if io.has_relays() {
                     thread::spawn(move || io.finish());
                 }

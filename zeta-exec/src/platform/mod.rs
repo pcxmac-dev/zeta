@@ -146,6 +146,9 @@ impl JobState {
 /// Native process ownership and events; a future Liminal Net job can implement
 /// the same interface without changing the shell's job spec or wait logic.
 pub(crate) trait JobBackend: Send + Sync {
+    fn has_substitution_files(&self) -> bool {
+        false
+    }
     fn pid(&self) -> u32;
     fn last_pid(&self) -> u32 {
         self.pid()

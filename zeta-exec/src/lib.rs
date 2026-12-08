@@ -2305,6 +2305,7 @@ impl<'a> Shell<'a> {
                 && self.owns_process
                 && !self.in_pipeline
                 && self.substitution_files.is_empty()
+                && !self.jobs.has_substitution_files()
                 && !self.persistent_relays.active();
         }
         if let Some(zero) = &options.argv0 {

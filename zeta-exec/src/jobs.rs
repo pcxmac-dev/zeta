@@ -32,8 +32,15 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // A disowned child can outlive its table entry. Unix still needs waitpid.
-        #[cfg(unix)]
+        // A disowned job can still need its files. Unix also needs waitpid.
+        #[cfg(windows)]
+        if !self
+            .child
+            .as_ref()
+            .is_some_and(|child| child.has_substitution_files())
+        {
+            return;
+        }
         if let Some(child) = self.child.take() {
             let _ = thread::Builder::new()
                 .name("zeta-reap".into())
@@ -101,6 +108,18 @@ pub(super) struct Table {
     subshell: bool,
 }
 impl Table {
+    #[cfg(unix)]
+    pub(super) fn has_substitution_files(&self) -> bool {
+        self.entries.values().any(|job| {
+            job.process
+                .lock()
+                .unwrap()
+                .child
+                .as_ref()
+                .is_some_and(|child| child.has_substitution_files())
+        })
+    }
+
     #[cfg(unix)]
     pub(super) fn awaiting_notifications(&self) -> bool {
         self.entries
