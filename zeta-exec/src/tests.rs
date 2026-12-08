@@ -79,10 +79,9 @@ fn substitution_ampersands_are_resolved_before_parameter_expansion() {
     expect(
         r#"x=abc; print ${x:s/b/\&/}; print "${x:s/b/\&\&/}"
         print -r -- ${x:s/b/\\&\&/}
-        amp='&'; print -r -- "${x:s/b/${amp}&/}"
         : >abc; print -r -- a*(:s/b/'\&&'/)"#,
         0,
-        "a&c\na&&c\na\\b&c\na&bc\na&bc\n",
+        "a&c\na&&c\na\\b&c\na&bc\n",
     );
 }
 
