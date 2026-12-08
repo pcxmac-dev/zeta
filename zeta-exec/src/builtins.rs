@@ -31,6 +31,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "pwd",
     "dirs",
     "popd",
+    "pushd",
     "fc",
     "zmodload",
     "history",
@@ -183,8 +184,10 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "cshnullcmd",
     "cshnullglob",
     "debugbeforecmd",
+    "equals",
     "errexit",
     "errreturn",
+    "exec",
     "extendedglob",
     "extendedhistory",
     "forcefloat",
@@ -634,7 +637,7 @@ impl Shell<'_> {
             let mut source = self.aliases[&alias].clone();
             for arg in cmd.words.iter().skip(1) {
                 source.push(b' ');
-                source.extend(expansion::quote_bytes(arg));
+                source.extend(expansion::dollar_quote(arg, false));
             }
             self.active_aliases.insert(alias.clone());
             let result = self
@@ -1088,6 +1091,21 @@ impl Shell<'_> {
         };
         Some((|| match name {
             "dirs" => self.dirs(args, fds),
+            "pushd" => {
+                let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+                let default;
+                let args = if args.is_empty() {
+                    if stack.is_empty() {
+                        return Err(Fault::error("directory stack empty"));
+                    }
+                    default = [stack.remove(0)];
+                    &default
+                } else {
+                    args
+                };
+                stack.insert(0, word::directory_bytes(&self.cwd));
+                self.change_directory(args, fds, Some(stack))
+            }
             "popd" => {
                 if !args.is_empty() {
                     return Err(Fault::unsupported("popd with arguments"));
@@ -1373,6 +1391,7 @@ impl Shell<'_> {
         let mut verbose = name == "type";
         let mut kind = false;
         let mut external = false;
+        let mut symlinks = None;
         let mut status = 0;
         let mut indent = "\t".to_string();
         let mut args = args.iter();
@@ -1391,6 +1410,11 @@ impl Shell<'_> {
                 verbose |= n.contains('v');
                 kind |= n.contains('w');
                 external |= n.contains('p');
+                if n.contains('S') {
+                    symlinks = Some(true);
+                } else if n.contains('s') {
+                    symlinks = Some(false);
+                }
                 continue;
             }
             let (category, path) = if !external && self.functions.contains_key(arg) {
@@ -1418,7 +1442,28 @@ impl Shell<'_> {
                 if verbose {
                     write!(out, "{n} is ")?;
                 }
-                writeln!(out, "{}", p.display())?;
+                out.write_all(&word::directory_bytes(&p))?;
+                if let Some(all) = symlinks {
+                    let mut current = p;
+                    let mut seen = HashSet::new();
+                    while let Ok(next) = std::fs::read_link(&current) {
+                        if !seen.insert(current.clone()) {
+                            status = 1;
+                            break;
+                        }
+                        current.pop();
+                        current.push(next);
+                        if !all {
+                            current = platform::physical_path(&current)?;
+                        }
+                        out.write_all(b" -> ")?;
+                        out.write_all(&word::directory_bytes(&current))?;
+                        if !all {
+                            break;
+                        }
+                    }
+                }
+                writeln!(out)?;
             } else if verbose || name == "which" && category == "builtin" {
                 writeln!(out, "{n} is a shell {category}")?;
             } else if name == "which" && category == "function" {
@@ -1430,6 +1475,32 @@ impl Shell<'_> {
         }
         Ok(status)
     }
+    pub(super) fn expand_global_aliases(
+        &self,
+        source: &[u8],
+        active: &mut Vec<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let decoded = zeta_parse::decode_source(source);
+        let mut output = Vec::new();
+        let mut last = 0;
+        for token in zeta_parse::history_tokens(&decoded, true).words {
+            let key = &source[token.clone()];
+            if let Some(value) = self.global_aliases.get(key)
+                && !active.iter().any(|k| k == key)
+            {
+                if active.len() >= 64 || output.len() > 16 * 1024 * 1024 {
+                    return Err(Fault::error("alias expansion too large"));
+                }
+                output.extend_from_slice(&source[last..token.start]);
+                active.push(key.to_vec());
+                output.extend(self.expand_global_aliases(value, active)?);
+                active.pop();
+                last = token.end;
+            }
+        }
+        output.extend_from_slice(&source[last..]);
+        Ok(output)
+    }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
@@ -1440,38 +1511,63 @@ impl Shell<'_> {
             if flag == b"--" {
                 break;
             }
-            if flag[1..].iter().any(|b| !b"Lm".contains(b)) {
+            if flag[1..].iter().any(|b| !b"Lmga".contains(b)) {
                 return Err(Fault::error("invalid alias option"));
             }
             flags.push_str(&String::from_utf8_lossy(&flag[1..]));
         }
         let mut status = 0;
         let mut names = vec![];
-        if args.is_empty() && cmd == "alias" {
-            names.extend(self.aliases.keys().cloned());
+        if args.is_empty() && (cmd == "alias" || flags.contains('a')) {
+            if !flags.contains('g') {
+                names.extend(self.aliases.keys().cloned());
+            }
+            names.extend(self.global_aliases.keys().cloned());
+            names.sort();
         }
         for a in args {
             if cmd == "alias"
                 && !flags.contains('m')
                 && let Some(i) = a.iter().position(|&b| b == b'=')
             {
-                self.aliases.insert(a[..i].into(), a[i + 1..].into());
+                let key = &a[..i];
+                if flags.contains('g') {
+                    self.aliases.remove(key);
+                    self.global_aliases.insert(key.into(), a[i + 1..].into());
+                } else {
+                    self.global_aliases.remove(key);
+                    self.aliases.insert(key.into(), a[i + 1..].into());
+                }
                 continue;
             }
             if flags.contains('m') {
                 let p = self.compile_pattern(a)?;
-                names.extend(self.aliases.keys().filter(|k| p.matches(k)).cloned());
+                if !flags.contains('g') {
+                    names.extend(self.aliases.keys().filter(|k| p.matches(k)).cloned());
+                }
+                names.extend(self.global_aliases.keys().filter(|k| p.matches(k)).cloned());
             } else {
                 names.push(a.clone());
             }
         }
         for n in names {
             if cmd == "unalias" {
-                status |= i32::from(self.aliases.remove(&n).is_none());
-            } else if let Some(v) = self.aliases.get(&n) {
+                status |= i32::from(
+                    self.global_aliases.remove(&n).is_none()
+                        && (flags.contains('g') || self.aliases.remove(&n).is_none()),
+                );
+            } else if let Some(v) = self
+                .global_aliases
+                .get(&n)
+                .or_else(|| self.aliases.get(&n).filter(|_| !flags.contains('g')))
+            {
                 let mut out = platform::file(fds, 1)?;
                 if flags.contains('L') {
-                    out.write_all(b"alias ")?;
+                    out.write_all(if self.global_aliases.contains_key(&n) {
+                        b"alias -g "
+                    } else {
+                        b"alias "
+                    })?;
                 }
                 out.write_all(&expansion::quote_bytes(&n))?;
                 out.write_all(b"=")?;
@@ -1775,7 +1871,11 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    fn find_command(&self, name: &std::ffi::OsStr, default_path: bool) -> Option<PathBuf> {
+    pub(super) fn find_command(
+        &self,
+        name: &std::ffi::OsStr,
+        default_path: bool,
+    ) -> Option<PathBuf> {
         let mut env = self.environment.clone();
         env.use_default_path = default_path;
         platform::paths(name, &self.cwd, &env)

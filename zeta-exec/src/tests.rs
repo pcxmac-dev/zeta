@@ -45,6 +45,39 @@ fn missing_command_handler_gets_arguments_in_a_subshell() {
 }
 
 #[test]
+fn runtime_noexec_skips_expansion_redirections_and_background_jobs() {
+    expect(
+        "(setopt noexec; print ${absent?bad} >output; false &); print $?; [[ ! -e output ]]",
+        0,
+        "0\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn whence_lists_requested_symlink_hops_and_ignores_cycles() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("end"), b"").unwrap();
+    fs::set_permissions(root.join("end"), fs::Permissions::from_mode(0o700)).unwrap();
+    for (target, link) in [("end", "middle"), ("middle", "start"), ("cycle", "cycle")] {
+        symlink(target, root.join(link)).unwrap();
+    }
+    let (status, out, err) = eval_at(
+        "path=($PWD); whence -S start; whence -s start; whence -s cycle",
+        &root,
+    );
+    assert_eq!(status.last, 1);
+    assert!(err.is_empty(), "{err}");
+    let base = root.display();
+    assert_eq!(
+        out,
+        format!("{base}/start -> {base}/middle -> {base}/end\n{base}/start -> {base}/end\n")
+    );
+}
+
+#[test]
 fn ksh_filename_group_is_distinct_from_a_trailing_qualifier() {
     expect(
         "setopt kshglob; : >word; print @(word) @(word)(.)",
@@ -95,6 +128,78 @@ fn select_sets_reply_and_handles_eof_after_reading_a_choice() {
         eval("COLUMNS=20; PS3='pick '; select v in aa bb; do print -- $v/$REPLY; done <<<'2'");
     assert_eq!((status.last, out.as_str()), (0, "bb/2\n"));
     assert_eq!(err, "1) aa    2) bb    \npick pick \n");
+}
+
+#[test]
+fn emulation_command_restores_options_and_keeps_assignments() {
+    expect(
+        "setopt banghist; emulate -R sh -c 'v=${options[banghist]}; [[ -o shwordsplit ]]' || exit 4; print $v $options[banghist] $options[shwordsplit]",
+        0,
+        "off on off\n",
+    );
+}
+
+#[test]
+fn read_file_substitution_bypasses_readnullcmd() {
+    expect(
+        "print file >data; READNULLCMD=custom; custom() { print sentinel; }; print -- \"$(<data)\"; <data",
+        0,
+        "file\nsentinel\n",
+    );
+}
+
+#[test]
+fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
+    expect(
+        r#"alias -g 'send=| read result'; eval 'print marker send'; print $result; eval "print 'send'"; unalias send; eval 'print send'"#,
+        0,
+        "marker\nsend\nsend\n",
+    );
+}
+
+#[test]
+fn return_with_errexit_dispatches_local_error_trap() {
+    expect(
+        "(f() { setopt localtraps errexit; trap 'print failed' ZERR; return 5; }; f; print unreachable); print $?",
+        0,
+        "failed\n5\n",
+    );
+}
+
+#[test]
+fn equals_uses_the_shell_path_only_for_unquoted_words() {
+    let dir = tempdir().unwrap();
+    let name = if cfg!(windows) { "probe.exe" } else { "probe" };
+    let exe = dir.path().join(name);
+    fs::write(&exe, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (status, out, err) = eval_at(
+        "path=($PWD); print -r -- =probe '=probe'; unsetopt equals; print =probe",
+        dir.path(),
+    );
+    assert_eq!(status.last, 0);
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out.to_lowercase(),
+        format!(
+            "{} =probe\n=probe\n",
+            String::from_utf8_lossy(&word::directory_bytes(&exe))
+        )
+        .to_lowercase()
+    );
+}
+
+#[test]
+fn pushd_swaps_the_top_entry_and_preserves_stack_on_failure() {
+    expect(
+        "start=$PWD; pushd sub; pushd missing 2>/dev/null; pushd; [[ $PWD == $start ]] || exit 3; popd; [[ $PWD == $start/sub ]]",
+        0,
+        "",
+    );
 }
 
 #[test]

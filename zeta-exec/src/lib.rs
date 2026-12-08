@@ -186,6 +186,7 @@ struct Runtime {
     functions: HashMap<Vec<u8>, functions::Function>,
     callstack: Vec<CallFrame>,
     aliases: BTreeMap<Vec<u8>, Vec<u8>>,
+    global_aliases: BTreeMap<Vec<u8>, Vec<u8>>,
     active_aliases: HashSet<Vec<u8>>,
     no_alias: bool,
     optchar: usize,
@@ -544,6 +545,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         functions: HashMap::new(),
         callstack: vec![],
         aliases: BTreeMap::new(),
+        global_aliases: BTreeMap::new(),
         active_aliases: HashSet::new(),
         no_alias: false,
         optchar: 0,
@@ -565,6 +567,8 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "aliases",
             "functionargzero",
             "banghist",
+            "equals",
+            "exec",
             "appendhistory",
             "multios",
             "clobber",
@@ -700,6 +704,17 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         function: Option<&Definition>,
     ) -> Result<i32> {
+        let expanded;
+        let bytes = if function.is_none()
+            && !self.no_alias
+            && self.options.contains("aliases")
+            && !self.global_aliases.is_empty()
+        {
+            expanded = self.expand_global_aliases(bytes, &mut vec![])?;
+            expanded.as_slice()
+        } else {
+            bytes
+        };
         let source = zeta_parse::decode_source(bytes);
         let options = function.map_or_else(|| self.parser_options(), |def| def.parse_options);
         let mut script = match zeta_parse::parse_with(&source, options) {
@@ -879,6 +894,37 @@ impl<'a> Shell<'a> {
                 }
                 previous_end = start + item.source.len();
             }
+            if !self.options.contains("exec") {
+                let checked = noexec::check_item(item, |name| self.get(name).is_none());
+                self.last = checked.map_or_else(
+                    |msg| self.report(Fault::error(msg), &effective, Some(item.source)),
+                    |()| 0,
+                );
+                if self.last != 0 {
+                    break;
+                }
+                continue;
+            }
+            let before = self.options.contains("debugbeforecmd");
+            if before
+                && !self.in_trap
+                && (self.traps.contains_key("DEBUG")
+                    || self.functions.contains_key(b"TRAPDEBUG".as_slice()))
+            {
+                self.line = self.source_line(item.source).unwrap_or(self.line);
+                let errexit = self.options.remove("errexit");
+                self.dispatch_trap("DEBUG", &effective);
+                let skip = self.options.remove("errexit");
+                if errexit {
+                    self.options.insert("errexit".into());
+                }
+                if self.jump.is_some() {
+                    break;
+                }
+                if skip {
+                    continue;
+                }
+            }
             if item.end != Terminator::Sync {
                 self.last = match self.background(item, &effective) {
                     Ok(()) => 0,
@@ -899,10 +945,6 @@ impl<'a> Shell<'a> {
                     if i < item.rest.len() || pipe.prefix == Some(Prefix::Not) {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
                     }
-                    let before = self.options.contains("debugbeforecmd");
-                    if before {
-                        self.dispatch_trap("DEBUG", &effective);
-                    }
                     self.error_handled = false;
                     let checked_in_body = self.eval_pipeline(pipe, &effective);
                     if !before {
@@ -914,11 +956,18 @@ impl<'a> Shell<'a> {
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
                         && !self.in_trap
                         && !self.error_handled
-                        && self.jump.is_none()
+                        && (self.jump.is_none()
+                            || self.jump == Some(Jump::Return) && self.options.contains("errexit"))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
                         let trapped = allow_exit && self.dispatch_trap("ZERR", &effective);
                         self.error_handled = true;
+                        if self.jump == Some(Jump::Return)
+                            && allow_exit
+                            && self.options.contains("errexit")
+                        {
+                            self.jump = Some(Jump::Exit);
+                        }
                         if self.jump.is_none() {
                             if allow_exit && self.options.contains("errexit") {
                                 if let Some(

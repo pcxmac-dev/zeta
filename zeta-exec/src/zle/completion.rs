@@ -1322,8 +1322,17 @@ impl Shell<'_> {
         let mut prefix = self.setting("PREFIX", "");
         let mut suffix = self.setting("SUFFIX", "");
         if name == "compset" {
-            let [flag, pat] = args else {
-                return Err(Fault::error("compset: option and argument required"));
+            let (flag, pat, occurrence) = match args {
+                [flag, pat] => (flag, pat, 1),
+                [flag, count, pat] if matches!(flag.as_slice(), b"-P" | b"-S") => {
+                    let n = std::str::from_utf8(count)
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| *n != 0)
+                        .ok_or_else(|| Fault::error("invalid count"))?;
+                    (flag, pat, n)
+                }
+                _ => return Err(Fault::error("compset: option and argument required")),
             };
             let pattern = self.compile_pattern(pat)?;
             let (value, pname, iname, from_end) = match flag.as_slice() {
@@ -1348,7 +1357,8 @@ impl Shell<'_> {
                 let Some(i) = chars
                     .iter()
                     .copied()
-                    .find(|&i| pattern.matches(&value.as_bytes()[i..]))
+                    .filter(|&i| pattern.matches(&value.as_bytes()[i..]))
+                    .nth(occurrence - 1)
                 else {
                     return Ok(1);
                 };
@@ -1358,7 +1368,8 @@ impl Shell<'_> {
                     .iter()
                     .copied()
                     .rev()
-                    .find(|&i| pattern.matches(&value.as_bytes()[..i]))
+                    .filter(|&i| pattern.matches(&value.as_bytes()[..i]))
+                    .nth(occurrence - 1)
                 else {
                     return Ok(1);
                 };

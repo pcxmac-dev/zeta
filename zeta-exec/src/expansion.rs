@@ -275,7 +275,34 @@ impl Field {
                 }
             } else if field.keep || !field.bytes.is_empty() {
                 let bytes = &mut field.bytes;
-                if bytes.starts_with(b"~") && field.syntax.first() == Some(&0) {
+                if bytes.starts_with(b"=")
+                    && bytes.len() > 1
+                    && field.syntax.first() == Some(&0)
+                    && sh.options.contains("equals")
+                {
+                    let end = field
+                        .syntax
+                        .iter()
+                        .copied()
+                        .find(|&i| bytes[i] == b'(')
+                        .unwrap_or(bytes.len());
+                    if end > 1 {
+                        let name = word::native(&bytes[1..end])?;
+                        if let Some(path) = sh.find_command(name, false) {
+                            let replacement = word::directory_bytes(&path);
+                            field.syntax.retain(|&i| i >= end);
+                            for i in &mut field.syntax {
+                                *i = *i - end + replacement.len();
+                            }
+                            bytes.splice(..end, replacement);
+                        } else if sh.options.contains("nomatch") {
+                            return Err(Fault::error(format!(
+                                "{} not found",
+                                name.to_string_lossy()
+                            )));
+                        }
+                    }
+                } else if bytes.starts_with(b"~") && field.syntax.first() == Some(&0) {
                     let end = bytes.iter().position(|&b| b == b'/').unwrap_or(bytes.len());
                     let name = &bytes[1..end];
                     let home = match name {
@@ -467,6 +494,24 @@ impl Shell<'_> {
         cloned.insert(1, Some(file.clone()));
         let mut child = self.subshell(false);
         child.eval_context.push("cmdsubst".into());
+        let input_only = if code.trim_ascii_start().starts_with(b"<") {
+            let source = zeta_parse::decode_source(code);
+            zeta_parse::parse_with(&source, self.parser_options()).ok().is_some_and(|script| {
+                matches!(script.list.as_slice(), [item] if item.rest.is_empty() && item.end == Terminator::Sync && item.first.prefix.is_none() &&
+                    matches!(item.first.commands.as_slice(), [cmd] if matches!(&cmd.form, Form::Simple(parts) if parts.is_empty())
+                        && matches!(cmd.redirections.as_slice(), [r] if r.operator == "<" && r.fd.is_none())))
+            })
+        } else {
+            false
+        };
+        if input_only {
+            // The file-read form of command substitution bypasses NULLCMD and READNULLCMD.
+            for name in ["NULLCMD", "READNULLCMD"] {
+                child.variables.remove(name);
+                child.environment.remove(name);
+            }
+            child.options.remove("cshnullcmd");
+        }
         child.last = child.evaluate(code, self.name, &cloned, None)?;
         child.dispatch_trap("EXIT", &cloned);
         child.close_redirections()?;
@@ -744,6 +789,7 @@ impl Shell<'_> {
                 }
                 if quote.is_none()
                     && (c == '~'
+                        || c == '=' && field.bytes.is_empty() && self.options.contains("equals")
                         || matches!(
                             mode,
                             Mode::Pattern | Mode::Argument | Mode::ParameterOperand
@@ -1431,7 +1477,7 @@ impl Shell<'_> {
         } else if rest.starts_with(':')
             && rest[1..]
                 .split(':')
-                .all(|m| matches!(m, "A" | "a" | "h" | "t" | "r" | "e"))
+                .all(|m| matches!(m, "P" | "A" | "a" | "h" | "t" | "r" | "e"))
         {
             let array = matches!(data, Data::Array(_));
             let mut values = data.fields();
@@ -1439,9 +1485,9 @@ impl Shell<'_> {
                 let mut p = PathBuf::from(word::native(v)?);
                 for m in rest[1..].split(':') {
                     p = match m {
-                        "a" | "A" => {
+                        "P" | "a" | "A" => {
                             let full = self.cwd.join(&p);
-                            if m == "A" {
+                            if matches!(m, "A" | "P") {
                                 platform::physical_path(&full).unwrap_or(full)
                             } else {
                                 full

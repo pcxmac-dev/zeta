@@ -9,9 +9,26 @@ pub fn check_noexec(script: &Script<'_>) -> std::result::Result<(), String> {
     validate(script, |name| env::var_os(name).is_none())
 }
 
-fn validate(script: &Script<'_>, unset: impl Fn(&str) -> bool) -> std::result::Result<(), String> {
+fn validate(
+    script: &Script<'_>,
+    unset: impl FnMut(&str) -> bool,
+) -> std::result::Result<(), String> {
+    validate_items(&script.list, unset)
+}
+
+pub(super) fn check_item(
+    item: &ListItem<'_>,
+    unset: impl FnMut(&str) -> bool,
+) -> std::result::Result<(), String> {
+    validate_items(std::slice::from_ref(item), unset)
+}
+
+fn validate_items(
+    items: &[ListItem<'_>],
+    mut unset: impl FnMut(&str) -> bool,
+) -> std::result::Result<(), String> {
     let mut allocated = HashSet::new();
-    for item in &script.list {
+    for item in items {
         if item.end != Terminator::Sync || item.first.prefix.is_some() {
             continue;
         }
@@ -104,7 +121,7 @@ fn validate(script: &Script<'_>, unset: impl Fn(&str) -> bool) -> std::result::R
                         }) {
                             return Ok(());
                         }
-                        check_parameter(expr, &unset)?;
+                        check_parameter(expr, &mut unset)?;
                     }
                 }
                 _ => {}
@@ -114,8 +131,14 @@ fn validate(script: &Script<'_>, unset: impl Fn(&str) -> bool) -> std::result::R
     Ok(())
 }
 
-fn check_parameter(expr: &str, unset: &impl Fn(&str) -> bool) -> std::result::Result<(), String> {
+fn check_parameter(
+    expr: &str,
+    unset: &mut impl FnMut(&str) -> bool,
+) -> std::result::Result<(), String> {
     if let Some((flags, value)) = expr.strip_prefix('(').and_then(|s| s.split_once(')')) {
+        if value.strip_prefix('$').is_some_and(params::identifier) {
+            return Err("bad substitution".into());
+        }
         if flags == "e"
             && let Some(literal) = value.strip_prefix(":-'").and_then(|s| s.strip_suffix('\''))
             && literal.starts_with("${|")

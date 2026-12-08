@@ -551,9 +551,15 @@ impl Shell<'_> {
             return Ok(0);
         };
         let mode = std::str::from_utf8(name).unwrap_or("");
-        if !matches!(mode, "zsh" | "sh" | "ksh" | "csh") || !rest.is_empty() {
+        if !matches!(mode, "zsh" | "sh" | "ksh" | "csh") {
             return Err(Fault::error("invalid emulation"));
         }
+        let command = match rest {
+            [] => None,
+            [flag, cmd] if flag == b"-c" => Some(cmd),
+            _ => return Err(Fault::error("invalid emulate arguments")),
+        };
+        let saved = command.map(|_| (self.options.clone(), self.emulation.clone()));
         if reset {
             self.options
                 .retain(|v| matches!(v.as_str(), "interactive" | "zle"));
@@ -561,7 +567,7 @@ impl Shell<'_> {
                 [
                     "aliases",
                     "appendhistory",
-                    "banghist",
+                    "exec",
                     "clobber",
                     "beep",
                     "alwayslastprompt",
@@ -572,7 +578,12 @@ impl Shell<'_> {
                 .map(str::to_owned),
             );
         }
+        if reset && matches!(mode, "zsh" | "csh") {
+            self.options.insert("banghist".into());
+        }
         for opt in [
+            "equals",
+            "cshnullglob",
             "functionargzero",
             "posixargzero",
             "promptpercent",
@@ -594,7 +605,8 @@ impl Shell<'_> {
         ] {
             let enable = match opt {
                 "glob" => true,
-                "functionargzero" | "multios" | "bareglobqual" => mode == "zsh",
+                "cshnullglob" => mode == "csh",
+                "equals" | "functionargzero" | "multios" | "bareglobqual" => mode == "zsh",
                 "promptpercent" | "nomatch" | "badpattern" => matches!(mode, "zsh" | "csh"),
                 "typesetsilent" | "promptsubst" | "shwordsplit" | "ksharrays" | "ignorebraces"
                 | "posixstrings" => {
@@ -614,6 +626,12 @@ impl Shell<'_> {
             self.options.insert("localoptions".into());
         }
         self.emulation = mode.into();
+        if let (Some(code), Some((options, emulation))) = (command, saved) {
+            let result = self.evaluate(code, "(eval)", fds, None);
+            self.options = options;
+            self.emulation = emulation;
+            return result;
+        }
         Ok(0)
     }
 }
