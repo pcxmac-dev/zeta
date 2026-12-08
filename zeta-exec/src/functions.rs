@@ -184,17 +184,21 @@ pub(super) fn function_indent(width: &[u8]) -> Result<String> {
 }
 
 impl Shell<'_> {
-    fn function_file(&mut self, name: &[u8]) -> Result<PathBuf> {
+    fn function_file(&mut self, name: &[u8]) -> Result<(PathBuf, std::fs::File)> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);
         if path.components().count() > 1 || path.is_absolute() {
-            return Ok(self.cwd.join(path));
+            let path = self.cwd.join(path);
+            let file = fpath::open(&path, &self.automatic_fpath)?;
+            return Ok((path, file));
         }
         let dirs = self.get("fpath").unwrap_or_default().fields();
         for dir in dirs {
             let candidate = self.cwd.join(word::native(&dir)?).join(path);
-            if candidate.is_file() {
-                return Ok(candidate);
+            if candidate.is_file()
+                && let Ok(file) = fpath::open(&candidate, &self.automatic_fpath)
+            {
+                return Ok((candidate, file));
             }
         }
         Err(Fault::error(format!(
@@ -218,12 +222,16 @@ impl Shell<'_> {
         else {
             return Ok(entry);
         };
-        let path = match path {
-            Some(path) => path,
+        let (path, file) = match path {
+            Some(path) => {
+                let file = fpath::open(&path, &self.automatic_fpath)
+                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                (path, file)
+            }
             None => self.function_file(name)?,
         };
-        let bytes =
-            zeta_lex::read_script(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+        let bytes = zeta_lex::read_script_from(file)
+            .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
         let source = zeta_parse::decode_source(&bytes);
         let options = zeta_parse::Options {
             rc_quotes: self.options.contains("rcquotes"),
@@ -416,9 +424,9 @@ impl Shell<'_> {
                 let path = if file.components().count() > 1 {
                     Some(self.cwd.join(file))
                 } else if flags.contains('R') {
-                    Some(self.function_file(arg)?)
+                    Some(self.function_file(arg)?.0)
                 } else if flags.contains('r') {
-                    self.function_file(arg).ok()
+                    self.function_file(arg).ok().map(|(path, _)| path)
                 } else {
                     None
                 };

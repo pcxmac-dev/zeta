@@ -311,10 +311,15 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     let invocation = read_field(&mut bytes)?;
     let argzero = read_field(&mut bytes)?;
     let options = read_field(&mut bytes)?;
+    let automatic_fpath = read_field(&mut bytes)?;
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
     let mut state = new_runtime("zsh", env::current_dir()?, &[]);
+    if !automatic_fpath.is_empty() {
+        let paths = word::native(automatic_fpath).map_err(|e| io::Error::other(e.message))?;
+        state.automatic_fpath = Arc::new(env::split_paths(paths).collect());
+    }
     state.worker = Some(env::current_exe()?);
     state.host = Some(Default::default());
     let mut shell = Shell {
@@ -563,11 +568,14 @@ impl Shell<'_> {
             .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
             .collect::<Vec<_>>()
             .join(&0);
+        let automatic_fpath = env::join_paths(self.automatic_fpath.iter())
+            .map_err(|e| Fault::error(e.to_string()))?;
         for field in [
             &self.eval_context.join(":").into_bytes(),
             &self.invocation_name,
             &self.argzero,
             &options,
+            automatic_fpath.as_encoded_bytes(),
             &self.worker_source(),
         ] {
             let length =

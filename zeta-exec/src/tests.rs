@@ -10,7 +10,7 @@ fn eval(source: &str) -> (Status, String, String) {
     fs::create_dir(dir.path().join("sub")).unwrap();
     eval_at(source, dir.path())
 }
-fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
+pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
@@ -90,9 +90,14 @@ fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
 }
 
 #[test]
-fn default_library_loads_standard_functions_and_obeys_replacement() {
+fn selected_library_loads_standard_functions_and_obeys_replacement() {
+    let root = platform::physical_path(&xtask::test_dir()).unwrap();
+    let root = word::directory_bytes(root.parent().unwrap());
+    let root = String::from_utf8(expansion::quote_bytes(&root)).unwrap();
     expect(
-        "autoload -Uz is-at-least compinit add-zsh-hook vcs_info; autoload +X is-at-least compinit add-zsh-hook vcs_info && is-at-least 5.9 && ! is-at-least 6 && zstyle ':vcs_info:*' enable none && vcs_info && (( $+functions[VCS_INFO_detect_git] )) && add-zsh-hook precmd example && print $precmd_functions",
+        &format!(
+            "fpath=({root}/Functions/Misc {root}/Functions/VCS_Info {root}/Functions/VCS_Info/Backends {root}/Completion); autoload -Uz is-at-least compinit add-zsh-hook vcs_info; autoload +X is-at-least compinit add-zsh-hook vcs_info && is-at-least 5.9 && ! is-at-least 6 && zstyle ':vcs_info:*' enable none && vcs_info && (( $+functions[VCS_INFO_detect_git] )) && add-zsh-hook precmd example && print $precmd_functions"
+        ),
         0,
         "example\n",
     );

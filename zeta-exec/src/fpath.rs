@@ -2,15 +2,86 @@
 use std::{
     env,
     ffi::OsString,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
-pub(super) fn default_path() -> OsString {
+pub(super) fn discovered() -> &'static OsString {
     static DISCOVERED: OnceLock<OsString> = OnceLock::new();
-    env::var_os("ZETA_FPATH").unwrap_or_else(|| DISCOVERED.get_or_init(discover).clone())
+    DISCOVERED.get_or_init(discover)
 }
 
+fn trusted(owner: u32, mode: u32) -> bool {
+    (owner == 0 || owner == super::platform::identity("EUID")) && mode & 0o022 == 0
+}
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(unix)]
+    {
+        meta.is_symlink()
+    }
+}
+fn trusted_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_dir()
+            && !linked(&meta)
+            && super::platform::file_access(path, &meta, false)
+                .is_ok_and(|(owner, _, mode)| trusted(owner, mode))
+    })
+}
+fn trusted_ancestors(dir: &Path) -> bool {
+    dir.is_absolute()
+        && !dir
+            .components()
+            .any(|p| p == std::path::Component::ParentDir)
+        && dir.ancestors().all(trusted_dir)
+}
+fn checked_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    let (owner, _, mode) = super::platform::handle_access(&file)?;
+    #[cfg(unix)]
+    let (owner, _, mode) = super::platform::file_access(path, &meta, true)?;
+    if !meta.is_file() || linked(&meta) || !trusted(owner, mode) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+pub(super) fn open(
+    path: &Path,
+    automatic: &std::collections::HashSet<PathBuf>,
+) -> io::Result<File> {
+    if let Some(dir) = path.parent()
+        && automatic.contains(dir)
+    {
+        if !trusted_ancestors(dir) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        return checked_file(path);
+    }
+    File::open(path)
+}
 fn children(root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(entries) = root.read_dir() {
@@ -27,7 +98,7 @@ fn children(root: &Path) -> Vec<PathBuf> {
 }
 
 fn tree(root: &Path, paths: &mut Vec<PathBuf>) {
-    if root.is_dir() {
+    if trusted_dir(root) {
         paths.push(root.into());
         for child in children(root) {
             tree(&child, paths);
@@ -39,19 +110,24 @@ fn installed(share: &Path) -> Vec<PathBuf> {
     // Some distributions omit the version component or flatten all functions.
     let mut libs = vec![share.join("functions")];
     for version in children(share).into_iter().rev().filter(|dir| {
-        dir.file_name()
-            .is_some_and(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
+        trusted_dir(dir)
+            && dir
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
     }) {
         libs.push(version.join("functions"));
     }
     for lib in libs {
         let mut paths = Vec::new();
         tree(&lib, &mut paths);
-        if paths.iter().any(|p| p.join("is-at-least").is_file()) {
+        if paths
+            .iter()
+            .any(|p| checked_file(&p.join("is-at-least")).is_ok())
+        {
             let mut site = ["site-functions", "vendor-functions", "vendor-completions"]
                 .map(|name| share.join(name))
                 .into_iter()
-                .filter(|dir| dir.is_dir())
+                .filter(|dir| trusted_dir(dir))
                 .collect::<Vec<_>>();
             site.append(&mut paths);
             return site;
@@ -61,15 +137,19 @@ fn installed(share: &Path) -> Vec<PathBuf> {
 }
 
 fn discover() -> OsString {
-    let path = env::var_os("PATH").unwrap_or_default();
-    for bin in env::split_paths(&path) {
+    for bin in env::var_os("PATH").iter().flat_map(env::split_paths) {
+        if !trusted_ancestors(&bin) {
+            continue;
+        }
         let exe = bin.join(format!("zsh{}", env::consts::EXE_SUFFIX));
         if !exe.is_file() {
             continue;
         }
         // Also handle /bin and package-manager links into a versioned prefix.
         for executable in std::iter::once(exe.clone()).chain(super::platform::physical_path(&exe)) {
-            if let Some(prefix) = executable.parent().and_then(Path::parent) {
+            if let Some(prefix) = executable.parent().and_then(Path::parent)
+                && trusted_ancestors(&prefix.join("share/zsh"))
+            {
                 let paths = installed(&prefix.join("share/zsh"));
                 if !paths.is_empty() {
                     return join(&paths);
@@ -78,24 +158,17 @@ fn discover() -> OsString {
         }
     }
 
-    let mut trees = Vec::new();
     if let Some(test) = env::var_os("ZETA_ZSH_TEST_DIR")
         && let Some(root) = Path::new(&test).parent()
+        && trusted_ancestors(&root.join("Functions/Misc"))
+        && checked_file(&root.join("Functions/Misc/is-at-least")).is_ok()
     {
-        trees.push(root.into());
-    }
-    if let Some(home) = env::home_dir() {
-        trees.push(home.join("source/zsh-forks/zsh"));
-    }
-    for root in trees {
-        if root.join("Functions/Misc/is-at-least").is_file() {
-            let mut paths = vec![];
-            for child in children(&root.join("Functions")) {
-                tree(&child, &mut paths);
-            }
-            tree(&root.join("Completion"), &mut paths);
-            return join(&paths);
+        let mut paths = vec![];
+        for child in children(&root.join("Functions")) {
+            tree(&child, &mut paths);
         }
+        tree(&root.join("Completion"), &mut paths);
+        return join(&paths);
     }
     OsString::new()
 }
@@ -115,13 +188,61 @@ mod tests {
     #[test]
     fn installed_split_or_flat_library_with_site_precedence() {
         let tmp = tempfile::tempdir().unwrap();
-        let site = tmp.path().join("site-functions");
-        let root = tmp.path().join("5.9/functions");
+        let share = tmp.path().join("share");
+        #[cfg(windows)]
+        crate::platform::fixture_directory(&share, "FR");
+        #[cfg(unix)]
+        fs::create_dir(&share).unwrap();
+        let site = share.join("site-functions");
+        let root = share.join("5.9/functions");
         let misc = root.join("Misc");
         std::fs::create_dir_all(&misc).unwrap();
         std::fs::create_dir(&site).unwrap();
-        assert!(installed(tmp.path()).is_empty());
+        assert!(installed(&share).is_empty());
         std::fs::write(misc.join("is-at-least"), []).unwrap();
-        assert_eq!(installed(tmp.path()), [site, root, misc]);
+        assert_eq!(
+            installed(&share),
+            [site.clone(), root.clone(), misc.clone()]
+        );
+        fs::remove_dir(&site).unwrap();
+        #[cfg(windows)]
+        crate::platform::fixture_directory(&site, "FW");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir(&site).unwrap();
+            fs::set_permissions(&site, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        fs::write(site.join("hello"), "print site").unwrap();
+        fs::write(misc.join("hello"), "print trusted").unwrap();
+        let dirs = installed(&share);
+        assert_eq!(dirs, [root, misc.clone()]);
+        let value = join(&dirs);
+        let quoted = crate::expansion::quote_bytes(value.as_encoded_bytes());
+        let script = format!(
+            "FPATH={}; autoload -Uz hello; hello",
+            String::from_utf8(quoted).unwrap()
+        );
+        let (status, out, err) = crate::tests::eval_at(&script, &share);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "trusted\n", "")
+        );
+        let below = site.join("nested");
+        fs::create_dir(&below).unwrap();
+        assert!(!trusted_ancestors(&below));
+        // An untrusted parent also excludes nested functions from discovery.
+        let old = share.join("5.8");
+        fs::rename(&site, &old).unwrap();
+        fs::create_dir_all(old.join("functions/Misc")).unwrap();
+        fs::write(old.join("functions/Misc/is-at-least"), []).unwrap();
+        fs::remove_file(misc.join("is-at-least")).unwrap();
+        assert!(installed(&share).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(old.join("hello"), fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        assert!(checked_file(&old.join("hello")).is_err());
     }
 }

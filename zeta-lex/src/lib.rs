@@ -347,7 +347,13 @@ pub enum SourceEncoding {
 
 /// Read shell source using native text line endings on Windows.
 pub fn read_script(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let bytes = std::fs::read(path)?;
+    read_script_from(std::fs::File::open(path)?)
+}
+/// Read from the same handle whose permissions the caller inspected.
+pub fn read_script_from(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = vec![];
+    file.read_to_end(&mut bytes)?;
     #[cfg(windows)]
     if bytes.windows(2).any(|p| p == b"\r\n") {
         return Ok(bytes

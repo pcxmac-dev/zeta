@@ -145,6 +145,7 @@ struct Definition {
 
 #[derive(Clone)]
 struct Runtime {
+    automatic_fpath: Arc<HashSet<PathBuf>>,
     ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
@@ -405,16 +406,25 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             },
         );
     }
+    let mut automatic_fpath = HashSet::new();
     if environment.get("FPATH").is_none() {
+        let value = env::var_os("ZETA_FPATH").unwrap_or_else(|| {
+            let path = fpath::discovered();
+            if !path.is_empty() {
+                automatic_fpath.extend(env::split_paths(path));
+            }
+            path.clone()
+        });
         variables.insert(
             "FPATH".into(),
             Parameter {
-                data: Data::Scalar(fpath::default_path().as_encoded_bytes().into()),
+                data: Data::Scalar(value.as_encoded_bytes().into()),
                 ..Default::default()
             },
         );
     }
     Runtime {
+        automatic_fpath: Arc::new(automatic_fpath),
         ptys: Default::default(),
         pipeline_result: None,
         coprocess: None,

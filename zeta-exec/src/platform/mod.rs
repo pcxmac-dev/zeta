@@ -41,6 +41,8 @@ pub(crate) use unix::{release_worker_descriptors, start_monitor};
 #[cfg(all(windows, test))]
 pub(crate) use windows::fixture_directory;
 #[cfg(windows)]
+pub(crate) use windows::handle_access;
+#[cfg(windows)]
 pub(crate) use windows::pty_stdio;
 #[cfg(windows)]
 pub(crate) use windows::{check_history_replacement, create_private_history, private_history};

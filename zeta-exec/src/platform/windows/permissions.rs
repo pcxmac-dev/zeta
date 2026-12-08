@@ -227,6 +227,9 @@ pub(crate) fn file_access(
         .access_mode(READ_CONTROL)
         .custom_flags(flags)
         .open(path)?;
+    handle_access(&file)
+}
+pub(crate) fn handle_access(file: &File) -> io::Result<(u32, u32, u32)> {
     let token = user_token()?;
     // GetSecurityInfo owns the descriptor and all owner, group and ACE pointers
     // below. GetTokenInformation's self-referential buffer stays at its address.
