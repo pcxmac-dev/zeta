@@ -38,6 +38,18 @@ fn association_key_patterns_skip_invalid_keys_and_match_literal_subscript() {
 }
 
 #[test]
+fn justified_declarations_preserve_raw_values_and_measure_characters() {
+    expect(
+        r#"f() { typeset -L 3 a='  éxyz'; print "[$a]"
+        typeset -L4 -Z b=002; print "[$b]"
+        typeset -L 6 -F 2 c=3.456; print "[$c]"; typeset -p c; typeset +m c
+        typeset -R3 d=abcde; typeset +m d; typeset +L a; print "[$a]"; }; f"#,
+        0,
+        "[éxy]\n[2   ]\n[3.46  ]\ntypeset -FL6 c=3.46\nfloat local left justified 6 c\nlocal right justified 3 d\n[  éxyz]\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

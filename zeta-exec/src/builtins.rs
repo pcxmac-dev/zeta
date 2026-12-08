@@ -757,14 +757,14 @@ impl Shell<'_> {
                             .parse::<usize>()
                             .map_err(|_| Fault::error("invalid precision"))?
                             .min(1000);
-                        if s[..end].ends_with(['R', 'Z']) {
+                        if s[..end].ends_with(['L', 'R', 'Z']) {
                             width = amount;
                         } else {
                             precision = Some(amount);
                         }
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfmhHUTtnRZ-".contains(f) {
+                        if !"aAixrFgEulpfmhHUTtnLRZ-".contains(f) {
                             return Err(Fault::error(format!("{kind}: bad option: {f}")));
                         }
                     }
@@ -781,7 +781,7 @@ impl Shell<'_> {
                     }
                     let s = String::from_utf8_lossy(&v);
                     if keys.is_empty()
-                        && flags.ends_with(['i', 'F', 'E', 'R', 'Z'])
+                        && flags.ends_with(['i', 'F', 'E', 'L', 'R', 'Z'])
                         && !v.is_empty()
                         && v.iter().all(u8::is_ascii_digit)
                     {
@@ -789,7 +789,7 @@ impl Shell<'_> {
                             .parse::<usize>()
                             .map_err(|_| Fault::error("invalid numeric argument"))?
                             .min(1000);
-                        if flags.ends_with(['R', 'Z']) {
+                        if flags.ends_with(['L', 'R', 'Z']) {
                             width = amount;
                         } else {
                             precision = Some(amount);
@@ -1153,10 +1153,14 @@ impl Shell<'_> {
             if flags.contains('u') {
                 p.case = Some(true);
             }
-            if let Some(flag) = flags.chars().rev().find(|f| matches!(f, 'R' | 'Z')) {
-                p.right_width = Some((flag, width));
-            } else if remove.contains(['R', 'Z']) {
-                p.right_width = None;
+            if flags.contains(['L', 'R', 'Z']) {
+                p.justification = Some(params::Justification {
+                    left: flags.contains('L'),
+                    zero: flags.contains('Z'),
+                    width,
+                });
+            } else if remove.contains(['L', 'R', 'Z']) {
+                p.justification = None;
             }
             if flags.contains('l') {
                 p.case = Some(false);

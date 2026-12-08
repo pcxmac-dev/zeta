@@ -93,6 +93,13 @@ pub(crate) enum Numeric {
     Scientific(usize),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Justification {
+    pub left: bool,
+    pub zero: bool,
+    pub width: usize,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Parameter {
     pub data: Data,
@@ -103,9 +110,9 @@ pub(crate) struct Parameter {
     // Keep the binding in scope while parameter expansion treats it as unset.
     pub unset: bool,
     pub case: Option<bool>,
-    // Right justification applies during substitution. Keep the stored spelling
+    // Justification applies during substitution. Keep the stored spelling
     // for typeset -p and subsequent substring assignments.
-    pub right_width: Option<(char, usize)>,
+    pub justification: Option<Justification>,
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
     pub tagged: bool,
@@ -1035,7 +1042,7 @@ impl Shell<'_> {
             }
             param.data = data;
         }
-        if let Some((_, width @ 0)) = &mut param.right_width
+        if let Some(Justification { width: width @ 0, .. }) = &mut param.justification
             && let Data::Scalar(v) = &param.data
         {
             *width = characters(v).len();
@@ -1348,13 +1355,21 @@ impl Parameter {
             return self.data.clone();
         };
         let mut value = raw.clone();
-        if let Some((flag, width)) = self.right_width {
+        if let Some(Justification { left, zero, width }) = self.justification {
             let chars = characters(raw);
-            if chars.len() > width && width != 0 {
+            let width = if width == 0 { chars.len() } else { width };
+            if left {
+                let skip = chars.iter().take_while(|c| {
+                    if zero { c.as_slice() == b"0" } else { matches!(c.as_slice(), b" " | b"\t") }
+                }).count();
+                let keep = width.min(chars.len() - skip);
+                value = chars[skip..skip + keep].concat();
+                value.extend(std::iter::repeat_n(b' ', width - keep));
+            } else if chars.len() > width {
                 value = chars[chars.len() - width..].concat();
             } else if chars.len() < width {
                 let mut prefix = 0;
-                if flag == 'Z' {
+                if zero {
                     prefix = raw.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
                     if !matches!(self.number, Numeric::None) && raw.get(prefix) == Some(&b'-') {
                         prefix += 1;
@@ -1367,7 +1382,7 @@ impl Parameter {
                         }
                     }
                 }
-                let zero = flag == 'Z'
+                let zero = zero
                     && raw.get(prefix).is_some_and(|b| {
                         b.is_ascii_digit() || !matches!(self.number, Numeric::None)
                     });
@@ -1419,6 +1434,14 @@ impl Parameter {
         ] {
             if enabled {
                 words.push(attr.into());
+            }
+        }
+        if let Some(j) = self.justification {
+            if j.left || !j.zero {
+                words.push(format!("{} justified {}", if j.left { "left" } else { "right" }, j.width));
+            }
+            if j.zero {
+                words.push(format!("zero filled {}", j.width));
             }
         }
         if let Some((other, _)) = &self.tied_to {
@@ -1480,8 +1503,18 @@ impl Parameter {
         }
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
-        if let Some((flag, width)) = self.right_width {
-            out.extend(format!("-{flag}{width} ").bytes());
+        if let Some(j) = self.justification {
+            out.push(b'-');
+            if matches!(self.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
+                out.push(flags.pop().unwrap() as u8);
+            }
+            if j.left {
+                out.push(b'L');
+            }
+            if j.zero || !j.left {
+                out.push(if j.zero { b'Z' } else { b'R' });
+            }
+            out.extend(format!("{} ", j.width).bytes());
         }
         if !flags.is_empty() {
             out.push(b'-');
