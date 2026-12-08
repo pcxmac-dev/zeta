@@ -2,7 +2,7 @@
 use crate::{Data, Descriptors, Fault, Result, Shell};
 use std::{collections::HashSet, ops::Range};
 
-pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:";
+pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Case {
@@ -17,7 +17,8 @@ pub(super) struct Flags {
     case: Case,
     capture: bool,
     whole_match: bool,
-    approximate: bool,
+    approximate: usize,
+    pub(super) ksh: bool,
 }
 impl Flags {
     pub fn search(sensitive: bool) -> Self {
@@ -38,13 +39,13 @@ impl Flags {
     }
     pub fn exclusion(self) -> Self {
         Self {
-            approximate: false,
+            approximate: 0,
             capture: false,
             ..self
         }
     }
     pub fn scan_literals(self) -> bool {
-        matches!(self.case, Case::Fold | Case::Lower) || self.approximate
+        matches!(self.case, Case::Fold | Case::Lower) || self.approximate != 0
     }
 }
 
@@ -146,6 +147,29 @@ impl Parser {
         while !matches!(self.peek(), None | Some(')' | '|')) && !self.exclusion() {
             let c = self.take()?;
             let mut node = match c {
+                '@' if flags.ksh
+                    && self.extended
+                    && self.chars[self.at..].starts_with(&['(', '#']) =>
+                {
+                    continue;
+                }
+                '@' | '!' | '+' | '*' | '?' if flags.ksh && self.eat('(') => {
+                    let group = flags.capture.then(|| {
+                        self.captures += 1;
+                        self.captures - 1
+                    });
+                    let inner = self.expression(*flags, depth + 1)?;
+                    if !self.eat(')') {
+                        return None;
+                    }
+                    let body = Box::new(Node::Group(Box::new(inner), group.filter(|n| *n < 9)));
+                    match c {
+                        '!' => Node::Not(body),
+                        '+' | '*' => Node::Repeat(body, c == '+'),
+                        '?' => Node::Counted(body, 0, Some(1)),
+                        _ => *body,
+                    }
+                }
                 '(' if self.extended && self.eat('#') => {
                     while !self.eat(')') {
                         match self.take()? {
@@ -158,8 +182,7 @@ impl Parser {
                             'e' => seq.push(Node::Anchor(true)),
                             'm' => flags.whole_match = true,
                             'M' => flags.whole_match = false,
-                            'a' if self.eat('1') => flags.approximate = true,
-                            'a' if self.eat('0') => flags.approximate = false,
+                            'a' => flags.approximate = usize::try_from(self.decimal()?).ok()?,
                             _ => return None,
                         }
                     }
@@ -317,15 +340,15 @@ impl Atom {
 struct State {
     pos: usize,
     protect_dot: bool,
-    edited: bool,
+    edits: usize,
     // A transposition consumed the second character first. The next atom
     // must consume the first before normal matching can resume.
     pending: bool,
     groups: Vec<Option<Range<usize>>>,
 }
 impl State {
-    fn key(&self) -> (usize, bool, bool) {
-        (self.pos, self.edited, self.pending)
+    fn key(&self) -> (usize, usize, bool) {
+        (self.pos, self.edits, self.pending)
     }
     fn at(&self, pos: usize) -> Self {
         Self {
@@ -379,23 +402,40 @@ impl Node {
                 if accepts(pos) {
                     out.push(s.at(pos + 1));
                 }
-                if flags.approximate && !s.edited && !initial_dot {
-                    let edited = State { edited: true, ..s };
-                    if matches!(atom, Atom::Literal(_)) {
-                        out.push(edited.clone());
-                        if pos < input.len() {
-                            out.push(edited.at(pos + 1));
+                let budget = flags.approximate.saturating_sub(s.edits);
+                if budget > 0 && !initial_dot {
+                    // Skip extra input before this atom, then try the remaining
+                    // literal edits. Character classes only accept members.
+                    for skipped in 0..=budget.min(input.len() - pos) {
+                        let at = pos + skipped;
+                        let state = State {
+                            edits: s.edits + skipped,
+                            ..s.at(at)
+                        };
+                        if accepts(at) {
+                            let tail = (budget - skipped).min(input.len() - at - 1);
+                            for extra in usize::from(skipped == 0)..=tail {
+                                out.push(State {
+                                    edits: state.edits + extra,
+                                    ..state.at(at + 1 + extra)
+                                });
+                            }
                         }
-                    }
-                    if pos + 1 < input.len() {
-                        if accepts(pos + 1) || accepts(pos) {
-                            out.push(edited.at(pos + 2));
-                        }
-                        if matches!(atom, Atom::Literal(_)) && accepts(pos + 1) {
-                            out.push(State {
-                                pending: true,
-                                ..edited.at(pos + 1)
-                            });
+                        if skipped < budget && matches!(atom, Atom::Literal(_)) {
+                            let edit = State {
+                                edits: state.edits + 1,
+                                ..state
+                            };
+                            out.push(edit.clone());
+                            if at < input.len() {
+                                out.push(edit.at(at + 1));
+                            }
+                            if accepts(at + 1) {
+                                out.push(State {
+                                    pending: true,
+                                    ..edit.at(at + 1)
+                                });
+                            }
                         }
                     }
                 }
@@ -412,13 +452,13 @@ impl Node {
                     if matches!(item, Self::Star) {
                         // Every star reaches a suffix of the same endpoints. Visit
                         // each endpoint once and retain the first (greedy) captures.
-                        let mut limits = [input.len() + 1; 2];
+                        let mut limits = std::collections::HashMap::new();
                         let mut next = vec![];
                         for s in states {
                             if s.pending || s.protect_dot && s.pos == 0 {
                                 continue;
                             }
-                            let limit = &mut limits[usize::from(s.edited)];
+                            let limit = limits.entry(s.edits).or_insert(input.len() + 1);
                             next.extend((s.pos..*limit).rev().map(|pos| s.at(pos)));
                             *limit = (*limit).min(s.pos);
                         }
@@ -605,13 +645,13 @@ impl Pattern {
         input: &[char],
         start: usize,
         end: End,
-        edited: bool,
+        edits: usize,
         protect_dot: bool,
     ) -> Option<State> {
         let initial = State {
             pos: start,
             protect_dot,
-            edited,
+            edits,
             pending: false,
             groups: vec![None; self.captures],
         };
@@ -621,7 +661,7 @@ impl Pattern {
             .filter(|s| !s.pending && (!matches!(end, End::Full) || s.pos == input.len()))
             .min_by_key(|s| {
                 (
-                    s.edited,
+                    s.edits,
                     match end {
                         End::Full => 0,
                         End::Shortest => s.pos,
@@ -630,22 +670,29 @@ impl Pattern {
                 )
             })
     }
-    pub fn filename_match(&self, input: &[u8], edited: bool, protect_dot: bool) -> Option<bool> {
-        self.matched(&chars(input), 0, End::Full, edited, protect_dot)
-            .map(|s| s.edited)
+    pub fn filename_match(&self, input: &[u8], edits: usize, protect_dot: bool) -> Option<usize> {
+        self.matched(&chars(input), 0, End::Full, edits, protect_dot)
+            .map(|s| s.edits)
     }
     pub fn matches(&self, input: &[u8]) -> bool {
-        self.filename_match(input, false, false).is_some()
+        self.filename_match(input, 0, false).is_some()
     }
     pub fn prefix_end(&self, input: &[char], start: usize) -> Option<usize> {
-        self.matched(input, start, End::Longest, false, false)
+        self.matched(input, start, End::Longest, 0, false)
             .map(|state| state.pos)
     }
 }
 
 impl Shell<'_> {
     pub fn compile_pattern(&self, pat: &[u8]) -> Result<Pattern> {
-        Pattern::compile(pat, self.options.contains("extendedglob"), Flags::default())
+        Pattern::compile(
+            pat,
+            self.options.contains("extendedglob"),
+            Flags {
+                ksh: self.options.contains("kshglob"),
+                ..Default::default()
+            },
+        )
     }
     pub fn match_pattern(
         &mut self,
@@ -665,7 +712,7 @@ impl Shell<'_> {
         end: End,
         fds: &Descriptors,
     ) -> Result<Option<usize>> {
-        let Some(state) = pat.matched(&input.chars, start, end, false, false) else {
+        let Some(state) = pat.matched(&input.chars, start, end, 0, false) else {
             return Ok(None);
         };
         if pat.flags.whole_match {

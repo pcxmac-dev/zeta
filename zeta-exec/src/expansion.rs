@@ -365,17 +365,44 @@ pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
     quote_word(s, false)
 }
 
+fn needs_backslash(b: u8, initial: bool, extended: bool) -> bool {
+    b.is_ascii_whitespace()
+        || b"\\\"'`$&|;()<>*?[]{}".contains(&b)
+        || extended && b"^#~".contains(&b)
+        || initial && b"~=#".contains(&b)
+}
+
+fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
+    if word.is_empty() {
+        return b"''".to_vec();
+    }
+    let mut output = Vec::new();
+    for (index, part) in word.split(|b| *b == b'\'').enumerate() {
+        if index != 0 {
+            output.extend_from_slice(br"\'");
+        }
+        let quote = part
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| needs_backslash(b, index == 0 && i == 0, extended));
+        if quote {
+            output.push(b'\'');
+        }
+        output.extend_from_slice(part);
+        if quote {
+            output.push(b'\'');
+        }
+    }
+    output
+}
+
 fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
     if s.is_empty() {
         return b"''".to_vec();
     }
     let mut out = vec![];
     for (i, &b) in s.iter().enumerate() {
-        if b.is_ascii_whitespace()
-            || b"\\\"'`$&|;()<>*?[]{}".contains(&b)
-            || extended_glob && b"^#~".contains(&b)
-            || i == 0 && b"~= #".contains(&b)
-        {
+        if needs_backslash(b, i == 0, extended_glob) {
             out.push(b'\\');
         }
         out.push(b);
@@ -1831,9 +1858,19 @@ impl Shell<'_> {
                 || flags.contains("q+") && field.iter().any(u8::is_ascii_control)
             {
                 *field = dollar_quote(field, false);
-            } else if flags.contains("qq")
-                || (flags.contains("q-") || flags.contains("q+")) && quote_bytes(field) != *field
-            {
+            } else if flags.contains("qqq") {
+                let mut quoted = vec![b'"'];
+                for &b in field.iter() {
+                    if b"\\\"\x60$".contains(&b) || b == b'!' && self.options.contains("banghist") {
+                        quoted.push(b'\\');
+                    }
+                    quoted.push(b);
+                }
+                quoted.push(b'"');
+                *field = quoted;
+            } else if flags.contains("q-") || flags.contains("q+") {
+                *field = minimal_quotes(field, self.options.contains("extendedglob"));
+            } else if flags.contains("qq") {
                 let mut single = vec![b'\''];
                 for &b in field.iter() {
                     if b == b'\'' {

@@ -5,6 +5,56 @@ use std::{
 };
 use tempfile::{tempdir, tempfile};
 
+#[test]
+fn literal_association_keys_keep_escaped_wildcards() {
+    expect(
+        r#"typeset -A map; map[(e)*]=wild; map[\*]=escaped; map[\]]=bracket; print -r -- $map[(e)*] $map[\*] $map[\]]"#,
+        0,
+        "wild escaped bracket\n",
+    );
+}
+
+#[test]
+fn ksh_filename_group_is_distinct_from_a_trailing_qualifier() {
+    expect(
+        "setopt kshglob; : >word; print @(word) @(word)(.)",
+        0,
+        "word word\n",
+    );
+}
+
+#[test]
+fn pattern_subscripts_search_for_each_endpoint_and_occurrence() {
+    expect(
+        "word=ténébreux; a=(aye nay aye aye); print ${word[(r)én,(R)éb]} ${word[(rb:3:)é,-1]} ${word[(rn:2:)é,-1]}; print $a[(n:2:I)aye] $a[(ib:2:)aye]",
+        0,
+        "énéb ébreux ébreux\n3 3\n",
+    );
+}
+
+#[test]
+fn approximate_patterns_count_edits_and_ksh_groups_are_scoped() {
+    expect(
+        "setopt extendedglob kshglob; [[ abcd == (#a2)abXX && dcba != (#a2)abcd && dcba == (#a3)abcd ]] || exit 3; [[ ababa == *(ab)?(a) && xy != +(x) && p == !(x) ]]",
+        0,
+        "",
+    );
+}
+
+#[test]
+fn parameter_quoting_escapes_double_quotes_and_minimizes_single_quotes() {
+    expect(
+        r#"v="isn't \$5"; print -r -- ${(qqq)v} ${(q-)v}"#,
+        0,
+        "\"isn't \\$5\" isn\\''t $5'\n",
+    );
+}
+
+#[test]
+fn string_predicates_accept_non_unicode_bytes() {
+    expect(r#"[[ -n $'\xff' && ! -z $'\xff' ]]"#, 0, "");
+}
+
 fn eval(source: &str) -> (Status, String, String) {
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();

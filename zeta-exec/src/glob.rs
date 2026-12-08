@@ -56,17 +56,19 @@ fn unquote(s: &[u8]) -> Vec<u8> {
 
 // Only a final, unescaped parenthesis pair without alternation or nested
 // groups is a bare qualifier. Slash inside the pair is a file-type test.
-fn qualifier_start(s: &[u8], bare: bool, extended: bool) -> Option<usize> {
+fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<usize> {
     let mut open = None;
+    let mut ksh_operator = false;
     let mut escaped = false;
     for (i, &b) in s.iter().enumerate() {
         if escaped {
             escaped = false;
+            ksh_operator = false;
             continue;
         }
         match b {
             b'\\' => escaped = true,
-            b'(' => open = Some(i),
+            b'(' => open = (!ksh_operator).then_some(i),
             b'|' => open = None,
             b')' if i + 1 == s.len() => {
                 return open.filter(|&j| {
@@ -76,6 +78,7 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool) -> Option<usize> {
             b')' => open = None,
             _ => {}
         }
+        ksh_operator = ksh && b"@+!?*".contains(&b);
     }
     None
 }
@@ -183,7 +186,7 @@ impl Qualifiers {
                     );
                     s = &s[end + 1..];
                 }
-                b':' if s.first().is_some_and(|c| b"thre".contains(c)) => {
+                b':' if s.first().is_some_and(|c| b"threP".contains(c)) => {
                     q.modifiers.push(s[0]);
                     s = &s[1..];
                 }
@@ -263,7 +266,7 @@ impl Qualifiers {
             }))
     }
 }
-fn modify(mut name: Vec<u8>, mods: &[u8]) -> Vec<u8> {
+fn modify(mut name: Vec<u8>, mods: &[u8], cwd: &Path) -> Result<Vec<u8>> {
     for m in mods {
         while name.len() > 1 && name.ends_with(b"/") {
             name.pop();
@@ -274,6 +277,11 @@ fn modify(mut name: Vec<u8>, mods: &[u8]) -> Vec<u8> {
             .rposition(|&b| b == b'.')
             .map(|i| i + tail);
         match m {
+            b'P' => {
+                name = word::directory_bytes(&super::platform::physical_path(
+                    &cwd.join(word::native(&name)?),
+                )?)
+            }
             b't' => {
                 name.drain(..tail);
             }
@@ -295,7 +303,7 @@ fn modify(mut name: Vec<u8>, mods: &[u8]) -> Vec<u8> {
             _ => unreachable!(),
         }
     }
-    name
+    Ok(name)
 }
 
 fn magic(s: &[u8], extended: bool) -> bool {
@@ -364,7 +372,7 @@ struct Cursor {
     name: Vec<u8>,
     segment: usize,
     ancestors: Vec<PathBuf>,
-    edited: bool,
+    edited: usize,
 }
 impl Cursor {
     fn child(&self, name: &[u8]) -> Result<Self> {
@@ -402,7 +410,12 @@ impl Shell<'_> {
         out: &mut Vec<Vec<u8>>,
     ) -> Result<()> {
         let ext = self.options.contains("extendedglob");
-        let start = qualifier_start(&source, self.options.contains("bareglobqual"), ext);
+        let start = qualifier_start(
+            &source,
+            self.options.contains("bareglobqual"),
+            ext,
+            self.options.contains("kshglob"),
+        );
         if start.is_none() && !magic(&source, ext) {
             out.push(bytes);
             return Ok(());
@@ -471,6 +484,7 @@ impl Shell<'_> {
         let sections = exclusions(source, ext);
         let mut source = sections[0];
         let mut flags = Flags::filename();
+        flags.ksh = self.options.contains("kshglob");
         // Flags before an absolute path apply from its root.
         if ext
             && source.starts_with(b"(#")
@@ -522,7 +536,7 @@ impl Shell<'_> {
             name: prefix,
             segment: 0,
             ancestors: vec![],
-            edited: false,
+            edited: 0,
         }];
         let mut matches = vec![];
         let mut names = HashSet::new();
@@ -543,7 +557,7 @@ impl Shell<'_> {
                 if !except.iter().any(|p| p.matches(&here.name)) && names.insert(here.name.clone())
                 {
                     matches.push((
-                        modify(here.name, &q.modifiers),
+                        modify(here.name, &q.modifiers, &self.cwd)?,
                         if q.by_time {
                             meta.modified().ok()
                         } else {

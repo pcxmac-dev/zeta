@@ -241,6 +241,7 @@ enum ErrorSuppression {
 impl Runtime {
     fn parser_options(&self) -> zeta_parse::Options {
         zeta_parse::Options {
+            ksh_glob: self.options.contains("kshglob"),
             rc_quotes: self.options.contains("rcquotes"),
             csh_junkie_loops: self.options.contains("cshjunkieloops"),
             csh_junkie_quotes: self.options.contains("cshjunkiequotes"),

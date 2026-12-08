@@ -1870,12 +1870,11 @@ impl Shell<'_> {
         match args {
             [] => Ok(false),
             [v] => Ok(!v.is_empty()),
+            [op, v] if matches!(op.as_slice(), b"!" | b"-z") => Ok(v.is_empty()),
+            [op, v] if op == b"-n" => Ok(!v.is_empty()),
             [op, v] => {
                 let path = self.cwd.join(word::native(v)?);
                 Ok(match op.as_slice() {
-                    b"!" => v.is_empty(),
-                    b"-n" => !v.is_empty(),
-                    b"-z" => v.is_empty(),
                     b"-e" | b"-a" => path.exists(),
                     b"-f" => path.is_file(),
                     #[cfg(unix)]

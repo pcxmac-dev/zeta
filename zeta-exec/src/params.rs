@@ -128,26 +128,49 @@ pub(crate) fn identifier(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_ascii_digit()) && zeta_lex::base_identifier(name)
 }
 
+#[derive(Default)]
+struct SearchFlags<'a> {
+    mode: &'a str,
+    exact: bool,
+    count: Option<&'a str>,
+    begin: Option<&'a str>,
+}
+
+impl<'a> SearchFlags<'a> {
+    fn parse(mut flags: &'a str) -> Option<Self> {
+        let mut search = Self::default();
+        while !flags.is_empty() {
+            let (letter, rest) = flags.split_at_checked(1)?;
+            flags = rest;
+            match letter {
+                "e" => search.exact = true,
+                "r" | "R" | "i" | "I" | "f" | "K" | "k" => search.mode = letter,
+                "n" | "b" => {
+                    let open = flags.chars().next()?;
+                    let close = match open {
+                        '(' => ')',
+                        '[' => ']',
+                        '{' => '}',
+                        '<' => '>',
+                        other => other,
+                    };
+                    let (expr, tail) = flags[open.len_utf8()..].split_once(close)?;
+                    if letter == "n" {
+                        search.count = Some(expr);
+                    } else {
+                        search.begin = Some(expr);
+                    }
+                    flags = tail;
+                }
+                _ => return None,
+            }
+        }
+        Some(search)
+    }
+}
+
 pub(super) fn subscript_flag(flag: &str) -> bool {
-    flag.starts_with("ib:")
-        || matches!(
-            flag,
-            "f" | "e"
-                | "r"
-                | "re"
-                | "er"
-                | "R"
-                | "Re"
-                | "eR"
-                | "Ie"
-                | "eI"
-                | "ie"
-                | "ei"
-                | "i"
-                | "I"
-                | "k"
-                | "K"
-        )
+    SearchFlags::parse(flag).is_some()
 }
 
 pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
@@ -736,7 +759,8 @@ impl Shell<'_> {
                             "{name}: attempt to set slice of associative array"
                         )));
                     }
-                    let key = self.scalar(index, fds)?;
+                    let key =
+                        self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
                     if param.live_options && !param.hide_special {
                         let mut value = if append {
                             map.remove(&key).unwrap_or_default()
@@ -947,42 +971,53 @@ impl Shell<'_> {
         };
         Ok((start, end))
     }
+    fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        // A subscript consumes escapes for paired delimiters and substitutions.
+        // Other escaped characters, including wildcards, keep their backslash.
+        if !sub.contains('\\') {
+            return self.scalar(sub, fds);
+        }
+        let mut spelling = String::new();
+        let mut chars = sub.chars();
+        while let Some(c) = chars.next() {
+            spelling.push(c);
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                if !"[]{}()\\$\x60\n".contains(next) {
+                    spelling.push('\\');
+                }
+                spelling.push(next);
+            }
+        }
+        self.scalar(&spelling, fds)
+    }
+
     pub fn subscript(&mut self, data: Data, sub: &str, fds: &Descriptors) -> Result<Option<Data>> {
         if matches!(sub, "@" | "*") {
             return Ok(Some(data));
         }
-        let mut exact = false;
-        let (flag, sub) = if let Some(flags) = sub.strip_prefix('(') {
-            let (flag, sub) = flags
-                .split_once(')')
+        self.subscript_part(data, sub, fds, false, false)
+    }
+
+    fn subscript_part(
+        &mut self,
+        data: Data,
+        sub: &str,
+        fds: &Descriptors,
+        endpoint: bool,
+        index_only: bool,
+    ) -> Result<Option<Data>> {
+        let whole = sub;
+        let (flags, sub) = if sub.starts_with('(') {
+            let end = expansion::balanced(sub, '(', ')')?;
+            let flags = SearchFlags::parse(&sub[1..end - 1])
                 .ok_or_else(|| Fault::error("invalid subscript flags"))?;
-            if !flag.is_empty() && !subscript_flag(flag) {
-                return Err(Fault::error("invalid subscript flags"));
-            }
-            let flag = match flag {
-                "e" => "",
-                "re" | "er" => {
-                    exact = true;
-                    "r"
-                }
-                "Ie" | "eI" => {
-                    exact = true;
-                    "I"
-                }
-                "ie" | "ei" => {
-                    exact = true;
-                    "i"
-                }
-                "Re" | "eR" => {
-                    exact = true;
-                    "R"
-                }
-                s => s,
-            };
-            (flag, sub)
+            (flags, &sub[end..])
         } else {
-            ("", sub)
+            (SearchFlags::default(), sub)
         };
+        let flag = flags.mode;
         if flag == "f"
             || sub
                 .split_once(',')
@@ -1033,64 +1068,34 @@ impl Shell<'_> {
             };
             return self.subscript(data, &subscript, fds);
         }
-        let (flag, from) =
-            if let Some(n) = flag.strip_prefix("ib:").and_then(|s| s.strip_suffix(':')) {
-                ("i", self.math(n)?.integer().max(1) as usize - 1)
-            } else {
-                (flag, 0)
+        if !index_only
+            && !matches!(data, Data::Association(_))
+            && let Some((left, right)) = sub.split_once(',')
+            && (!flag.is_empty() || right.starts_with('('))
+        {
+            let first = &whole[..whole.len() - sub.len() + left.len()];
+            let mut index = |expr: &str, endpoint| -> Result<String> {
+                if !expr.starts_with('(') {
+                    return Ok(expr.to_owned());
+                }
+                let value = self
+                    .subscript_part(data.clone(), expr, fds, endpoint, true)?
+                    .unwrap_or_default()
+                    .scalar();
+                Ok(String::from_utf8_lossy(&value).into_owned())
             };
-        if flag.is_empty()
-            && let Some((left, right)) = sub.split_once(",(")
-        {
-            let (f, pat) = right
-                .split_once(')')
-                .ok_or_else(|| Fault::error("invalid subscript"))?;
-            let index = self
-                .subscript(data.clone(), &format!("({f}){pat}"), fds)?
-                .unwrap_or_default()
-                .scalar();
-            return self.subscript(
-                data,
-                &format!("{left},{}", String::from_utf8_lossy(&index)),
-                fds,
-            );
+            let range = format!("{},{}", index(first, false)?, index(right, true)?);
+            return self.subscript(data, &range, fds);
         }
-        if !flag.is_empty()
-            && let Some((left, right)) = sub.split_once(",(")
-        {
-            let backwards = if flag == "R" { "I" } else { "i" };
-            let start = self
-                .subscript(data.clone(), &format!("({backwards}){left}"), fds)?
-                .unwrap_or_default()
-                .scalar();
-            let (endflag, pat) = right
-                .split_once(')')
-                .ok_or_else(|| Fault::error("invalid subscript"))?;
-            let end = self
-                .subscript(
-                    data.clone(),
-                    &format!("({}){pat}", if endflag == "R" { "I" } else { "i" }),
-                    fds,
-                )?
-                .unwrap_or_default()
-                .scalar();
-            return self.subscript(
-                data,
-                &format!(
-                    "{},{}",
-                    String::from_utf8_lossy(&start),
-                    String::from_utf8_lossy(&end)
-                ),
-                fds,
-            );
-        }
-        let key = if exact {
+        let key = if flags.exact && !flag.is_empty() {
             let mut key = Vec::new();
             for c in self.scalar(sub, fds)? {
                 key.push(b'\\');
                 key.push(c);
             }
             key
+        } else if flag.is_empty() && matches!(data, Data::Association(_)) {
+            self.association_key(sub, fds)?
         } else if flag.is_empty() {
             self.scalar(sub, fds)?
         } else {
@@ -1145,31 +1150,54 @@ impl Shell<'_> {
         };
         if !flag.is_empty() {
             let mut key = key;
-            if scalar {
+            if scalar && endpoint {
+                key.insert(0, b'*');
+            } else if scalar {
                 key.push(b'*');
             }
             let pattern = self.compile_pattern(&key)?;
-            let test = |i: usize| {
-                if scalar {
+            let count = match flags.count {
+                Some(expr) => self.math(expr)?.integer(),
+                None => 1,
+            };
+            let reverse = matches!(flag, "I" | "R") ^ (count < 0);
+            let skip = count.unsigned_abs().max(1) - 1;
+            let len = fields.len() as i64;
+            let start = match flags.begin {
+                Some(expr) => match self.math(expr)?.integer() {
+                    n if n < 0 => len.saturating_add(n),
+                    n => (n - 1).max(0),
+                },
+                None if reverse => len - 1,
+                None => 0,
+            };
+            let test = |&i: &usize| {
+                if scalar && endpoint {
+                    pattern.matches(&fields[..=i].concat())
+                } else if scalar {
                     pattern.matches(&fields[i..].concat())
                 } else {
                     pattern.matches(&fields[i])
                 }
             };
-            let range = from..fields.len();
-            let found = if matches!(flag, "I" | "R") {
-                range.rev().find(|&i| test(i))
+            let found = if reverse {
+                (0..start.saturating_add(1).clamp(0, len) as usize)
+                    .rev()
+                    .filter(test)
+                    .nth(skip as usize)
             } else {
-                range.into_iter().find(|&i| test(i))
+                (start.clamp(0, len) as usize..fields.len())
+                    .filter(test)
+                    .nth(skip as usize)
             };
             let found = found.or_else(|| {
                 (flag == "R" && self.options.contains("kshzerosubscript") && !fields.is_empty())
                     .then_some(0)
             });
-            return Ok(if flag.eq_ignore_ascii_case("i") {
+            return Ok(if index_only || flag.eq_ignore_ascii_case("i") {
                 Some(Data::Scalar(
                     found
-                        .map_or(if flag == "I" { 0 } else { fields.len() + 1 }, |i| i + 1)
+                        .map_or(if reverse { 0 } else { fields.len() + 1 }, |i| i + 1)
                         .to_string()
                         .into_bytes(),
                 ))
