@@ -53,7 +53,7 @@ impl Menu {
             .enumerate()
             .map(|(i, v)| {
                 if self.index == i {
-                    format!("[{}]", v.display)
+                    format!("\x1b[7m{}\x1b[27m", v.display)
                 } else {
                     v.display.clone()
                 }
@@ -78,6 +78,7 @@ impl super::Editor {
             | "down-line-or-history"
             | "down-line"
             | "menu-complete"
+            | "complete-word"
             | "expand-or-complete"
             | "menu-select"
             | "backward-char"
@@ -927,6 +928,13 @@ impl Shell<'_> {
         let automenu = self.options.contains("automenu");
         let autolist = self.options.contains("autolist");
         let bashlist = self.options.contains("bashautolist");
+        let context = Context::new(&self.editor.as_ref().unwrap().line);
+        let command = context.words.first().map_or("", String::as_str);
+        let style = format!(":completion::complete:{command}::");
+        let select = self.keymaps.get("menuselect").is_some()
+            && self
+                .style_values(&style, "menu", fds)?
+                .is_some_and(|values| values.iter().any(|v| v == b"select"));
         let editor = self.editor.as_mut().unwrap();
         if base == "delete-char-or-list" && editor.line.cursor < editor.line.text.len() {
             let i = editor.line.cursor;
@@ -953,7 +961,13 @@ impl Shell<'_> {
                 cycling = true;
                 automenu_started = true;
             } else {
+                if select && menu.original.is_none() {
+                    menu.original = Some(editor.line.clone());
+                }
                 menu.advance(&mut editor.line, base != "reverse-menu-complete");
+                if menu.selecting() {
+                    editor.message = menu.listing();
+                }
                 editor.auto_suffix = menu.values[menu.index]
                     .auto_slash
                     .then_some((editor.line.cursor, '/'));
@@ -1187,7 +1201,8 @@ impl Shell<'_> {
             value.push(' ');
         }
         let chars: Vec<_> = value.chars().collect();
-        let original = (base == "menu-select" && !unique).then(|| editor.line.clone());
+        let original =
+            ((base == "menu-select" || select && cycling) && !unique).then(|| editor.line.clone());
         editor.line.splice(ctx.range.clone(), &chars);
         let end = ctx.range.start + chars.len();
         editor.line.cursor = if split { ctx.range.start + cursor } else { end };

@@ -19,6 +19,11 @@ pub(super) struct Prompt<'a> {
     pub host: &'a str,
     pub status: i32,
     pub jobs: usize,
+    pub stack_depth: usize,
+    pub source_line: usize,
+    pub tty: &'a str,
+    pub utc: bool,
+    pub highlights: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
     pub ids: Option<(u32, u32)>,
     pub level: usize,
     pub elapsed: i64,
@@ -49,6 +54,7 @@ impl Prompt<'_> {
     }
     fn part(&self, it: &mut Peekable<Chars<'_>>, stop: Option<char>, depth: usize) -> String {
         let mut s = String::new();
+        let mut truncation: Option<Truncation> = None;
         while let Some(c) = it.next() {
             if Some(c) == stop {
                 break;
@@ -82,18 +88,48 @@ impl Prompt<'_> {
                     &self.context[self.context.len().saturating_sub(num.unwrap_or(usize::MAX))..]
                         .join(" "),
                 ),
-                Some('N') => s.push_str(self.script),
-                Some('x') => s.push_str(self.source),
+                Some('e') => {
+                    let _ = write!(s, "{}", self.stack_depth);
+                }
+                Some('I') => {
+                    let _ = write!(s, "{}", self.source_line);
+                }
+                Some('^') => {
+                    let count = num
+                        .filter(|n| *n > 0 && !minus)
+                        .unwrap_or(self.context.len());
+                    s.push_str(
+                        &self
+                            .context
+                            .iter()
+                            .rev()
+                            .take(count)
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
                 Some('i') => {
                     let _ = write!(s, "{}", self.line);
                 }
                 Some('v') => {
-                    if let Some(value) = self.psvar.get(num.unwrap_or(1).saturating_sub(1)) {
+                    let n = num.unwrap_or(1).max(1);
+                    let index = if minus {
+                        self.psvar.len().checked_sub(n)
+                    } else {
+                        Some(n - 1)
+                    };
+                    if let Some(value) = index.and_then(|i| self.psvar.get(i)) {
                         s.push_str(&String::from_utf8_lossy(value));
                     }
                 }
-                Some(kind @ ('~' | '/' | 'd')) => {
-                    let path = if kind == '~' {
+                Some(kind @ ('~' | '/' | 'd' | 'c' | '.' | 'C' | 'N' | 'x')) => {
+                    let num = num.or(matches!(kind, 'c' | '.' | 'C').then_some(1));
+                    let path = if kind == 'N' {
+                        self.script.into()
+                    } else if kind == 'x' {
+                        self.source.into()
+                    } else if matches!(kind, '~' | '.' | 'c') {
                         self.directory()
                     } else {
                         self.cwd.into()
@@ -112,7 +148,50 @@ impl Prompt<'_> {
                     }
                 }
                 Some('n') => s.push_str(self.user),
-                Some('m') => s.push_str(self.host.split('.').next().unwrap_or("")),
+                Some('m') => {
+                    let parts: Vec<_> = self.host.split('.').collect();
+                    let count = num.unwrap_or(1).max(1).min(parts.len());
+                    s.push_str(
+                        &if minus {
+                            &parts[parts.len() - count..]
+                        } else {
+                            &parts[..count]
+                        }
+                        .join("."),
+                    );
+                }
+                Some(kind @ ('l' | 'y')) => {
+                    let tty = self.tty.strip_prefix("/dev/").unwrap_or(self.tty);
+                    s.push_str(if tty.is_empty() {
+                        "()"
+                    } else if kind == 'l' {
+                        tty.strip_prefix("tty").unwrap_or(tty)
+                    } else {
+                        tty
+                    });
+                }
+                Some(kind @ ('t' | '@' | 'T' | '*' | 'w' | 'W' | 'D')) => {
+                    let format = match kind {
+                        't' | '@' => "%l:%M%p".into(),
+                        'T' => "%K:%M".into(),
+                        '*' => "%K:%M:%S".into(),
+                        'w' => "%a %f".into(),
+                        'W' => "%m/%d/%y".into(),
+                        _ if it.next_if_eq(&'{').is_some() => prompt_delimiter(it, '}'),
+                        _ => "%y-%m-%d".into(),
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    if let Ok(value) = crate::modules::format_time(
+                        format.as_bytes(),
+                        now.as_secs(),
+                        now.subsec_nanos().into(),
+                        self.utc,
+                    ) {
+                        s.push_str(&value);
+                    }
+                }
                 Some('M') => s.push_str(self.host),
                 Some('#') => s.push(if self.ids.is_some_and(|(uid, _)| uid == 0) {
                     '#'
@@ -125,7 +204,30 @@ impl Prompt<'_> {
                 Some('B') => s.push_str("\x1b[1m"),
                 Some('b') => s.push_str("\x1b[22m"),
                 Some('f') => s.push_str("\x1b[39m"),
-                Some('F') => {
+                Some('E') => s.push_str("\x1b[K"),
+                Some('S') => s.push_str("\x1b[7m"),
+                Some('s') => s.push_str("\x1b[27m"),
+                Some('U') => s.push_str("\x1b[4m"),
+                Some('u') => s.push_str("\x1b[24m"),
+                Some('k') => s.push_str("\x1b[49m"),
+                Some('H') => {
+                    if it.next_if_eq(&'{').is_some() {
+                        let group = prompt_delimiter(it, '}');
+                        if let Some(style) =
+                            self.highlights.and_then(|map| map.get(group.as_bytes()))
+                        {
+                            let mut spec = b"0 1 ".to_vec();
+                            spec.extend(style);
+                            if let Some(region) = Region::parse(&spec) {
+                                s.push_str(&region.sgr);
+                            }
+                        }
+                    } else {
+                        s.push_str("\x1b[0m");
+                    }
+                }
+                Some(kind @ ('K' | 'F')) => {
+                    let palette = if kind == 'F' { 30 } else { 40 };
                     let color = if it.next_if_eq(&'{').is_some() {
                         it.by_ref().take_while(|c| *c != '}').collect::<String>()
                     } else {
@@ -137,20 +239,71 @@ impl Prompt<'_> {
                     .iter()
                     .position(|n| *n == color)
                     {
-                        let _ = write!(s, "\x1b[{}m", 30 + n);
+                        let _ = write!(s, "\x1b[{}m", palette + n);
                     } else if let Ok(n) = color.parse::<u8>() {
-                        let _ = write!(s, "\x1b[38;5;{n}m");
+                        if n < 8 {
+                            let _ = write!(s, "\x1b[{}m", palette + usize::from(n));
+                        } else {
+                            let _ = write!(s, "\x1b[{};5;{n}m", palette + 8);
+                        }
                     } else if let Some(hex) = color.strip_prefix('#')
                         && hex.len() == 6
                         && let Ok(rgb) = u32::from_str_radix(hex, 16)
                     {
                         let _ = write!(
                             s,
-                            "\x1b[38;2;{};{};{}m",
+                            "\x1b[{};2;{};{};{}m",
+                            palette + 8,
                             rgb >> 16,
                             (rgb >> 8) & 255,
                             rgb & 255
                         );
+                    } else {
+                        let _ = write!(s, "\x1b[{}m", palette + 9);
+                    }
+                }
+                Some(delimiter @ ('<' | '>' | '[')) => {
+                    if let Some(previous) = truncation.take() {
+                        previous.apply(&mut s);
+                    }
+                    let mut width = num.unwrap_or(0);
+                    let (left, marker) = if delimiter == '[' {
+                        while let Some(digit) = it.peek().and_then(|c| c.to_digit(10)) {
+                            it.next();
+                            width = width.saturating_mul(10).saturating_add(digit as usize);
+                        }
+                        let left = it.next_if_eq(&'<').is_some();
+                        if !left {
+                            it.next_if_eq(&'>');
+                        }
+                        let marker = prompt_delimiter(it, ']');
+                        (
+                            left,
+                            if marker.is_empty() {
+                                "<".into()
+                            } else {
+                                marker
+                            },
+                        )
+                    } else {
+                        if minus {
+                            let mut layout = Layout::new(self.columns.max(1));
+                            layout.prompt(&s);
+                            width = self
+                                .columns
+                                .saturating_sub(layout.col)
+                                .saturating_sub(width)
+                                .max(1);
+                        }
+                        (delimiter == '<', prompt_delimiter(it, delimiter))
+                    };
+                    if width > 0 {
+                        truncation = Some(Truncation {
+                            start: s.len(),
+                            width,
+                            left,
+                            marker,
+                        });
                     }
                 }
                 Some('(') if depth < 32 => {
@@ -179,7 +332,7 @@ impl Prompt<'_> {
                             .psvar
                             .get(n.saturating_sub(1))
                             .is_some_and(|s| !s.is_empty()),
-                        Some('e') => n == 0,
+                        Some('e') => self.stack_depth >= n,
                         Some('j') => self.jobs >= n,
                         Some('_') => usize::from(self.continuation) >= n,
                         Some('l') => {
@@ -192,7 +345,7 @@ impl Prompt<'_> {
                             }) >= n
                         }
                         Some(test @ ('t' | 'T' | 'd' | 'D' | 'w')) => {
-                            local_calendar(test) == Some(n)
+                            local_calendar(test, self.utc) == Some(n)
                         }
                         Some(test @ ('/' | 'C' | 'c' | '.' | '~')) => {
                             let path = if matches!(test, '/' | 'C') {
@@ -208,7 +361,7 @@ impl Prompt<'_> {
                     let no = self.part(it, Some(')'), depth + 1);
                     s.push_str(if pass { &yes } else { &no });
                 }
-                Some('{' | '}') => {}
+                Some('{' | '}' | 'G' | 'r' | 'R') => {}
                 Some(c) => {
                     s.push('%');
                     s.push(c);
@@ -216,25 +369,85 @@ impl Prompt<'_> {
                 None => s.push('%'),
             }
         }
+        if let Some(t) = truncation {
+            t.apply(&mut s);
+        }
         s
     }
 }
 
-#[allow(unsafe_code)]
-fn local_calendar(field: char) -> Option<usize> {
-    let mut tm = std::mem::MaybeUninit::uninit();
-    // Both reentrant conversions initialize tm on success.
-    let tm = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        #[cfg(windows)]
-        let ok = libc::localtime_s(tm.as_mut_ptr(), &now) == 0;
-        #[cfg(unix)]
-        let ok = !libc::localtime_r(&now, tm.as_mut_ptr()).is_null();
-        if !ok {
-            return None;
+struct Truncation {
+    start: usize,
+    width: usize,
+    left: bool,
+    marker: String,
+}
+
+impl Truncation {
+    fn apply(self, prompt: &mut String) {
+        let text = &prompt[self.start..];
+        let mut cells = vec![];
+        let mut columns = 0;
+        let mut chars = text.char_indices().peekable();
+        while let Some((start, c)) = chars.next() {
+            let escape = c == '\x1b' && chars.next_if(|(_, c)| *c == '[').is_some();
+            if escape {
+                for (_, c) in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            let end = chars.peek().map_or(text.len(), |(i, _)| *i);
+            let width = if escape { 0 } else { c.width().unwrap_or(0) };
+            cells.push((start..end, columns, width, escape));
+            columns += width;
         }
-        tm.assume_init()
-    };
+        if columns <= self.width {
+            return;
+        }
+        let keep = self
+            .width
+            .saturating_sub(unicode_width::UnicodeWidthStr::width(self.marker.as_str()));
+        let mut result = String::new();
+        if self.left {
+            result.push_str(&self.marker);
+        }
+        for (range, col, width, escape) in cells {
+            if escape
+                || if self.left {
+                    col >= columns - keep
+                } else {
+                    col + width <= keep
+                }
+            {
+                result.push_str(&text[range]);
+            }
+        }
+        if !self.left {
+            result.push_str(&self.marker);
+        }
+        prompt.truncate(self.start);
+        prompt.push_str(&result);
+    }
+}
+
+fn prompt_delimiter(it: &mut Peekable<Chars<'_>>, end: char) -> String {
+    let mut text = String::new();
+    while let Some(c) = it.next() {
+        if c == end {
+            break;
+        }
+        text.push(if c == '\\' { it.next().unwrap_or(c) } else { c });
+    }
+    text
+}
+
+fn local_calendar(field: char, utc: bool) -> Option<usize> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let tm = crate::platform::calendar_time(now.as_secs(), utc)?;
     usize::try_from(match field {
         't' => tm.tm_min,
         'T' => tm.tm_hour,
@@ -250,6 +463,61 @@ struct Frame {
     cursor: (usize, usize),
     width: usize,
 }
+// Split a rendered row at glyph and complete SGR boundaries. A row with
+// cursor-moving control sequences needs a full repaint after the edit.
+fn styled_spans(mut row: &str) -> Option<Vec<(&str, usize)>> {
+    let mut spans = Vec::new();
+    while !row.is_empty() {
+        let (length, width) = if let Some(csi) = row.strip_prefix("\x1b[") {
+            let n = csi.find(|c: char| ('@'..='~').contains(&c))? + 3;
+            if !row[..n].ends_with('m') {
+                return None;
+            }
+            (n, 0)
+        } else {
+            let ch = row.chars().next()?;
+            let width = ch.width()?;
+            if width == 0 {
+                return None;
+            }
+            (ch.len_utf8(), width)
+        };
+        spans.push((&row[..length], width));
+        row = &row[length..];
+    }
+    Some(spans)
+}
+
+// A stationary suffix keeps its old cells if the changed spans leave the
+// same attributes in force. Replay just its final styling for the next row.
+fn styled_suffix<'a>(old: &str, new: &'a str) -> Option<(usize, usize, String)> {
+    let old = styled_spans(old)?;
+    let new = styled_spans(new)?;
+    let count = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (before, mut suffix) = new.split_at(new.len() - count);
+    let attributes = |&(s, width): &(&'a str, usize)| (width == 0).then_some(s);
+    if old[..old.len() - count]
+        .iter()
+        .filter(|(_, w)| *w == 0)
+        .map(|(s, _)| s)
+        .ne(before.iter().filter(|(_, w)| *w == 0).map(|(s, _)| s))
+    {
+        suffix = &suffix[suffix
+            .iter()
+            .position(|(s, _)| matches!(*s, "\x1b[m" | "\x1b[0m"))?..];
+    }
+    Some((
+        suffix.iter().map(|(s, _)| s.len()).sum(),
+        suffix.iter().map(|(_, w)| w).sum(),
+        suffix.iter().filter_map(attributes).collect(),
+    ))
+}
+
 struct Layout {
     rows: Vec<String>,
     col: usize,
@@ -497,8 +765,7 @@ impl Display {
                 out.push_str("\r\n");
                 self.at = (i, 0);
             }
-            // Common plain-text prefixes need no repaint. Replay prompt attributes
-            // from the start when a row contains control sequences.
+            // Reuse unchanged cells on the current physical row.
             let mut prefix = 0;
             let mut col = 0;
             let old_width = self.last.rows.get(i).map_or(0, |row| {
@@ -510,6 +777,50 @@ impl Display {
             metrics.prompt(line);
             let mut end = line.len();
             let mut end_col = metrics.col;
+            let mut attributes = String::new();
+            let mut final_attributes = String::new();
+            if self.last.width == next.width
+                && let Some(old) = self.last.rows.get(i)
+                && (line.contains('\x1b') || old.contains('\x1b'))
+            {
+                // Advance only over whole, identical SGR sequences. Restart the
+                // current attributes at the edit point before writing new text.
+                while prefix < line.len() && prefix < old.len() {
+                    let text = &line[prefix..];
+                    if let Some(csi) = text.strip_prefix("\x1b[") {
+                        let Some(n) = csi.find(|c: char| ('@'..='~').contains(&c)).map(|n| n + 3)
+                        else {
+                            break;
+                        };
+                        let seq = &text[..n];
+                        if !seq.ends_with('m') || !old[prefix..].starts_with(seq) {
+                            break;
+                        }
+                        if matches!(seq, "\x1b[m" | "\x1b[0m") {
+                            attributes.clear();
+                        } else {
+                            attributes.push_str(seq);
+                        }
+                        prefix += n;
+                    } else {
+                        let c = text.chars().next().unwrap();
+                        if c.is_control() || !old[prefix..].starts_with(c) {
+                            break;
+                        }
+                        col += c.width().unwrap_or(0);
+                        prefix += c.len_utf8();
+                    }
+                }
+                attributes.insert_str(0, "\x1b[0m");
+                if old_width == end_col
+                    && let Some((bytes, cols, trailing)) =
+                        styled_suffix(&old[prefix..], &line[prefix..])
+                {
+                    end -= bytes;
+                    end_col -= cols;
+                    final_attributes = trailing;
+                }
+            }
             if self.last.width == next.width
                 && !line.contains('\x1b')
                 && let Some(old) = self.last.rows.get(i)
@@ -538,7 +849,9 @@ impl Display {
                 }
             }
             self.go(&mut out, (i, col));
+            out.push_str(&attributes);
             out.push_str(&line[prefix..end]);
+            out.push_str(&final_attributes);
             self.at = (i, end_col);
             if old_width > metrics.col && metrics.col < next.width {
                 out.push_str("\x1b[K");

@@ -6,6 +6,107 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) fn format_time(format: &[u8], sec: u64, ns: u64, utc: bool) -> Result<String> {
+    let stamp = sec;
+    let t = platform::calendar_time(sec, utc).ok_or_else(|| Fault::error("invalid timestamp"))?;
+    let (year, month, day, hour, min, sec) = (
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min,
+        t.tm_sec,
+    );
+    let mut chars = String::from_utf8_lossy(format)
+        .into_owned()
+        .chars()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    let mut s = String::new();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            s.push(c);
+            continue;
+        }
+        let strip = chars.next_if_eq(&'-').is_some();
+        let Some(c) = chars.next() else {
+            s.push('%');
+            break;
+        };
+        let value = match c {
+            '%' => "%".into(),
+            'Y' => format!("{year:04}"),
+            'y' => format!("{:02}", year % 100),
+            'm' => format!("{month:02}"),
+            'd' => format!("{day:02}"),
+            'H' => format!("{hour:02}"),
+            'M' => format!("{min:02}"),
+            'S' => format!("{sec:02}"),
+            'x' => format!("{month:02}/{day:02}/{:02}", year % 100),
+            'T' | 'X' => format!("{hour:02}:{min:02}:{sec:02}"),
+            'F' => format!("{year:04}-{month:02}-{day:02}"),
+            'e' => format!("{day:2}"),
+            'k' => format!("{hour:2}"),
+            'C' => format!("{:02}", year / 100),
+            'D' => format!("{month:02}/{day:02}/{:02}", year % 100),
+            'R' => format!("{hour:02}:{min:02}"),
+            'r' => format!(
+                "{:02}:{min:02}:{sec:02} {}",
+                (hour + 11) % 12 + 1,
+                if hour < 12 { "AM" } else { "PM" }
+            ),
+            'u' => (1 + (t.tm_wday + 6) % 7).to_string(),
+            'n' => "\n".into(),
+            't' => "\t".into(),
+            's' => stamp.to_string(),
+            'z' if utc => "+0000".into(),
+            'Z' if utc => "UTC".into(),
+            'a' => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][t.tm_wday as usize].into(),
+            'A' => [
+                "Sunday",
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+            ][t.tm_wday as usize]
+                .into(),
+            'b' | 'h' => [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ][t.tm_mon as usize]
+                .into(),
+            'p' => {
+                if hour < 12 {
+                    "AM".into()
+                } else {
+                    "PM".into()
+                }
+            }
+            'l' => format!("{:2}", (hour + 11) % 12 + 1),
+            'I' => format!("{:02}", (hour + 11) % 12 + 1),
+            '.' => format!("{:03}", ns / 1_000_000),
+            'f' => day.to_string(),
+            'K' => hour.to_string(),
+            'L' => ((hour + 11) % 12 + 1).to_string(),
+            'N' => format!("{ns:09}"),
+            '1'..='9' if chars.next_if_eq(&'.').is_some() => {
+                format!("{ns:09}")[..c.to_digit(10).unwrap() as usize].into()
+            }
+            _ => platform::calendar_field(&t, c).unwrap_or_else(|| format!("%{c}")),
+        };
+        if strip && matches!(c, 'd' | 'e' | 'm' | 'H' | 'k' | 'l' | 'M' | 'S' | 'y') {
+            let digits = value.trim_start_matches([' ', '0']);
+            s.push_str(if digits.is_empty() { "0" } else { digits });
+        } else {
+            s.push_str(&value);
+        }
+    }
+
+    Ok(s)
+}
+
 fn now() -> std::time::Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -777,55 +878,7 @@ impl Shell<'_> {
                 b"UTC" | b"UTC0" | b"UTC+0" | b"GMT" | b"GMT0"
             )
         });
-        let t =
-            platform::calendar_time(sec, utc).ok_or_else(|| Fault::error("invalid timestamp"))?;
-        let (year, month, day, hour, min, sec) = (
-            t.tm_year + 1900,
-            t.tm_mon + 1,
-            t.tm_mday,
-            t.tm_hour,
-            t.tm_min,
-            t.tm_sec,
-        );
-        let mut chars = String::from_utf8_lossy(format)
-            .into_owned()
-            .chars()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
-        let mut s = String::new();
-        while let Some(c) = chars.next() {
-            if c != '%' {
-                s.push(c);
-                continue;
-            }
-            let c = chars
-                .next()
-                .ok_or_else(|| Fault::error("incomplete time format"))?;
-            let value = match c {
-                '%' => "%".into(),
-                'Y' => format!("{year:04}"),
-                'y' => format!("{:02}", year % 100),
-                'm' => format!("{month:02}"),
-                'd' => format!("{day:02}"),
-                'H' => format!("{hour:02}"),
-                'M' => format!("{min:02}"),
-                'S' => format!("{sec:02}"),
-                'x' => format!("{month:02}/{day:02}/{:02}", year % 100),
-                'T' | 'X' => format!("{hour:02}:{min:02}:{sec:02}"),
-                'F' => format!("{year:04}-{month:02}-{day:02}"),
-                'f' => day.to_string(),
-                'K' => hour.to_string(),
-                'L' => ((hour + 11) % 12 + 1).to_string(),
-                'N' => format!("{ns:09}"),
-                '1'..='9' if chars.next_if_eq(&'.').is_some() => {
-                    format!("{ns:09}")[..c.to_digit(10).unwrap() as usize].into()
-                }
-                '-' if chars.next_if_eq(&'m').is_some() => month.to_string(),
-                _ => return Err(Fault::error(format!("unsupported time format: %{c}"))),
-            };
-            s.push_str(&value);
-        }
+        let s = format_time(format, sec, ns, utc)?;
         if let Some(p) = dest {
             self.assign(p, scalar(s), false, fds)?;
         } else {

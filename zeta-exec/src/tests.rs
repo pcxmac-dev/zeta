@@ -18,6 +18,22 @@ fn rc_path_uniqueness_and_alias_printing() {
             .contains("no matches found: a=[]")
     );
 }
+#[test]
+fn prompt_flag_formats_truncation_colors_dates_and_depth() {
+    expect(
+        "TZ=UTC; strftime '%B %-d %Z' 0; psvar=(one two); print -P '%-1v/%0v'",
+        0,
+        "January 1 UTC\ntwo/one\n",
+    );
+    expect(
+        r#"a='%10<...<truncated at 10%<< %4>..>abcdef'; print -r -- ${(%)a}
+        f() { a='%e %j %Uu%u %K{green}g%k'; print -r -- ${(%)a}; }; f
+        a='%D{%Y-%m-%d}'; [[ ${(%)a} == [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ]]"#,
+        0,
+        "...d at 10 ab..\n1 0 \x1b[4mu\x1b[24m \x1b[42mg\x1b[49m\n",
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_profile_and_login_names_supply_shell_defaults() {

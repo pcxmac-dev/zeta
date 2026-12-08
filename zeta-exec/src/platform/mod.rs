@@ -209,6 +209,40 @@ pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
         Some(local.assume_init())
     }
 }
+/// Format one validated CRT conversion. Unknown conversions can invoke the
+/// invalid-parameter handler on Windows, so only pass the supported letters.
+#[allow(unsafe_code)]
+pub(crate) fn calendar_field(tm: &libc::tm, conversion: char) -> Option<String> {
+    if !conversion.is_ascii_alphabetic() {
+        return None;
+    }
+    #[cfg(windows)]
+    if !"aAbBcdHIjmMpSUwWxXyYzZ".contains(conversion) {
+        return None;
+    }
+    unsafe extern "C" {
+        fn strftime(
+            out: *mut libc::c_char,
+            size: usize,
+            format: *const libc::c_char,
+            time: *const libc::tm,
+        ) -> usize;
+    }
+    let format = [b'%', conversion as u8, 0];
+    let mut buf = [0u8; 512];
+    // SAFETY: tm comes from the CRT, format is NUL-terminated, and the
+    // supplied capacity exactly describes the writable buffer.
+    let len = unsafe {
+        strftime(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            format.as_ptr().cast(),
+            tm,
+        )
+    };
+    (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
+}
+
 pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
 
 #[derive(Default)]

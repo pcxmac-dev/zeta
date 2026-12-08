@@ -135,6 +135,11 @@ impl Shell<'_> {
             Some(crate::Data::Array(a)) => a,
             _ => vec![],
         };
+        let tty = self.setting("TTY", "");
+        let utc = matches!(
+            self.setting("TZ", "").as_str(),
+            "UTC" | "UTC0" | "UTC+0" | "GMT" | "GMT0"
+        );
         let cwd = crate::word::directory_bytes(&self.cwd);
         let named = self
             .named_dirs
@@ -152,6 +157,17 @@ impl Shell<'_> {
             named: named.map(|(name, path)| (name.as_slice(), path.len())),
             script: self.name,
             source: &self.file_location(self.line).0,
+            source_line: self.file_location(self.line).1,
+            stack_depth: self.callstack.len(),
+            utc,
+            tty: &tty,
+            highlights: self
+                .variables
+                .get(".zle.hlgroups")
+                .and_then(|p| match &p.data {
+                    crate::Data::Association(map) => Some(map),
+                    _ => None,
+                }),
             context: &self.prompt_context,
             line: self.line,
             event: self.history.number,
@@ -328,7 +344,15 @@ impl Shell<'_> {
                         }
                         writeln!(out)?;
                     } else if args.is_empty() {
-                        writeln!(out, "{widget}")?;
+                        write!(out, "{widget}")?;
+                        if let Some((base, func)) = completion {
+                            write!(out, " -C .{base} {}", String::from_utf8_lossy(func))?;
+                        } else if let Some(func) =
+                            function.filter(|f| f.as_slice() != widget.as_bytes())
+                        {
+                            write!(out, " ({})", String::from_utf8_lossy(func))?;
+                        }
+                        writeln!(out)?;
                     }
                 }
                 Ok(0)
@@ -531,7 +555,9 @@ fn perform<T: Terminal>(
         }
         return Ok(());
     }
-    let local = if e.named.is_some() {
+    let local = if e.menu.as_ref().is_some_and(|menu| menu.selecting()) {
+        Some("menuselect")
+    } else if e.named.is_some() {
         Some("command")
     } else if e.search.is_some() {
         Some("isearch")

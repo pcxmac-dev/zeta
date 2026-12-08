@@ -28,6 +28,38 @@ fn text(v: &[u8]) -> Result<&str> {
 }
 
 impl Shell<'_> {
+    pub(super) fn style_values(
+        &mut self,
+        ctx: &str,
+        name: &str,
+        fds: &Descriptors,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let mut found = None;
+        for s in &self.styles {
+            if s.name == name
+                && self
+                    .compile_pattern(s.context.as_bytes())?
+                    .matches(ctx.as_bytes())
+            {
+                found = Some(s.clone());
+                break;
+            }
+        }
+
+        let Some(s) = found else {
+            return Ok(None);
+        };
+        if !s.eval {
+            return Ok(Some(s.values));
+        }
+        let saved = self.snapshot("reply");
+        self.variables.remove("reply");
+        let result = self.evaluate(&s.values.join(&b' '), "(zstyle)", fds, None);
+        let reply = self.get("reply").map(Data::fields).unwrap_or_default();
+        self.restore(HashMap::from([("reply".into(), saved)]));
+        result?;
+        Ok(Some(reply))
+    }
     pub(super) fn zstyle(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let (mode, args) = match args.split_first() {
             Some((m, tail)) if m.starts_with(b"-") => (text(m)?, tail),
@@ -139,33 +171,9 @@ impl Shell<'_> {
                 .sort_by(|a, b| a.name.cmp(&b.name).then(b.weight.cmp(&a.weight)));
             return Ok(0);
         }
-        let mut found = None;
-        for s in &self.styles {
-            if s.name == name
-                && self
-                    .compile_pattern(s.context.as_bytes())?
-                    .matches(ctx.as_bytes())
-            {
-                found = Some(s.clone());
-                break;
-            }
-        }
+        let found = self.style_values(ctx, name, fds)?;
         let exists = found.is_some();
-        let val = if let Some(s) = found {
-            if s.eval {
-                let saved = self.snapshot("reply");
-                self.variables.remove("reply");
-                let result = self.evaluate(&s.values.join(&b' '), "(zstyle)", fds, None);
-                let reply = self.get("reply").map(Data::fields).unwrap_or_default();
-                self.restore(HashMap::from([("reply".into(), saved)]));
-                result?;
-                reply
-            } else {
-                s.values
-            }
-        } else {
-            vec![]
-        };
+        let val = found.unwrap_or_default();
         let truth = val.len() == 1 && matches!(val[0].as_slice(), b"yes" | b"true" | b"on" | b"1");
         let matches = if values.is_empty() {
             truth

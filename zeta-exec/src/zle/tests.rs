@@ -107,6 +107,17 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
     (e.line.text.iter().collect(), e.line.cursor)
 }
 #[test]
+fn menu_style_accepts_the_selection_before_accepting_the_line() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "zmodload zsh/complist; zstyle ':completion:*' menu select; rc_choice_a() { : }; rc_choice_b() { : }",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"rc_choice_\t\t\r!\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "rc_choice_a!");
+}
+#[test]
 fn widget_pushed_bytes_precede_pending_terminal_input() {
     let mut s = session();
     eval(
@@ -821,6 +832,28 @@ fn prompts_expand_nested_conditions_and_styles() {
         "y \x1b[38;2;1;171;3mx\x1b[39m"
     );
 }
+#[test]
+fn colored_prompt_is_not_repainted_when_highlighted_input_grows() {
+    let mut term = Scripted::default();
+    let mut d = Display::default();
+    d.set_regions(&[b"0 3 bg=magenta,fg=white,bold".to_vec()]);
+    let prompt = "\x1b[32mgreen\x1b[39m ";
+    d.draw(&mut term, prompt, "", &['x'], 1, "").unwrap();
+    assert!(String::from_utf8_lossy(&term.output).contains("\x1b[45;37;1mx"));
+    term.output.clear();
+    d.draw(&mut term, prompt, "", &['x', 'y'], 2, "").unwrap();
+    let out = String::from_utf8_lossy(&term.output);
+    assert!(out.contains('y') && !out.contains("green") && !out.contains('x'));
+    let right = "\x1b[34mright\x1b[39m";
+    d.draw(&mut term, prompt, right, &['x', 'y'], 2, "")
+        .unwrap();
+    term.output.clear();
+    d.draw(&mut term, prompt, right, &['x', 'z'], 2, "")
+        .unwrap();
+    let out = String::from_utf8_lossy(&term.output);
+    assert!(out.contains('z') && !out.contains("right") && !out.contains("green"));
+}
+
 #[test]
 fn refresh_only_writes_changed_cells_and_places_wide_cursor() {
     let mut t = Scripted::default();
