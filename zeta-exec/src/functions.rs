@@ -727,72 +727,115 @@ impl Shell<'_> {
 
     fn install_emulation(&mut self, spec: &Emulation) {
         let mode = spec.mode.as_str();
-        let reset = spec.reset;
-        if reset {
-            self.options
-                .retain(|v| matches!(v.as_str(), "interactive" | "zle"));
-            self.options.extend(
-                [
-                    "aliases",
-                    "appendhistory",
-                    "exec",
-                    "clobber",
-                    "beep",
-                    "alwayslastprompt",
-                    "automenu",
-                    "autolist",
-                    "multibyte",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
-        }
-        if reset && matches!(mode, "zsh" | "csh") {
-            self.options.insert("banghist".into());
-        }
-        for opt in [
-            "equals",
-            "evallineno",
-            "globalexport",
-            "cshnullglob",
-            "functionargzero",
-            "posixargzero",
-            "promptpercent",
-            "promptsubst",
-            "typesetsilent",
-            "multios",
-            "glob",
-            "nomatch",
-            "bareglobqual",
-            "badpattern",
-            "shwordsplit",
-            "ksharrays",
-            "kshautoload",
-            "kshoptionprint",
-            "ignorebraces",
-            "bsdecho",
-            "extendedglob",
-            "rcquotes",
-            "posixstrings",
-        ] {
-            let enable = match opt {
-                "glob" => true,
-                "cshnullglob" => mode == "csh",
-                "equals" | "evallineno" | "globalexport" | "functionargzero" | "multios"
-                | "bareglobqual" => mode == "zsh",
-                "promptpercent" | "nomatch" | "badpattern" => matches!(mode, "zsh" | "csh"),
-                "typesetsilent" | "promptsubst" | "shwordsplit" | "ksharrays" | "ignorebraces"
-                | "posixstrings" => {
-                    matches!(mode, "sh" | "ksh")
-                }
-                "kshautoload" | "kshoptionprint" => mode == "ksh",
-                "bsdecho" => mode == "sh",
-                _ => false,
-            };
-            if enable {
-                self.options.insert(opt.into());
+        for &key in builtins::OPTION_NAMES {
+            let reset = if spec.reset {
+                !matches!(
+                    key,
+                    "interactive"
+                        | "login"
+                        | "monitor"
+                        | "privileged"
+                        | "shinstdin"
+                        | "singlecommand"
+                        | "zle"
+                )
             } else {
-                self.options.remove(opt);
+                matches!(
+                    key,
+                    "aliases"
+                        | "aliasfuncdef"
+                        | "allexport"
+                        | "appendcreate"
+                        | "autocd"
+                        | "badpattern"
+                        | "bareglobqual"
+                        | "bgnice"
+                        | "braceccl"
+                        | "bsdecho"
+                        | "cprecedences"
+                        | "cdablevars"
+                        | "chasedots"
+                        | "chaselinks"
+                        | "checkjobs"
+                        | "checkrunningjobs"
+                        | "clobber"
+                        | "cshjunkiehistory"
+                        | "cshjunkieloops"
+                        | "cshjunkiequotes"
+                        | "cshnullcmd"
+                        | "cshnullglob"
+                        | "equals"
+                        | "errexit"
+                        | "errreturn"
+                        | "extendedglob"
+                        | "evallineno"
+                        | "functionargzero"
+                        | "glob"
+                        | "globalexport"
+                        | "globassign"
+                        | "globdots"
+                        | "globstarshort"
+                        | "globsubst"
+                        | "histsubstpattern"
+                        | "hup"
+                        | "ignorebraces"
+                        | "ignoreclosebraces"
+                        | "ksharrays"
+                        | "kshautoload"
+                        | "kshglob"
+                        | "kshoptionprint"
+                        | "localoptions"
+                        | "localloops"
+                        | "localpatterns"
+                        | "localtraps"
+                        | "magicequalsubst"
+                        | "multifuncdef"
+                        | "multios"
+                        | "nomatch"
+                        | "nullglob"
+                        | "numericglobsort"
+                        | "octalzeroes"
+                        | "pathdirs"
+                        | "pathscript"
+                        | "pipefail"
+                        | "posixaliases"
+                        | "posixargzero"
+                        | "posixbuiltins"
+                        | "posixcd"
+                        | "posixidentifiers"
+                        | "posixjobs"
+                        | "posixstrings"
+                        | "posixtraps"
+                        | "pushdignoredups"
+                        | "pushdminus"
+                        | "pushdtohome"
+                        | "rcexpandparam"
+                        | "rcquotes"
+                        | "shfileexpansion"
+                        | "shglob"
+                        | "shnullcmd"
+                        | "shoptionletters"
+                        | "shortloops"
+                        | "shortrepeat"
+                        | "shwordsplit"
+                        | "typesetsilent"
+                        | "typesettounset"
+                        | "nounset"
+                        | "warncreateglobal"
+                        | "warnnestedvar"
+                )
+            };
+            if reset {
+                let enabled = match key {
+                    "norcs" => !builtins::option_default("rcs", mode),
+                    "nounset" => !builtins::option_default("unset", mode),
+                    _ => builtins::option_default(key, mode),
+                };
+                if enabled {
+                    self.options.insert(key.into());
+                } else {
+                    self.options.remove(key);
+                }
             }
         }
         for (name, on) in &spec.overrides {

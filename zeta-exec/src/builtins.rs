@@ -155,63 +155,102 @@ pub(super) struct Prepared {
 
 pub(super) const OPTION_NAMES: &[&str] = &[
     "aliases",
+    "aliasfuncdef",
     "allexport",
     "alwayslastprompt",
+    "alwaystoend",
+    "appendcreate",
     "appendhistory",
+    "autocd",
     "autocontinue",
     "autolist",
     "automenu",
     "autonamedirs",
+    "autoparamkeys",
+    "autoparamslash",
     "autopushd",
-    "banghist",
+    "autoremoveslash",
+    "autoresume",
     "badpattern",
+    "banghist",
     "bareglobqual",
     "bashautolist",
     "bashrematch",
     "beep",
+    "bgnice",
     "braceccl",
     "bsdecho",
+    "caseglob",
+    "casematch",
+    "casepaths",
     "cbases",
     "cdablevars",
     "cdsilent",
+    "chasedots",
+    "chaselinks",
     "checkjobs",
     "checkrunningjobs",
     "clobber",
     "clobberempty",
+    "combiningchars",
+    "completealiases",
     "completeinword",
+    "continueonerror",
+    "correct",
+    "correctall",
     "cprecedences",
+    "cshjunkiehistory",
     "cshjunkieloops",
     "cshjunkiequotes",
     "cshnullcmd",
     "cshnullglob",
     "debugbeforecmd",
+    "dvorak",
+    "emacs",
     "equals",
     "errexit",
     "errreturn",
+    "evallineno",
     "exec",
     "extendedglob",
     "extendedhistory",
+    "flowcontrol",
     "forcefloat",
     "functionargzero",
     "glob",
-    "evallineno",
-    "globassign",
     "globalexport",
+    "globalrcs",
+    "globassign",
+    "globcomplete",
     "globdots",
+    "globstarshort",
     "globsubst",
+    "hashcmds",
+    "hashdirs",
+    "hashexecutablesonly",
+    "hashlistall",
+    "histallowclobber",
+    "histbeep",
     "histexpiredupsfirst",
+    "histfcntllock",
     "histfindnodups",
     "histignorealldups",
     "histignoredups",
     "histignorespace",
+    "histlexwords",
+    "histnofunctions",
     "histnostore",
     "histreduceblanks",
+    "histsavebycopy",
+    "histsavenodups",
     "histsubstpattern",
     "histverify",
     "hup",
     "ignorebraces",
     "ignoreclosebraces",
+    "ignoreeof",
     "incappendhistory",
+    "incappendhistorytime",
     "interactive",
     "interactivecomments",
     "ksharrays",
@@ -220,80 +259,154 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "kshoptionprint",
     "kshtypeset",
     "kshzerosubscript",
+    "listambiguous",
+    "listbeep",
+    "listpacked",
     "listrowsfirst",
+    "listtypes",
     "localloops",
     "localoptions",
     "localpatterns",
     "localtraps",
+    "login",
     "longlistjobs",
+    "magicequalsubst",
+    "mailwarning",
     "markdirs",
+    "menucomplete",
     "monitor",
     "multibyte",
     "multifuncdef",
     "multios",
     "nomatch",
-    "norcs",
     "notify",
-    "nounset",
     "nullglob",
     "numericglobsort",
     "octalzeroes",
     "overstrike",
+    "pathdirs",
+    "pathscript",
     "pipefail",
+    "posixaliases",
     "posixargzero",
     "posixbuiltins",
+    "posixcd",
     "posixidentifiers",
+    "posixjobs",
     "posixstrings",
+    "posixtraps",
+    "printeightbit",
+    "printexitvalue",
+    "privileged",
+    "promptbang",
+    "promptcr",
     "promptpercent",
+    "promptsp",
     "promptsubst",
+    "pushdignoredups",
+    "pushdminus",
+    "pushdsilent",
+    "pushdtohome",
     "rcexpandparam",
     "rcquotes",
+    "norcs",
+    "recexact",
+    "rematchpcre",
+    "rmstarsilent",
+    "rmstarwait",
     "sharehistory",
+    "shfileexpansion",
     "shglob",
+    "shinstdin",
+    "shnullcmd",
+    "shoptionletters",
+    "shortloops",
+    "shortrepeat",
     "shwordsplit",
+    "singlecommand",
+    "singlelinezle",
+    "sourcetrace",
+    "sunkeyboardhack",
+    "transientrprompt",
+    "trapsasync",
     "typesetsilent",
     "typesettounset",
+    "nounset",
+    "verbose",
+    "vi",
     "warncreateglobal",
     "warnnestedvar",
     "xtrace",
     "zle",
 ];
 
-// Emulation defaults determine the spelling in setopt and unsetopt listings
-// (Src/options.c, printoptionnode), even when the live setting was overridden.
-fn option_default(name: &str, mode: &str) -> bool {
+pub(super) fn option_default(name: &str, mode: &str) -> bool {
     match name {
-        "aliases" | "alwayslastprompt" | "appendhistory" | "autolist" | "automenu" | "beep"
-        | "clobber" | "debugbeforecmd" | "exec" | "glob" | "multibyte" | "rcs" => true,
+        "aliases" | "alwayslastprompt" | "appendhistory" | "autolist" | "automenu"
+        | "autoparamkeys" | "autoparamslash" | "autoremoveslash" | "beep" | "caseglob"
+        | "casematch" | "clobber" | "debugbeforecmd" | "exec" | "flowcontrol" | "glob"
+        | "globalrcs" | "hashcmds" | "hashdirs" | "hashlistall" | "histbeep" | "histsavebycopy"
+        | "listambiguous" | "listbeep" | "listtypes" | "multibyte" | "promptcr" | "promptsp"
+        | "rcs" => true,
+        "aliasfuncdef"
+        | "appendcreate"
+        | "interactivecomments"
+        | "ksharrays"
+        | "kshautoload"
+        | "pathscript"
+        | "posixaliases"
+        | "posixbuiltins"
+        | "posixcd"
+        | "posixidentifiers"
+        | "posixjobs"
+        | "posixstrings"
+        | "posixtraps"
+        | "promptsubst"
+        | "rmstarsilent"
+        | "shfileexpansion"
+        | "shglob"
+        | "shnullcmd"
+        | "shoptionletters"
+        | "shwordsplit"
+        | "typesetsilent"
+        | "typesettounset" => matches!(mode, "sh" | "ksh"),
+        "badpattern" | "banghist" | "bgnice" | "functionargzero" | "nomatch" | "promptpercent"
+        | "shortloops" => matches!(mode, "zsh" | "csh"),
         "bareglobqual" | "checkjobs" | "checkrunningjobs" | "equals" | "evallineno"
         | "globalexport" | "hup" | "multifuncdef" | "multios" | "notify" => mode == "zsh",
-        "ksharrays" | "kshautoload" | "posixbuiltins" | "posixidentifiers" | "posixstrings"
-        | "promptsubst" | "shglob" | "shwordsplit" | "typesetsilent" | "typesettounset" => {
-            matches!(mode, "sh" | "ksh")
-        }
-        "badpattern" | "banghist" | "functionargzero" | "nomatch" | "promptpercent" => {
-            matches!(mode, "zsh" | "csh")
-        }
-        "kshglob" | "kshoptionprint" | "localoptions" | "localtraps" | "sharehistory" => {
-            mode == "ksh"
-        }
         "bsdecho" | "ignorebraces" | "octalzeroes" => mode == "sh",
-        "cshjunkieloops" | "cshjunkiequotes" | "cshnullcmd" | "cshnullglob" | "extendedhistory"
-        | "globassign" => mode == "csh",
         "cprecedences" | "globsubst" => mode != "zsh",
+        "cshjunkiehistory" | "cshjunkieloops" | "cshjunkiequotes" | "cshnullcmd"
+        | "cshnullglob" | "extendedhistory" | "globassign" => mode == "csh",
+        "kshglob" | "kshoptionprint" | "localoptions" | "localtraps" | "promptbang"
+        | "sharehistory" | "singlelinezle" => mode == "ksh",
         "unset" => mode != "csh",
         _ => false,
     }
 }
 
 pub(super) fn option_key(name: &str) -> (&str, bool) {
-    match name {
+    let (name, negative) = match name {
+        "nomatch" | "notify" => (name, false),
+        name => name.strip_prefix("no").map_or((name, false), |s| (s, true)),
+    };
+    let (key, inverse) = match name {
         "rcs" => ("norcs", true),
-        "nounset" | "nomatch" | "norcs" | "notify" => (name, false),
         "unset" => ("nounset", true),
-        s if s.starts_with("no") => (&s[2..], true),
-        s => (s, false),
-    }
+        "braceexpand" => ("ignorebraces", true),
+        "dotglob" => ("globdots", false),
+        "hashall" | "trackall" => ("hashcmds", false),
+        "histappend" => ("appendhistory", false),
+        "histexpand" => ("banghist", false),
+        "log" => ("histnofunctions", true),
+        "mailwarn" => ("mailwarning", false),
+        "onecmd" => ("singlecommand", false),
+        "physical" => ("chaselinks", false),
+        "promptvars" => ("promptsubst", false),
+        "stdin" => ("shinstdin", false),
+        other => (other, false),
+    };
+    (key, inverse ^ negative)
 }
 
 impl Shell<'_> {

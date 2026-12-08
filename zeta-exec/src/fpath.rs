@@ -149,6 +149,17 @@ fn installed(share: &Path) -> Vec<PathBuf> {
 }
 
 fn discover() -> OsString {
+    if let Ok(exe) = env::current_exe()
+        && let Some(prefix) = exe.parent().and_then(Path::parent)
+    {
+        let share = prefix.join("share/zeta");
+        if trusted_ancestors(&share) {
+            let paths = installed(&share);
+            if !paths.is_empty() {
+                return join(&paths);
+            }
+        }
+    }
     for bin in env::var_os("PATH").iter().flat_map(env::split_paths) {
         if !trusted_ancestors(&bin) {
             continue;

@@ -572,13 +572,17 @@ fn runtime_from_environment(
     );
     let mut automatic_fpath = HashSet::new();
     if environment.get("FPATH").is_none() {
-        let value = env::var_os("ZETA_FPATH").unwrap_or_else(|| {
-            let path = fpath::discovered();
-            if !path.is_empty() {
-                automatic_fpath.extend(env::split_paths(path));
-            }
-            path.clone()
-        });
+        let value = environment
+            .get("fpath")
+            .map(std::ffi::OsStr::to_owned)
+            .or_else(|| env::var_os("ZETA_FPATH"))
+            .unwrap_or_else(|| {
+                let path = fpath::discovered();
+                if !path.is_empty() {
+                    automatic_fpath.extend(env::split_paths(path));
+                }
+                path.clone()
+            });
         variables.insert(
             "FPATH".into(),
             Parameter {
@@ -646,35 +650,12 @@ fn runtime_from_environment(
         shell_pid: std::process::id(),
         previous_arg: vec![],
         line: 1,
-        options: [
-            "beep",
-            "promptpercent",
-            "alwayslastprompt",
-            "automenu",
-            "autolist",
-            "aliases",
-            "functionargzero",
-            "banghist",
-            "equals",
-            "evallineno",
-            "globalexport",
-            "exec",
-            "appendhistory",
-            "multios",
-            "multibyte",
-            "clobber",
-            "glob",
-            "nomatch",
-            "bareglobqual",
-            "badpattern",
-            "hup",
-            "checkjobs",
-            "checkrunningjobs",
-            "debugbeforecmd",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
+        options: builtins::OPTION_NAMES
+            .iter()
+            .copied()
+            .filter(|key| builtins::option_default(key, "zsh"))
+            .map(str::to_owned)
+            .collect(),
         seconds: std::time::Instant::now(),
         seconds_offset: 0,
         math_depth: 0,

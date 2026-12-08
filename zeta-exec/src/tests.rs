@@ -6,6 +6,15 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn rc_options_and_aliases_follow_zsh_defaults() {
+    expect(
+        "print $options[flowcontrol] $options[autocd] $options[pushdignoredups]; setopt auto_cd pushd_ignore_dups; unsetopt flow_control; setopt no_hashall; print $options[flowcontrol] $options[autocd] $options[pushdignoredups] $options[hashcmds]",
+        0,
+        "on off off\noff on on off\n",
+    );
+}
+
+#[test]
 fn named_widget_queries_stop_at_the_first_missing_widget() {
     expect(
         "zle -N a; zle -N b fun; zle -l a; zle -l -L b a missing b; print $?; zle -l -L absent",
