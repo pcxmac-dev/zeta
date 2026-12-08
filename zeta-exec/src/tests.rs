@@ -121,6 +121,16 @@ fn numeric_glob_sort_and_added_words_apply_after_match_selection() {
 }
 
 #[test]
+fn alternative_parameter_operands_preserve_word_boundaries_quoting_and_empty_arguments() {
+    expect(
+        r#"set -- 'two words' '' '*'; setopt globsubst; : >match.txt
+        print -l -- pre${1+"$@"}post
+        unset v; print -l -- ${v:-*.txt} ${v:-'*.txt'}"#,
+        0, "pretwo words\n\n*post\nmatch.txt\n*.txt\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

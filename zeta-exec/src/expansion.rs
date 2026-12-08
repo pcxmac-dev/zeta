@@ -902,16 +902,19 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
-                let mut syntax = None;
-                let value = self.parameter(expr, quote.is_some(), mode, fds, &mut syntax)?;
-                if !force_glob
-                    && quote.is_none()
-                    && let Some(indices) = syntax
-                {
-                    field
-                        .syntax
-                        .extend(indices.into_iter().map(|i| field.bytes.len() + i));
-                    glob_subst = false;
+                let mut operand = None;
+                let value = self.parameter(expr, quote.is_some(), mode, fds, &mut operand)?;
+                if !force_glob && !cross && let Some(parts) = operand {
+                    let mut parts = parts.into_iter();
+                    if let Some(first) = parts.next() {
+                        field.append(&first);
+                        field.keep |= first.keep;
+                        if parts.len() > 0 {
+                            first_split.get_or_insert(fields.len());
+                            fields.extend(parts);
+                        }
+                    }
+                    continue;
                 }
                 cross &= matches!(value, Data::Array(_) | Data::Association(_));
                 value.fields()
@@ -1220,7 +1223,7 @@ impl Shell<'_> {
         quoted: bool,
         mode: Mode,
         fds: &Descriptors,
-        operand_syntax: &mut Option<Vec<usize>>,
+        operand_fields: &mut Option<Vec<Field>>,
     ) -> Result<Data> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
@@ -1541,19 +1544,11 @@ impl Shell<'_> {
                 {
                     // The selected word keeps its own quoting, even when the outer
                     // expansion enables GLOB_SUBST. An explicit ~ can override it.
-                    let mut operand = Field::default();
-                    for (i, part) in self
-                        .fields(&rest[op.len()..], fds, Mode::ParameterOperand)?
-                        .iter()
-                        .enumerate()
-                    {
-                        if i != 0 {
-                            operand.bytes.push(b' ');
-                        }
-                        operand.append(part);
-                    }
-                    *operand_syntax = Some(operand.syntax);
-                    Data::Scalar(operand.bytes)
+                    let nested_mode = if mode == Mode::Argument { Mode::Argument } else { Mode::ParameterOperand };
+                    let parts = self.fields(&rest[op.len()..], fds, nested_mode)?;
+                    let mut words: Vec<_> = parts.iter().map(|f| f.bytes.clone()).collect();
+                    *operand_fields = Some(parts);
+                    if words.len() <= 1 { Data::Scalar(words.pop().unwrap_or_default()) } else { Data::Array(words) }
                 } else {
                     Data::Scalar(self.scalar(&rest[op.len()..], fds)?)
                 };
