@@ -532,6 +532,70 @@ fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
     output
 }
 
+// quotedzputs quotes all nonempty runs between apostrophes once the
+// word needs quoting. RC_QUOTES instead quotes the word in one piece.
+fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Vec<u8> {
+    if word.is_empty() {
+        return b"''".to_vec();
+    }
+    if word.iter().any(u8::is_ascii_control) || std::str::from_utf8(word).is_err() {
+        return dollar_quote(word, true);
+    }
+    if !word
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| needs_backslash(b, i == 0, extended))
+    {
+        return word.to_vec();
+    }
+    let mut out = Vec::new();
+    if rc_quotes {
+        out.push(b'\'');
+        for &c in word {
+            if c == b'\'' {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push(b'\'');
+    } else {
+        for (i, part) in word.split(|&b| b == b'\'').enumerate() {
+            if i != 0 {
+                out.extend(br"\'");
+            }
+            if !part.is_empty() {
+                out.push(b'\'');
+                out.extend(part);
+                out.push(b'\'');
+            }
+        }
+    }
+    out
+}
+
+fn quote_parameter(word: &[u8], extended: bool) -> Vec<u8> {
+    if word.is_empty() {
+        return b"''".to_vec();
+    }
+    let mut out = Vec::new();
+    for chunk in word.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c.is_ascii_control() {
+                out.extend(dollar_quote(&[c as u8], false));
+            } else {
+                if c.is_ascii() && needs_backslash(c as u8, out.is_empty(), extended) {
+                    out.push(b'\\');
+                }
+                out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+            }
+        }
+        for b in chunk.invalid() {
+            out.extend(format!("$'\\{b:03o}'").bytes());
+        }
+    }
+    out
+}
+
 fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
     if s.is_empty() {
         return b"''".to_vec();
@@ -548,18 +612,29 @@ fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
 
 pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
     let mut out = b"$'".to_vec();
-    for (i, &b) in s.iter().enumerate() {
-        match b {
-            0 if display_control_nul => out.extend(br"\C-@"),
-            b'\n' => out.extend(b"\\n"),
-            b'\t' => out.extend(b"\\t"),
-            b'\r' => out.extend(b"\\r"),
-            b'\\' | b'\'' => out.extend([b'\\', b]),
-            0..=31 | 127 if s.get(i + 1).is_some_and(|c| matches!(c, b'0'..=b'7')) => {
-                out.extend(format!("\\{b:03o}").bytes())
+    for chunk in s.utf8_chunks() {
+        let valid = chunk.valid().as_bytes();
+        for (i, &b) in valid.iter().enumerate() {
+            match b {
+                7 => out.extend(br"\a"),
+                8 => out.extend(br"\b"),
+                12 => out.extend(br"\f"),
+                11 => out.extend(br"\v"),
+                27 => out.extend(br"\e"),
+                0 if display_control_nul => out.extend(br"\C-@"),
+                b'\n' => out.extend(b"\\n"),
+                b'\t' => out.extend(b"\\t"),
+                b'\r' => out.extend(b"\\r"),
+                b'\\' | b'\'' => out.extend([b'\\', b]),
+                0..=31 | 127 if valid.get(i + 1).is_some_and(|c| matches!(c, b'0'..=b'7')) => {
+                    out.extend(format!("\\{b:03o}").bytes())
+                }
+                0..=31 | 127 => out.extend(format!("\\{b:o}").bytes()),
+                _ => out.push(b),
             }
-            0..=31 | 127 => out.extend(format!("\\{b:o}").bytes()),
-            _ => out.push(b),
+        }
+        for b in chunk.invalid() {
+            out.extend(format!("\\{b:03o}").bytes());
         }
     }
     out.push(b'\'');
@@ -2191,9 +2266,13 @@ impl Shell<'_> {
                 }
                 *field = visible;
             }
-            if flags.contains("qqqq")
-                || flags.contains("q+") && field.iter().any(u8::is_ascii_control)
-            {
+            if flags.contains("q+") {
+                *field = display_quoted(
+                    field,
+                    self.options.contains("extendedglob"),
+                    self.options.contains("rcquotes"),
+                );
+            } else if flags.contains("qqqq") {
                 *field = dollar_quote(field, false);
             } else if flags.contains("qqq") {
                 let mut quoted = vec![b'"'];
@@ -2205,7 +2284,7 @@ impl Shell<'_> {
                 }
                 quoted.push(b'"');
                 *field = quoted;
-            } else if flags.contains("q-") || flags.contains("q+") {
+            } else if flags.contains("q-") {
                 *field = minimal_quotes(field, self.options.contains("extendedglob"));
             } else if flags.contains("qq") {
                 let mut single = vec![b'\''];
@@ -2219,7 +2298,7 @@ impl Shell<'_> {
                 single.push(b'\'');
                 *field = single;
             } else if flags.contains('q') {
-                *field = quote_word(field, self.options.contains("extendedglob"));
+                *field = quote_parameter(field, self.options.contains("extendedglob"));
             }
         }
         if left_pad.is_some() || right_pad.is_some() {

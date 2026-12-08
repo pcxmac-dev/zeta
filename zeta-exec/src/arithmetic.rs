@@ -212,14 +212,14 @@ enum Operand<'a> {
 }
 #[derive(Clone, Copy)]
 struct OutputFormat {
-    base: u32,
+    base: Option<u32>,
     prefix: bool,
     group: usize,
 }
 impl Default for OutputFormat {
     fn default() -> Self {
         Self {
-            base: 10,
+            base: None,
             prefix: true,
             group: 0,
         }
@@ -233,12 +233,13 @@ impl OutputFormat {
             .map_or((digits, None), |(a, b)| (a, Some(b)));
         let invalid = || bad("bad output format specification");
         if !base.is_empty() {
-            self.base = base.parse().map_err(|_| invalid())?;
+            let radix = base.parse().map_err(|_| invalid())?;
+            self.base = Some(radix);
             self.prefix = !spec.starts_with('#');
-            if !(2..=36).contains(&self.base) {
+            if !(2..=36).contains(&radix) {
                 return Err(Fault::error(format!(
                     "invalid base (must be 2 to 36 inclusive): {}",
-                    self.base
+                    radix
                 )));
             }
         } else if spacing.is_none() {
@@ -255,13 +256,19 @@ impl OutputFormat {
     }
 
     fn text(&self, shell: &Shell<'_>, n: Number) -> String {
+        let base = self.base.unwrap_or(10);
+        let n = if self.base.is_some() {
+            Int(n.integer())
+        } else {
+            n
+        };
         let (text, start, point, end) = match n {
             Int(i) => {
-                let text = shell.integer_text(i, self.base, self.prefix);
+                let text = shell.integer_text(i, base, self.prefix);
                 if self.group == 0 {
                     return text;
                 }
-                let plain = shell.integer_text(i, self.base, false);
+                let plain = shell.integer_text(i, base, false);
                 let end = text.len();
                 let start = end - plain.trim_start_matches('-').len();
                 (text, start, end, end)
@@ -345,7 +352,7 @@ impl<'a> Parser<'a, '_, '_> {
                 let mut p = self.shell.current(name);
                 p.data = Data::default();
                 p.number = match n {
-                    Int(_) => params::Numeric::Integer(self.format.base),
+                    Int(_) => params::Numeric::Integer(self.format.base.unwrap_or(10)),
                     Float(_) => params::Numeric::Scientific(10),
                 };
                 self.shell.store_param(name, p, &Descriptors::new())?;

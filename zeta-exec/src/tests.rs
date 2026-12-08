@@ -169,6 +169,26 @@ fn forced_splitting_in_parameter_operands_respects_inner_quotes() {
 }
 
 #[test]
+fn explicit_arithmetic_radix_coerces_floats_but_digit_grouping_alone_keeps_them() {
+    expect(
+        "print $(( [#10_3] -1234.5 )) $(( [##16] 31.75 )) $(( [#_3] 1234.5 ))",
+        0,
+        "-1_234 1F 1_234.5\n",
+    );
+}
+
+#[test]
+fn parameter_display_quoting_handles_apostrophes_controls_and_invalid_bytes() {
+    expect(
+        r#"v="a b'c"; print -r -- ${(q+)v}; setopt rcquotes; print -r -- ${(q+)v}
+        v=$'a\xff\a\x7f'; print -r -- ${(q)v}
+        v=$'a\0b'; print -r -- ${(q+)v}"#,
+        0,
+        "'a b'\\''c'\n'a b''c'\na$'\\377'$'\\a'$'\\177'\n$'a\\C-@b'\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
