@@ -87,6 +87,12 @@ fn open_in_child(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(fd_size) as usize;
         let mode = opts.mode.unwrap_or(0o666);
+        // A FIFO open can block. Do not keep unrelated pipes alive in the
+        // helper while the shell waits for its descriptor.
+        let fd_limit = libc::sysconf(libc::_SC_OPEN_MAX);
+        if fd_limit < 0 {
+            return Err(io::Error::last_os_error());
+        }
         // Prepare all storage before fork. The child uses only async-signal-safe
         // operations and exits without invoking Rust destructors.
         let pid = libc::fork();
@@ -94,12 +100,26 @@ fn open_in_child(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         if pid == 0 {
+            let socket = writer.as_raw_fd();
+            if socket != 0 && libc::dup2(socket, 0) < 0 {
+                libc::_exit(*libc::__errno_location());
+            }
+            if libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) < 0 {
+                for fd in 1..fd_limit.min(i32::MAX as _) as i32 {
+                    libc::close(fd);
+                }
+            }
             libc::umask(mask);
             let fd = libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, mode);
             if fd >= 0 {
                 libc::CMSG_DATA(header).cast::<i32>().write(fd);
-                if libc::sendmsg(writer.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) == 1 {
-                    libc::_exit(0);
+                loop {
+                    if libc::sendmsg(0, &msg, libc::MSG_NOSIGNAL) == 1 {
+                        libc::_exit(0);
+                    }
+                    if *libc::__errno_location() != libc::EINTR {
+                        break;
+                    }
                 }
             }
             libc::_exit(*libc::__errno_location());
