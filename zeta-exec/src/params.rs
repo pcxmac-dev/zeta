@@ -1188,7 +1188,12 @@ impl Parameter {
             flags.push('x');
         }
         match self.number {
-            Numeric::Integer(_) => flags.push('i'),
+            Numeric::Integer(base) => {
+                flags.push('i');
+                if base != 10 {
+                    flags.push_str(&base.to_string());
+                }
+            }
             Numeric::Fixed(_) => flags.push('F'),
             Numeric::Scientific(_) => flags.push('E'),
             _ => {}
@@ -1212,6 +1217,12 @@ impl Parameter {
             return out;
         }
         out.push(b'=');
+        if matches!(self.number, Numeric::Integer(_))
+            && let Some(n) = self.numeric_value
+        {
+            out.extend(n.integer().to_string().bytes());
+            return out;
+        }
         let word = |v: &[u8]| {
             let quoted = declaration_word(v);
             if !display {

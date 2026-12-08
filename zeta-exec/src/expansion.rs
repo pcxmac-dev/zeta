@@ -1061,7 +1061,10 @@ impl Shell<'_> {
             forced_split = split_words;
             expr = s;
         }
-        let length = expr.starts_with('#') && expr.len() > 1;
+        // In ${##} the second hash names the argument count. With a
+        // following pattern, the first hash names it and the second trims it.
+        let length =
+            expr.starts_with('#') && expr.len() > 1 && !(expr.starts_with("##") && expr.len() > 2);
         let exists = expr.starts_with('+') && expr.len() > 1;
         if length || exists {
             expr = &expr[1..];
@@ -1076,6 +1079,10 @@ impl Shell<'_> {
         } else {
             name_len(expr)
         };
+        let quoted_nested = expr.starts_with("\"${") || expr.starts_with("\"$(");
+        if quoted_nested {
+            expr = &expr[1..];
+        }
         let command = expr.starts_with("$(");
         let nested = expr.starts_with("${");
         if n == 0 && !nested && !command && !expr.starts_with(":-") {
@@ -1091,9 +1098,15 @@ impl Shell<'_> {
         };
         let name = &expr[..n];
         let mut rest = &expr[n..];
+        if quoted_nested {
+            rest = rest
+                .strip_prefix('"')
+                .ok_or_else(|| Fault::error("bad substitution"))?;
+        }
         let mut value = if nested {
             self.expand_depth += 1;
-            let result = self.parameter(&name[2..name.len() - 1], false, Mode::Argument, fds);
+            let result =
+                self.parameter(&name[2..name.len() - 1], quoted_nested, Mode::Argument, fds);
             self.expand_depth -= 1;
             Some(result?)
         } else if command {
@@ -1240,7 +1253,13 @@ impl Shell<'_> {
             }
         } else if let Some(n) = rest.strip_prefix(":|").or_else(|| rest.strip_prefix(":*")) {
             let values = self.get(n).map(Data::fields).unwrap_or_default();
-            let fields = if set { data.fields() } else { vec![] };
+            let fields = if !set {
+                vec![]
+            } else if quoted && !separate {
+                vec![data.scalar()]
+            } else {
+                data.fields()
+            };
             data = Data::Array(
                 fields
                     .into_iter()

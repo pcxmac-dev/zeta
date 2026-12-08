@@ -16,7 +16,7 @@ pub(super) fn with_creation_mask<T: Send>(
                     if libc::unshare(libc::CLONE_FS) < 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    libc::umask(mask as libc::mode_t);
+                    libc::umask(mask);
                 }
                 operation()
             })?

@@ -307,17 +307,8 @@ impl Shell<'_> {
                 values.reverse();
             }
         }
-        if abbreviate && let Some(home) = self.get("HOME") {
-            let home = home.scalar();
-            for v in &mut values {
-                if !home.is_empty()
-                    && (v == &home
-                        || v.strip_prefix(home.as_slice())
-                            .is_some_and(|s| s.starts_with(b"/")))
-                {
-                    v.splice(..home.len(), *b"~");
-                }
-            }
+        if abbreviate {
+            self.abbreviate_home(&mut values);
         }
         if history && fmt.is_none() {
             if !mode.contains(&b'r') {

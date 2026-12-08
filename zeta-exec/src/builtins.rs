@@ -29,6 +29,8 @@ pub(super) const BUILTINS: &[&str] = &[
     "which",
     "whence",
     "pwd",
+    "dirs",
+    "popd",
     "fc",
     "zmodload",
     "history",
@@ -95,6 +97,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "autolist",
     "automenu",
     "autonamedirs",
+    "autopushd",
     "banghist",
     "bareglobqual",
     "bashautolist",
@@ -567,7 +570,7 @@ impl Shell<'_> {
     fn declarations(&mut self, kind: &str, args: Vec<Operand>, fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         let mut remove = String::new();
-        let mut precision = 10;
+        let mut precision = None;
         let mut width = 0;
         let mut keys = vec![];
         for arg in args {
@@ -585,7 +588,7 @@ impl Shell<'_> {
                         if s[..end].ends_with(['R', 'Z']) {
                             width = amount;
                         } else {
-                            precision = amount;
+                            precision = Some(amount);
                         }
                     }
                     for f in s[1..end].chars() {
@@ -613,7 +616,7 @@ impl Shell<'_> {
                         if flags.ends_with(['R', 'Z']) {
                             width = amount;
                         } else {
-                            precision = amount;
+                            precision = Some(amount);
                         }
                         continue;
                     }
@@ -729,7 +732,7 @@ impl Shell<'_> {
                 } else {
                     "typeset"
                 };
-                out.write_all(&p.declaration(name, precision == 1, command))?;
+                out.write_all(&p.declaration(name, precision == Some(1), command))?;
                 writeln!(out)?;
                 continue;
             }
@@ -804,11 +807,19 @@ impl Shell<'_> {
                 p.data = Data::Array(vec![]);
             }
             if flags.contains('i') || kind == "integer" {
-                if !(2..=36).contains(&precision) {
+                let base = precision.unwrap_or(match p.number {
+                    Numeric::Integer(base) => base as usize,
+                    _ => 10,
+                });
+                if !(2..=36).contains(&base) {
                     return Err(Fault::error("integer base must be between 2 and 36"));
                 }
-                p.number = Numeric::Integer(precision as u32);
+                p.number = Numeric::Integer(base as u32);
             }
+            let precision = precision.unwrap_or(match p.number {
+                Numeric::Scientific(p) | Numeric::Fixed(p) => p,
+                _ => 10,
+            });
             if flags.contains('F') {
                 p.number = Numeric::Fixed(precision);
             }
@@ -840,7 +851,9 @@ impl Shell<'_> {
                 continue;
             }
             let default_numeric = !matches!(p.number, Numeric::None);
-            let default = p.data.clone();
+            let default = p
+                .numeric_value
+                .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()));
             self.store_param(name, p, fds)?;
             if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds)?;
@@ -876,6 +889,17 @@ impl Shell<'_> {
             (name, args)
         };
         Some((|| match name {
+            "dirs" => self.dirs(args, fds),
+            "popd" => {
+                if !args.is_empty() {
+                    return Err(Fault::unsupported("popd with arguments"));
+                }
+                let stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+                let (first, rest) = stack
+                    .split_first()
+                    .ok_or_else(|| Fault::error("directory stack empty"))?;
+                self.change_directory(&[b"--".to_vec(), first.clone()], fds, Some(rest.to_vec()))
+            }
             #[cfg(target_os = "linux")]
             "umask" => {
                 match args {

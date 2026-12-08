@@ -217,22 +217,16 @@ impl Shell<'_> {
                     })
                     .collect(),
             ),
-            "options" => assoc(
-                builtins::OPTION_NAMES
-                    .iter()
-                    .copied()
-                    .chain(["interactive"])
-                    .map(|s| {
-                        (
-                            s,
-                            if self.options.contains(s) {
-                                "on"
-                            } else {
-                                "off"
-                            },
-                        )
-                    }),
-            ),
+            "options" => assoc(builtins::OPTION_NAMES.iter().copied().map(|s| {
+                (
+                    s,
+                    if self.options.contains(s) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                )
+            })),
             "builtins" => assoc(
                 builtins::BUILTINS
                     .iter()

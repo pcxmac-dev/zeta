@@ -1449,6 +1449,74 @@ impl<'a> Shell<'a> {
     }
 
     fn cd(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let stack = if self.options.contains("autopushd") {
+            let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+            stack.insert(0, word::directory_bytes(&self.cwd));
+            Some(stack)
+        } else {
+            None
+        };
+        self.change_directory(args, fds, stack)
+    }
+
+    fn abbreviate_home(&mut self, entries: &mut [Vec<u8>]) {
+        let Some(home) = self.get("HOME").map(Data::scalar).filter(|h| !h.is_empty()) else {
+            return;
+        };
+        for entry in entries {
+            if entry == &home
+                || entry
+                    .strip_prefix(home.as_slice())
+                    .is_some_and(|s| s.starts_with(b"/"))
+            {
+                entry.splice(..home.len(), *b"~");
+            }
+        }
+    }
+
+    fn dirs(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut flags = Vec::new();
+        while let Some((arg, tail)) = args.split_first() {
+            let Some(letters) = arg.strip_prefix(b"-") else {
+                break;
+            };
+            args = tail;
+            if letters == b"-" {
+                break;
+            }
+            if !letters.iter().all(|b| b"cplv".contains(b)) {
+                return Err(Fault::error("dirs: bad option"));
+            }
+            flags.extend_from_slice(letters);
+        }
+        let numbered = flags.contains(&b'v');
+        let per_line = numbered || flags.contains(&b'p');
+        if !per_line && (!args.is_empty() || flags.contains(&b'c')) {
+            self.assign("dirstack", Data::Array(args.to_vec()), false, fds)?;
+            return Ok(0);
+        }
+        let mut entries = vec![word::directory_bytes(&self.cwd)];
+        entries.extend(self.get("dirstack").map(Data::fields).unwrap_or_default());
+        if !flags.contains(&b'l') {
+            self.abbreviate_home(&mut entries);
+        }
+        if numbered {
+            for (i, entry) in entries.iter_mut().enumerate() {
+                entry.splice(..0, format!("{i}\t").bytes());
+            }
+        }
+        let mut out = platform::file(fds, 1)?;
+        out.write_all(&entries.join(if per_line { &b'\n' } else { &b' ' }))?;
+        out.write_all(b"\n")?;
+        Ok(0)
+    }
+
+    fn change_directory(
+        &mut self,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        stack: Option<Vec<Vec<u8>>>,
+    ) -> Result<i32> {
         let mut args = args;
         let mut physical = false;
         let mut quiet = false;
@@ -1529,6 +1597,9 @@ impl<'a> Shell<'a> {
                 failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()),
             )
         })?;
+        if let Some(stack) = stack {
+            self.assign("dirstack", Data::Array(stack), false, fds)?;
+        }
         self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
         let old = self.old_cwd.clone().unwrap();
         let cwd = self.cwd.clone();

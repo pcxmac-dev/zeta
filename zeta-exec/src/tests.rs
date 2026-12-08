@@ -214,6 +214,51 @@ fn substring_patterns_select_start_direction_and_match_length() {
 }
 
 #[test]
+fn numeric_redeclarations_keep_precision_and_list_the_integer_in_decimal() {
+    expect(
+        "float -E3 f=1.2349; print $f; float -F f; print $f; integer -i2 i=f; typeset -p i; typeset -m i; print $i",
+        0,
+        "1.23e+00\n1.235\ntypeset -i2 i=1\ni=1\n2#1\n",
+    );
+}
+
+#[test]
+fn quoted_array_intersection_joins_unless_at_requests_elements() {
+    expect(
+        r#"a=(a b); b=('a b'); print "[${a:*b}]" "[${a:|b}]" "[${(@)a:*b}]"; print ${a:|b}"#,
+        0,
+        "[a b] [] []\na b\n",
+    );
+}
+
+#[test]
+fn automatic_directory_stack_changes_only_on_successful_cd() {
+    let (status, out, err) = eval(
+        r#"count() { print ${#${"${ dirs -p}"//[^$'\n']}}; }
+        count; setopt autopushd; start=$PWD; cd sub; cd missing 2>/dev/null; count
+        popd; [[ $PWD == $start ]] || exit 9; count"#,
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "1\n2\n1\n", "")
+    );
+    expect(
+        "HOME=$PWD; dirs a b; dirs -v; dirs -c; dirs",
+        0,
+        "0\t~\n1\ta\n2\tb\n~\n",
+    );
+}
+
+#[test]
+fn argument_count_can_be_measured_or_trimmed() {
+    expect(
+        "set a b c; print ${##} ${##2}; print \"[${##3}]\"",
+        0,
+        "1 3\n[]\n",
+    );
+}
+
+#[test]
 fn single_word_expansion_preserves_explicit_split_delimiters() {
     expect(
         r#"a='x::y:z'
