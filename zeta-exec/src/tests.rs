@@ -473,6 +473,27 @@ fn subshells_reset_string_traps() {
         0,
         "x\ntrap -- '' INT\ntrap -- 'print caught' TERM\n",
     );
+    expect(
+        "trap 'print zerr' ZERR; (false); print after",
+        0,
+        "zerr\nzerr\nafter\n",
+    );
+    expect(
+        "trap 'print zerr' ZERR; print x$(false; print in)",
+        0,
+        "xzerr in\n",
+    );
+    expect(
+        "trap 'print zerr' ZERR; (false) | read -r line; print stage=$line",
+        0,
+        "stage=zerr\n",
+    );
+    expect("trap 'print dbg' DEBUG; (print in)", 0, "dbg\ndbg\nin\n");
+    expect(
+        "trap 'print dbg' DEBUG; print x$(print in)",
+        0,
+        "dbg\nxdbg in\n",
+    );
 }
 
 #[test]

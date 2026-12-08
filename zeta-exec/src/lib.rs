@@ -564,7 +564,7 @@ impl<'a> Shell<'a> {
         if keep_traps {
             child.traps.remove("EXIT");
         } else {
-            child.traps.clear();
+            child.traps.retain(|sig, _| sig == "ZERR" || sig == "DEBUG");
         }
         child.functions.remove(b"TRAPEXIT".as_slice());
         child.options.remove("monitor");
