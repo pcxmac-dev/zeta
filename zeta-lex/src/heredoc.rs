@@ -146,6 +146,21 @@ pub fn dollar_quoted_bytes(contents: &str, encoding: SourceEncoding) -> Vec<u8> 
     bytes
 }
 
+/// Decode one backslash escape for an arithmetic character constant, returning
+/// its value and the number of source bytes consumed after the backslash.
+pub fn escaped_character(contents: &str, encoding: SourceEncoding) -> Option<(u32, usize)> {
+    let mut chars = contents.chars().peekable();
+    let mut bytes = Vec::new();
+    ansi_escape(&mut chars, &mut bytes, encoding);
+    let value = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(u32::from)
+        .or_else(|| bytes.first().copied().map(u32::from))?;
+    let remaining: usize = chars.map(char::len_utf8).sum();
+    Some((value, contents.len() - remaining))
+}
+
 fn ansi_escape(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     out: &mut Vec<u8>,

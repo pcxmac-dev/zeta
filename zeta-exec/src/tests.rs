@@ -63,6 +63,24 @@ fn emulation_reset_restores_rcs_after_fast_start() {
 }
 
 #[test]
+fn nested_default_operands_retain_glob_quoting() {
+    expect(
+        r#": >sample; setopt globsubst; p='sam*'; print ${p+"$p"} ${p+$p} ${~p+"$p"}; print ${absent:-"sam"*}"#,
+        0,
+        "sam* sample sample\nsample\n",
+    );
+}
+
+#[test]
+fn arithmetic_character_escapes_consume_one_character() {
+    expect(
+        r#"x=000; print $((##A + ##\C-a + #x + $#x)); print $((##\x41+2)); let 'v=##\M-a'; print $v"#,
+        0,
+        "117\n67\n225\n",
+    );
+}
+
+#[test]
 fn scalar_append_replaces_an_ordinary_association() {
     expect(
         "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",

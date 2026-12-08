@@ -41,6 +41,8 @@ pub(super) enum Mode {
     Prompt,
     HereDoc,
     Scalar,
+    ParameterOperand,
+    Arithmetic,
     Pattern,
 }
 
@@ -552,6 +554,17 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            if c == '#'
+                && mode == Mode::Arithmetic
+                && quote.is_none()
+                && let Some(key) = tail.strip_prefix("#\\")
+            {
+                let (number, used) = zeta_lex::heredoc::escaped_character(key, self.encoding)
+                    .ok_or_else(|| Fault::error("bad math expression: bad character after ##"))?;
+                field.bytes.extend(number.to_string().bytes());
+                i += 2 + used;
+                continue;
+            }
             if c == '$' && quote.is_none() && tail.starts_with('\'') {
                 let mut it = tail[1..].char_indices();
                 while let Some((j, n)) = it.next() {
@@ -654,6 +667,7 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument && self.options.contains("rcexpandparam");
                     expr
                 };
+                let force_glob = expr.starts_with('~');
                 let expr = if let Some(name) = expr.strip_prefix('~') {
                     glob_subst = quote.is_none();
                     name
@@ -674,7 +688,17 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
-                let value = self.parameter(expr, quote.is_some(), mode, fds)?;
+                let mut syntax = None;
+                let value = self.parameter(expr, quote.is_some(), mode, fds, &mut syntax)?;
+                if !force_glob
+                    && quote.is_none()
+                    && let Some(indices) = syntax
+                {
+                    field
+                        .syntax
+                        .extend(indices.into_iter().map(|i| field.bytes.len() + i));
+                    glob_subst = false;
+                }
                 cross &= matches!(value, Data::Array(_) | Data::Association(_));
                 value.fields()
             } else {
@@ -687,8 +711,10 @@ impl Shell<'_> {
                 }
                 if quote.is_none()
                     && (c == '~'
-                        || matches!(mode, Mode::Pattern | Mode::Argument)
-                            && c.is_ascii()
+                        || matches!(
+                            mode,
+                            Mode::Pattern | Mode::Argument | Mode::ParameterOperand
+                        ) && c.is_ascii()
                             && pattern::META.contains(&(c as u8))
                         || !single
                             && ("{,}.".contains(c)
@@ -940,7 +966,7 @@ impl Shell<'_> {
             _ => {}
         }
         if let Some(name) = parameter {
-            return self.parameter(name, quoted, mode, fds);
+            return self.parameter(name, quoted, mode, fds, &mut None);
         }
         let bytes = if let Some(out) = output {
             let mut file = &*out;
@@ -970,6 +996,7 @@ impl Shell<'_> {
         quoted: bool,
         mode: Mode,
         fds: &Descriptors,
+        operand_syntax: &mut Option<Vec<usize>>,
     ) -> Result<Data> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
@@ -1095,8 +1122,13 @@ impl Shell<'_> {
         }
         let mut value = if nested {
             self.expand_depth += 1;
-            let result =
-                self.parameter(&name[2..name.len() - 1], quoted_nested, Mode::Argument, fds);
+            let result = self.parameter(
+                &name[2..name.len() - 1],
+                quoted_nested,
+                Mode::Argument,
+                fds,
+                &mut None,
+            );
             self.expand_depth -= 1;
             Some(result?)
         } else if command {
@@ -1208,6 +1240,29 @@ impl Shell<'_> {
                             .map(|f| f.bytes)
                             .collect(),
                     )
+                } else if matches!(kind, b'+' | b'-')
+                    && !length
+                    && flags.is_empty()
+                    && !split_words
+                    && join.is_none()
+                    && split.is_none()
+                    && !explicitly_quoted
+                {
+                    // The selected word keeps its own quoting, even when the outer
+                    // expansion enables GLOB_SUBST. An explicit ~ can override it.
+                    let mut operand = Field::default();
+                    for (i, part) in self
+                        .fields(&rest[op.len()..], fds, Mode::ParameterOperand)?
+                        .iter()
+                        .enumerate()
+                    {
+                        if i != 0 {
+                            operand.bytes.push(b' ');
+                        }
+                        operand.append(part);
+                    }
+                    *operand_syntax = Some(operand.syntax);
+                    Data::Scalar(operand.bytes)
                 } else {
                     Data::Scalar(self.scalar(&rest[op.len()..], fds)?)
                 };

@@ -298,12 +298,19 @@ impl<'a> Parser<'a, '_, '_> {
             self.rest = rest.trim_start();
         }
         let mut lhs = if let Some(tail) = self.rest.strip_prefix("##") {
-            let mut chars = tail.chars();
-            let c = chars
-                .next()
-                .ok_or_else(|| bad("character missing after ##"))?;
-            self.rest = chars.as_str();
-            Operand::Number(Int(i64::from(c as u32)))
+            let (code, used) = if let Some(key) = tail.strip_prefix('\\') {
+                let (code, used) = zeta_lex::heredoc::escaped_character(key, self.shell.encoding)
+                    .ok_or_else(|| bad("bad character after ##"))?;
+                (code, used + 1)
+            } else {
+                let c = tail
+                    .chars()
+                    .next()
+                    .ok_or_else(|| bad("character missing after ##"))?;
+                (u32::from(c), c.len_utf8())
+            };
+            self.rest = &tail[used..];
+            Operand::Number(Int(i64::from(code)))
         } else if let Some(tail) = self.rest.strip_prefix('#') {
             let n = tail
                 .find(|c: char| !(c == '_' || c.is_alphanumeric()))
@@ -505,7 +512,12 @@ impl Shell<'_> {
             return self.math_output(expr);
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
-        let bytes = self.scalar(&format!(" {expr}"), fds)?;
+        let bytes = self
+            .fields(&format!(" {expr}"), fds, crate::expansion::Mode::Arithmetic)?
+            .into_iter()
+            .map(|field| field.bytes)
+            .collect::<Vec<_>>()
+            .join(&b' ');
         self.math_output(&String::from_utf8_lossy(&bytes))
     }
     pub fn math(&mut self, text: &str) -> Result<Number> {
