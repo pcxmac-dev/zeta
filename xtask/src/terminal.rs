@@ -167,6 +167,16 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
     let bins = build_bins(false)?;
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
+    // Several upstream cases inspect the basename of argv[0]. Invoke the
+    // candidate through the same name that ztst uses in a built zsh tree.
+    #[cfg(unix)]
+    let shell_dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    let port = {
+        let link = shell_dir.path().join("zsh");
+        std::os::unix::fs::symlink(&port, &link)?;
+        link
+    };
     let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     // The host interpreter drives zpty. The executable in that pty is
     // selected separately, so a native-only pass cannot count for zeta.
