@@ -134,6 +134,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "ignorebraces",
     "ignoreclosebraces",
     "incappendhistory",
+    "interactive",
     "interactivecomments",
     "ksharrays",
     "kshautoload",
@@ -270,7 +271,12 @@ impl Shell<'_> {
             && let Some(index) = index
         {
             let key = self.scalar(index, fds)?;
-            self.set_option_entry(&key, b"off", fds);
+            let name = String::from_utf8_lossy(&key)
+                .to_ascii_lowercase()
+                .replace('_', "");
+            if OPTION_NAMES.contains(&option_key(&name).0) {
+                self.set_option_entry(&key, b"off", fds);
+            }
             return Ok(());
         }
         let mut p = self.current(name);

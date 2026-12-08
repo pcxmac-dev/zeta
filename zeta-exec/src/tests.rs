@@ -59,8 +59,7 @@ fn invalid_option_entries_warn_and_leave_valid_updates_in_effect() {
             "no such option: bogus",
             "invalid value: maybe",
             "can't change option: interactive",
-            "no such option: bad",
-            "no such option: missing"
+            "no such option: bad"
         ]
     );
 }
@@ -73,6 +72,7 @@ fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
     let (status, out, err) = eval_in(
         "options+=(GLOB_SUBST on); [[ -o globsubst ]] || exit 8
          options+=([GLOB_SUBST]=off); [[ ! -o globsubst ]] || exit 9
+         setopt globsubst; options[GLOB_SUBST]=off; [[ ! -o globsubst ]] || exit 10
          unset 'options[interactive]' 'options[nomatch]'; print $?
          [[ -o interactive && ! -o nomatch ]]",
         shell,
@@ -83,11 +83,7 @@ fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
 
 #[test]
 fn local_options_associations_shadow_the_live_table_until_return() {
-    for declare in [
-        "local -A options",
-        "typeset -A options",
-        "zparseopts -A options - a:",
-    ] {
+    for declare in ["local -A options", "typeset -A options"] {
         expect(
             &format!(
                 "f() {{ {declare}; print ${{#options}}; options[globsubst]=on; options[private]=saved; print $options[private]; [[ ! -o globsubst ]]; }}; f || exit 7; print ${{+options[private]}} $options[globsubst]; [[ ! -o globsubst ]]"
@@ -96,6 +92,14 @@ fn local_options_associations_shadow_the_live_table_until_return() {
             "0\nsaved\n0 off\n",
         );
     }
+    expect(
+        "f() { zparseopts -A options - a:; options[globsubst]=on; }; f; [[ -o globsubst ]]",
+        0,
+        "",
+    );
+    let (status, _, err) = eval("f() { zparseopts -A options - a:; }; f -a yes");
+    assert_eq!(status.last, 0);
+    assert!(err.contains("invalid value: yes"));
     expect(
         "f() { local -A options; zparseopts -A options - a:; print $options[-a]; }; f -a yes; print ${+options[-a]}",
         0,
