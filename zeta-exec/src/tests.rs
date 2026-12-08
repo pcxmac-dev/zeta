@@ -175,6 +175,58 @@ fn funcnest_abandons_the_trap_and_resumes_the_interrupted_command() {
 }
 
 #[test]
+fn funcnest_in_source_honors_errexit_and_errreturn() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("s.zsh"),
+        "FUNCNEST=3; f() { f }; f; echo in-file",
+    )
+    .unwrap();
+    for (script, expected, output) in [
+        ("setopt errexit; source s.zsh; echo after", 1, ""),
+        ("set -e; source s.zsh; echo after", 1, ""),
+        (
+            "g() { setopt localoptions errexit; source s.zsh; echo in-g }; g; echo after",
+            1,
+            "",
+        ),
+        (
+            "setopt errreturn; g() { source s.zsh; echo in-g }; g; echo after",
+            126,
+            "",
+        ),
+        (
+            "set -e; source s.zsh || echo handled:$?; echo after",
+            0,
+            "handled:126\nafter\n",
+        ),
+    ] {
+        let (status, out, err) = eval_at(script, dir.path());
+        assert_eq!(
+            (status.last, out.as_str()),
+            (expected, output),
+            "{script}: {err}"
+        );
+        assert_eq!(
+            err.matches("maximum nested function level reached").count(),
+            1,
+            "{script}: {err}"
+        );
+    }
+}
+
+#[test]
+fn funcnest_in_a_signal_trap_honors_errexit() {
+    let (status, out, err) =
+        eval("FUNCNEST=3; f() { f }; setopt errexit; trap 'f' USR1; kill -USR1 $$; echo after");
+    assert_eq!((status.last, out.as_str()), (1, ""), "{err}");
+    assert_eq!(
+        err.matches("maximum nested function level reached").count(),
+        1
+    );
+}
+
+#[test]
 fn glob_assign_recreates_only_parameters_assigned_a_pattern() {
     let dir = tempdir().unwrap();
     for name in ["item1", "item2"] {

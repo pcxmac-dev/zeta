@@ -1101,10 +1101,11 @@ impl<'a> Shell<'a> {
                         self.dispatch_trap("DEBUG", &effective);
                     }
                     self.pending_signals(&effective);
+                    let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
-                        && !self.in_trap
+                        && (!self.in_trap || funcnest)
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
@@ -1112,29 +1113,27 @@ impl<'a> Shell<'a> {
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
                         let trapped = allow_exit && self.dispatch_trap("ZERR", &effective);
-                        self.error_handled = true;
-                        if self.jump == Some(Jump::Return)
-                            && allow_exit
+                        // Let the caller check source's status 126 unless ZERR
+                        // already handled the failing function call.
+                        self.error_handled = !funcnest || trapped;
+                        if allow_exit
                             && self.options.contains("errexit")
+                            && matches!(self.jump, None | Some(Jump::Return | Jump::Funcnest))
                         {
-                            self.jump = Some(Jump::Exit);
-                        }
-                        if self.jump.is_none() {
-                            if allow_exit && self.options.contains("errexit") {
-                                if let Some(
+                            if self.jump != Some(Jump::Return)
+                                && let Some(
                                     CleanupStatus::Exit(status) | CleanupStatus::Return(status),
                                 ) = self.cleanup_status
-                                {
-                                    self.last = status;
-                                }
-                                self.jump = Some(Jump::Exit);
-                            } else if self.options.contains("errreturn") {
-                                self.jump = Some(if !self.scopes.is_empty() {
-                                    Jump::ErrReturn { trapped }
-                                } else {
-                                    Jump::Exit
-                                });
+                            {
+                                self.last = status;
                             }
+                            self.jump = Some(Jump::Exit);
+                        } else if self.jump.is_none() && self.options.contains("errreturn") {
+                            self.jump = Some(if !self.scopes.is_empty() {
+                                Jump::ErrReturn { trapped }
+                            } else {
+                                Jump::Exit
+                            });
                         }
                     }
                     self.suppress_error = suppress;
