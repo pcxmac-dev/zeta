@@ -142,6 +142,34 @@ fn hidden_parameters_table_autoloads_through_an_existing_reference() {
 }
 
 #[test]
+fn glob_qualifier_executes_with_each_filename_and_expands_reply() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("aa"), "").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::create_dir(dir.path().join("empty")).unwrap();
+    fs::write(dir.path().join("sub/aa"), "").unwrap();
+    let (status, out, err) = eval_at(
+        "print *(.e^'reply=( sub/${REPLY:t} sub/*(.))'^:t); print *(F); print *(/^F); print *(e:'[[ $REPLY == sub ]]':); print *(e:'print -u2 seen; false':N)",
+        dir.path(),
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "aa aa\nsub\nempty\nsub\n\n", "seen\nseen\nseen\n")
+    );
+}
+
+#[test]
+fn rooted_glob_exclusion_matches_an_absolute_path() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("item"), "").unwrap();
+    let (_, out, err) = eval_at(
+        "setopt extendedglob nullglob; print $PWD/*~/*; print *~/*",
+        dir.path(),
+    );
+    assert_eq!((out.as_str(), err.as_str()), ("\nitem\n", ""));
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

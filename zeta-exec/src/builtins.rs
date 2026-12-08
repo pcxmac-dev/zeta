@@ -312,6 +312,7 @@ impl Shell<'_> {
                         let mut values = vec![];
                         item.value.filenames(
                             self,
+                            fds,
                             self.options.contains("glob"),
                             &mut group,
                             &mut values,
@@ -353,7 +354,7 @@ impl Shell<'_> {
         let mut matches = vec![];
         let mut group = glob::Group::default();
         for field in fields {
-            field.filenames(self, true, &mut group, &mut matches)?;
+            field.filenames(self, fds, true, &mut group, &mut matches)?;
         }
         group.finish()?;
         Ok(Initializer::Globbed(if matches.len() <= 1 {
@@ -617,14 +618,14 @@ impl Shell<'_> {
                             b"jobs" | b"wait" | b"fg" | b"bg" | b"disown" | b"kill"
                         )
                 });
-            field.filenames(self, generate && !jobspec, &mut group, &mut words)?;
+            field.filenames(self, fds, generate && !jobspec, &mut group, &mut words)?;
         }
         let mut declaration = vec![];
         for operand in operands {
             match operand {
                 Operand::Word(field) => {
                     let mut values = vec![];
-                    field.filenames(self, generate, &mut group, &mut values)?;
+                    field.filenames(self, fds, generate, &mut group, &mut values)?;
                     declaration.extend(values.into_iter().map(Operand::Word));
                 }
                 Operand::Assign(a) => declaration.push(Operand::Assign(a)),

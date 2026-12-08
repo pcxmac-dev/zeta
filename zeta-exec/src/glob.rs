@@ -1,6 +1,6 @@
 //! Filename generation follows zsh Src/glob.c. Paul Falstad's notice applies (LICENSE.md).
 use super::{
-    Fault, Result, Shell,
+    Data, Descriptors, Fault, Result, Shell,
     pattern::{Flags, Pattern},
     word,
 };
@@ -39,6 +39,8 @@ struct Qualifiers {
     larger: Option<u64>,
     subscript: Option<String>,
     modifiers: Vec<u8>,
+    tests: Vec<(Vec<u8>, bool)>,
+    full: Option<bool>,
 }
 
 fn unquote(s: &[u8]) -> Vec<u8> {
@@ -102,6 +104,25 @@ impl Qualifiers {
                     s = &s[1..];
                 }
                 b'N' => q.null = true,
+                b'F' => q.full = Some(!negate),
+                b'e' => {
+                    let (&open, tail) = s
+                        .split_first()
+                        .ok_or_else(|| Fault::error("missing end of string"))?;
+                    let close = match open {
+                        b'(' => b')',
+                        b'[' => b']',
+                        b'{' => b'}',
+                        b'<' => b'>',
+                        b => b,
+                    };
+                    let end = tail
+                        .iter()
+                        .position(|&b| b == close)
+                        .ok_or_else(|| Fault::error("missing end of string"))?;
+                    q.tests.push((tail[..end].to_vec(), negate));
+                    s = &tail[end + 1..];
+                }
                 b'^' => negate = !negate,
                 b'o' if s.starts_with(b"N") => s = &s[1..],
                 b'u' | b'g' => {
@@ -215,14 +236,6 @@ impl Qualifiers {
         Ok(q)
     }
     fn accepts(&self, path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> Result<bool> {
-        if !self.alternatives.is_empty() {
-            for alternative in &self.alternatives {
-                if alternative.accepts(path, meta, _shell)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
         let followed;
         let meta = if self.follow_links && meta.is_symlink() {
             let Ok(target) = fs::metadata(path) else {
@@ -233,6 +246,15 @@ impl Qualifiers {
         } else {
             meta
         };
+        if let Some(full) = self.full
+            && (!meta.is_dir()
+                || fs::read_dir(path)
+                    .ok()
+                    .is_some_and(|mut entries| entries.next().is_some())
+                    != full)
+        {
+            return Ok(false);
+        }
         if !self.access.is_empty() {
             let (uid, gid, mode) = super::platform::file_access(path, meta, self.follow_links)?;
             for &(kind, value, negate) in &self.access {
@@ -408,6 +430,7 @@ impl Shell<'_> {
         source: Vec<u8>,
         group: &mut Group,
         out: &mut Vec<Vec<u8>>,
+        fds: &Descriptors,
     ) -> Result<()> {
         let ext = self.options.contains("extendedglob");
         let start = qualifier_start(
@@ -430,7 +453,7 @@ impl Shell<'_> {
             Qualifiers::default()
         };
         q.dots |= self.options.contains("globdots");
-        let mut matches = match self.scan(source, &q, ext) {
+        let mut matches = match self.scan(source, &q, ext, fds) {
             Ok(matches) => matches,
             Err(ScanError::Pattern(_)) if !self.options.contains("badpattern") => {
                 out.push(bytes);
@@ -475,11 +498,53 @@ impl Shell<'_> {
         Ok(())
     }
 
+    fn qualified_names(
+        &mut self,
+        group: &Qualifiers,
+        name: &[u8],
+        fds: &Descriptors,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut values = vec![name.to_vec()];
+        for (code, negate) in &group.tests {
+            if self
+                .eval_context
+                .iter()
+                .filter(|s| *s == "globqual")
+                .count()
+                >= 16
+            {
+                return Err(Fault::error("glob qualifier nested too deeply"));
+            }
+            self.variables.remove("reply");
+            self.environment.remove("reply");
+            self.variables.remove("REPLY");
+            self.assign("REPLY", Data::Scalar(name.into()), false, fds)?;
+            let last = self.last;
+            let jump = self.jump.take();
+            self.eval_context.push("globqual".into());
+            let result = self.evaluate(code, self.name, fds, None);
+            self.eval_context.pop();
+            self.last = last;
+            if self.jump.is_none() || self.jump.is_some_and(super::Jump::is_expansion_error) {
+                self.jump = jump;
+            }
+            if (result? == 0) == *negate {
+                return Ok(vec![]);
+            }
+            values = self
+                .get("reply")
+                .or_else(|| self.get("REPLY"))
+                .map_or_else(|| vec![name.into()], Data::fields);
+        }
+        Ok(values)
+    }
+
     fn scan(
-        &self,
+        &mut self,
         source: &[u8],
         q: &Qualifiers,
         ext: bool,
+        fds: &Descriptors,
     ) -> std::result::Result<Vec<GlobMatch>, ScanError> {
         let sections = exclusions(source, ext);
         let mut source = sections[0];
@@ -546,7 +611,7 @@ impl Shell<'_> {
                 let Ok(meta) = fs::symlink_metadata(&here.path) else {
                     continue;
                 };
-                if trailing && !here.path.is_dir() || !q.accepts(&here.path, &meta, self)? {
+                if trailing && !here.path.is_dir() {
                     continue;
                 }
                 if (trailing || q.mark_dirs && here.path.is_dir()) && !here.name.ends_with(b"/") {
@@ -555,16 +620,43 @@ impl Shell<'_> {
                     }
                     here.name.push(b'/');
                 }
-                if !except.iter().any(|p| p.matches(&here.name)) && names.insert(here.name.clone())
+                if except.iter().zip(&sections[1..]).any(|(p, pat)| {
+                    let candidate = if cfg!(windows)
+                        && pat.starts_with(b"/")
+                        && here.name.get(1) == Some(&b':')
+                    {
+                        &here.name[2..]
+                    } else {
+                        &here.name
+                    };
+                    p.matches(candidate)
+                }) || !names.insert(here.name.clone())
                 {
-                    matches.push((
-                        modify(here.name, &q.modifiers, &self.cwd)?,
-                        if q.by_time {
-                            meta.modified().ok()
-                        } else {
-                            None
-                        },
-                    ));
+                    continue;
+                }
+                let groups = if q.alternatives.is_empty() {
+                    std::slice::from_ref(q)
+                } else {
+                    &q.alternatives
+                };
+                for group in groups {
+                    if group.accepts(&here.path, &meta, self)? {
+                        let values = self.qualified_names(group, &here.name, fds)?;
+                        if values.is_empty() {
+                            continue;
+                        }
+                        for value in values {
+                            matches.push((
+                                modify(value, &q.modifiers, &self.cwd)?,
+                                if q.by_time {
+                                    meta.modified().ok()
+                                } else {
+                                    None
+                                },
+                            ));
+                        }
+                        break;
+                    }
                 }
                 continue;
             };

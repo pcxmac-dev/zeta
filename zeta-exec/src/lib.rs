@@ -893,7 +893,12 @@ impl<'a> Shell<'a> {
         // segments on demand; ordinary lists stay on the caller's thread.
         // A user math function also keeps its caller's expression parser on
         // the stack. Start the next segment earlier for these larger frames.
-        let segment = if self.math_calls == 0 { 24 } else { 4 };
+        let segment = if self.math_calls == 0 && !self.eval_context.iter().any(|c| c == "globqual")
+        {
+            24
+        } else {
+            4
+        };
         let status = if self.depth.is_multiple_of(segment) {
             thread::scope(|scope| {
                 thread::Builder::new()

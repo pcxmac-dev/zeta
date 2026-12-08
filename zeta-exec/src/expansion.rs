@@ -241,6 +241,7 @@ impl Field {
     pub(super) fn filenames(
         self,
         sh: &mut Shell<'_>,
+        fds: &Descriptors,
         enabled: bool,
         group: &mut glob::Group,
         out: &mut Vec<Vec<u8>>,
@@ -253,7 +254,7 @@ impl Field {
             && self.bytes != b"["
         {
             let source = self.pattern(true);
-            sh.generate(self.bytes, source, group, out)
+            sh.generate(self.bytes, source, group, out, fds)
         } else {
             out.push(self.bytes);
             Ok(())
@@ -472,7 +473,13 @@ impl Shell<'_> {
         let mut group = glob::Group::default();
         let mut out = Vec::new();
         for field in fields {
-            field.filenames(self, self.options.contains("glob"), &mut group, &mut out)?;
+            field.filenames(
+                self,
+                fds,
+                self.options.contains("glob"),
+                &mut group,
+                &mut out,
+            )?;
         }
         group.finish()?;
         Ok(out)
