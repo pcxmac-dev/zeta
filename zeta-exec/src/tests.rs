@@ -54,6 +54,15 @@ fn kill_preserves_trap_exit_and_counts_each_invalid_operand() {
 }
 
 #[test]
+fn declarations_identify_bindings_outside_the_current_scope() {
+    expect(
+        "v=world; f() { local -a a=(two words); typeset -p v a; typeset +m v a; }; f",
+        0,
+        "typeset -g v=world\ntypeset -a a=( two words )\nv\narray local a\n",
+    );
+}
+
+#[test]
 fn named_directory_table_lists_matches_and_expands_tildes() {
     expect(
         "hash -d second=/two-words first=/one; hash -dm 's*'; print ~first/sub; unhash -d first; hash -dL; hash -rd; hash -d",

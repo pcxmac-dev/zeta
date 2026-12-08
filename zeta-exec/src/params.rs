@@ -1054,7 +1054,45 @@ fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     out
 }
 impl Parameter {
-    pub fn declaration(&self, name: &str, one_per_line: bool) -> Vec<u8> {
+    pub fn type_description(&self, name: &str, local: bool) -> String {
+        let mut words = vec![];
+        match self.number {
+            Numeric::Integer(base) => {
+                words.push("integer".to_owned());
+                if base != 10 {
+                    words.push(base.to_string());
+                }
+            }
+            Numeric::Fixed(_) | Numeric::Scientific(_) => words.push("float".to_owned()),
+            Numeric::None => {}
+        }
+        for (enabled, attr) in [
+            (matches!(self.data, Data::Array(_)), "array"),
+            (matches!(self.data, Data::Association(_)), "association"),
+            (local, "local"),
+            (self.hide_special, "hide"),
+            (self.case == Some(false), "lowercase"),
+            (self.case == Some(true), "uppercase"),
+            (self.readonly, "readonly"),
+            (
+                self.exported && (local || !matches!(self.data, Data::Scalar(_))),
+                "exported",
+            ),
+            (self.unique, "unique"),
+            (self.tied_to.is_some(), "tied"),
+            (self.reference_depth.is_some(), "nameref"),
+        ] {
+            if enabled {
+                words.push(attr.into());
+            }
+        }
+        if let Some((other, _)) = &self.tied_to {
+            words.push(other.clone());
+        }
+        words.push(name.into());
+        words.join(" ")
+    }
+    pub fn declaration(&self, name: &str, one_per_line: bool, command: &str) -> Vec<u8> {
         let mut flags = String::new();
         match self.data {
             Data::Array(_) => flags.push('a'),
@@ -1067,7 +1105,7 @@ impl Parameter {
         if self.readonly {
             flags.push('r');
         }
-        if self.exported {
+        if self.exported && command != "export" {
             flags.push('x');
         }
         if let Some(case) = self.case {
@@ -1079,7 +1117,8 @@ impl Parameter {
             Numeric::Scientific(_) => flags.push('E'),
             _ => {}
         }
-        let mut out = b"typeset ".to_vec();
+        let mut out = command.as_bytes().to_vec();
+        out.push(b' ');
         if !flags.is_empty() {
             out.push(b'-');
             out.extend(flags.bytes());

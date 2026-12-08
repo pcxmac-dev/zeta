@@ -624,7 +624,10 @@ impl Shell<'_> {
                 }
             }
         }
-        if flags == "m" && !keys.is_empty() && keys.iter().all(|(_, value)| value.is_none()) {
+        if (flags == "m" || remove == "m")
+            && !keys.is_empty()
+            && keys.iter().all(|(_, value)| value.is_none())
+        {
             let mut out = platform::file(fds, 1)?;
             for (spec, _) in keys {
                 let pattern = self.compile_pattern(spec.as_bytes())?;
@@ -634,7 +637,10 @@ impl Shell<'_> {
                     .filter(|n| pattern.matches(n.as_bytes()))
                 {
                     let p = self.current(name);
-                    if !p.hide_value {
+                    if remove == "m" {
+                        let local = self.scopes.iter().any(|s| s.contains_key(name));
+                        writeln!(out, "{}", p.type_description(name, local))?;
+                    } else if !p.hide_value {
                         out.write_all(&p.assignment_text(name, false, true))?;
                         out.write_all(b"\n")?;
                     }
@@ -663,7 +669,15 @@ impl Shell<'_> {
             let mut p = self.current(name);
             if flags.contains('p') {
                 let mut out = platform::file(fds, 1)?;
-                out.write_all(&p.declaration(name, precision == 1))?;
+                let local = self.scopes.last().is_some_and(|s| s.contains_key(name));
+                let command = if p.exported && matches!(p.data, Data::Scalar(_)) {
+                    if local { "local" } else { "export" }
+                } else if !local && !self.scopes.is_empty() {
+                    "typeset -g"
+                } else {
+                    "typeset"
+                };
+                out.write_all(&p.declaration(name, precision == 1, command))?;
                 writeln!(out)?;
                 continue;
             }

@@ -477,7 +477,7 @@ impl Shell<'_> {
             if !params::identifier(name) {
                 continue;
             }
-            src.extend(p.declaration(name, false));
+            src.extend(p.declaration(name, false, "typeset"));
             src.push(b'\n');
         }
         for (name, func) in &self.functions {
