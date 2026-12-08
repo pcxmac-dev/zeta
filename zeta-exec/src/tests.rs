@@ -116,11 +116,43 @@ fn empty_substitution_lhs_requires_a_previous_modifier() {
 fn negated_full_directory_and_byte_size_qualifiers() {
     expect(
         r#": >empty; print -rn x >one
-        print *(^F); print *(/^F); print *(L0.); print *(L-2.); print *(^L0.)
+        print *(^F); print *(/^F); print *(L0.); print *(L-2.)
+        print *(^.); print *(N^.); print *(^L1.); print *(^/^.)
+        print *(^/F); print *(^.,.L0)
         : >sub/item; print *(F); print *(^F)"#,
         0,
-        "empty one sub\nsub\nempty\nempty one\none\nsub\nempty one\n",
+        "empty one sub\nsub\nempty\nempty one\nsub\nsub\nsub\nempty one\nempty one\nempty sub\nsub\nempty one\n",
     );
+
+    // Directory byte lengths come from stat and can be zero on Windows.
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let (status, out, err) = eval_at(
+        "setopt nullglob; : >empty; print -rn x >one; print *(^L0.)",
+        dir.path(),
+    );
+    let expected = if sub.metadata().unwrap().len() == 0 {
+        "\n"
+    } else {
+        "sub\n"
+    };
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, expected, ""));
+}
+
+#[test]
+fn negation_toggles_qualifier_flags_until_a_comma_or_second_caret() {
+    expect(
+        r#": >a; : >b; : >.hidden; setopt globdots nullglob
+        print *(^D.); print *(^D^.); print *(^Don)
+        print *(^D^M/); print *(^M.,.L0)
+        print start *(^D^L+0L-2N.) end"#,
+        0,
+        "sub\na b\nsub b a\nsub/\n.hidden a b sub\nstart end\n",
+    );
+    let (status, _, err) = eval("setopt nullglob; print missing*(^N)");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("no matches found"), "{err}");
 }
 
 #[test]

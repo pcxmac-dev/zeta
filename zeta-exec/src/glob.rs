@@ -29,20 +29,20 @@ impl Group {
 #[derive(Default)]
 struct Qualifiers {
     access: Vec<(u8, u32, bool)>,
-    types: Vec<u8>,
+    types: Vec<(u8, bool)>,
     null: bool,
     dots: bool,
     by_time: bool,
+    reverse_sort: bool,
     mark_dirs: bool,
     before: Vec<Vec<u8>>,
     after: Vec<Vec<u8>>,
     follow_links: bool,
     alternatives: Vec<Qualifiers>,
-    size: Option<(std::cmp::Ordering, u64, bool)>,
+    sizes: Vec<(std::cmp::Ordering, u64, bool)>,
     subscript: Option<String>,
     modifiers: Vec<Modifier>,
     tests: Vec<(Vec<u8>, bool)>,
-    full: Option<bool>,
 }
 
 enum Modifier {
@@ -103,10 +103,13 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<us
     None
 }
 impl Qualifiers {
-    fn parse(mut s: &[u8]) -> Result<Self> {
+    fn parse(mut s: &[u8], mut dots: bool, mut null: bool) -> Result<Self> {
         let mut q = Self::default();
         let mut negate = false;
         let mut alternatives = vec![];
+        let mut mark_dirs = false;
+        let mut by_time = false;
+        let mut reverse_sort = false;
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
@@ -114,15 +117,10 @@ impl Qualifiers {
                     alternatives.push(std::mem::take(&mut q));
                     negate = false;
                 }
-                b'.' | b'/' | b'@' | b'*' => q.types.push(b),
+                b'.' | b'/' | b'@' | b'*' | b'F' => q.types.push((b, negate)),
                 b'-' => q.follow_links = !q.follow_links,
-                b'M' => q.mark_dirs = true,
-                b'^' if s.starts_with(b"M") => {
-                    q.mark_dirs = false;
-                    s = &s[1..];
-                }
-                b'N' => q.null = true,
-                b'F' => q.full = Some(!negate),
+                b'M' => mark_dirs = !negate,
+                b'N' => null = !negate,
                 b'e' | b'P' => {
                     let (&open, tail) = s
                         .split_first()
@@ -205,9 +203,10 @@ impl Qualifiers {
                     q.access.push((b, mask, negate));
                     s = &s[end + 1..];
                 }
-                b'D' => q.dots = true,
+                b'D' => dots = !negate,
                 b'o' if s.starts_with(b"n") || s.starts_with(b"m") => {
-                    q.by_time = s[0] == b'm';
+                    by_time = s[0] == b'm';
+                    reverse_sort = negate;
                     s = &s[1..];
                 }
                 b'L' => {
@@ -220,7 +219,7 @@ impl Qualifiers {
                         s = &s[1..];
                     }
                     let len = s.iter().take_while(|c| c.is_ascii_digit()).count();
-                    q.size = Some((
+                    q.sizes.push((
                         comparison,
                         std::str::from_utf8(&s[..len])
                             .ok()
@@ -267,10 +266,6 @@ impl Qualifiers {
         if !alternatives.is_empty() {
             alternatives.push(std::mem::take(&mut q));
             for group in &mut alternatives {
-                q.null |= group.null;
-                q.dots |= group.dots;
-                q.mark_dirs |= group.mark_dirs;
-                q.by_time |= group.by_time;
                 if group.subscript.is_some() {
                     q.subscript = group.subscript.take();
                 }
@@ -280,6 +275,11 @@ impl Qualifiers {
             }
             q.alternatives = alternatives;
         }
+        q.dots = dots;
+        q.null = null;
+        q.mark_dirs = mark_dirs;
+        q.by_time = by_time;
+        q.reverse_sort = reverse_sort;
         Ok(q)
     }
     fn accepts(&self, path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> Result<bool> {
@@ -293,13 +293,6 @@ impl Qualifiers {
         } else {
             meta
         };
-        if let Some(full) = self.full
-            && (meta.is_dir()
-                && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()))
-                != full
-        {
-            return Ok(false);
-        }
         if !self.access.is_empty() {
             let (uid, gid, mode) = super::platform::file_access(path, meta, self.follow_links)?;
             for &(kind, value, negate) in &self.access {
@@ -314,24 +307,31 @@ impl Qualifiers {
             }
         }
         Ok(self
-            .size
-            .is_none_or(|(cmp, n, negate)| (meta.len().cmp(&n) == cmp) != negate)
-            && self.types.iter().all(|b| match b {
-                b'.' => meta.is_file(),
-                b'/' => meta.is_dir(),
-                b'@' => meta.is_symlink(),
-                b'*' => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            .sizes
+            .iter()
+            .all(|&(cmp, n, negate)| (meta.len().cmp(&n) == cmp) != negate)
+            && self.types.iter().all(|&(b, negate)| {
+                (match b {
+                    b'.' => meta.is_file(),
+                    b'/' => meta.is_dir(),
+                    b'@' => meta.is_symlink(),
+                    b'F' => {
+                        meta.is_dir()
+                            && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
                     }
-                    #[cfg(windows)]
-                    {
-                        meta.is_file() && super::platform::executable(path, &_shell.environment)
+                    b'*' => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(windows)]
+                        {
+                            meta.is_file() && super::platform::executable(path, &_shell.environment)
+                        }
                     }
-                }
-                _ => false,
+                    _ => false,
+                }) != negate
             }))
     }
 }
@@ -533,15 +533,24 @@ impl Shell<'_> {
             return Ok(());
         }
         let mut source = source.as_slice();
-        let mut q = if let Some(start) = start {
+        let dots = self.options.contains("globdots");
+        let null = self.options.contains("nullglob");
+        let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
-            let q = Qualifiers::parse(&unquote(spec.strip_prefix(b"#q").unwrap_or(spec)))?;
+            let q = Qualifiers::parse(
+                &unquote(spec.strip_prefix(b"#q").unwrap_or(spec)),
+                dots,
+                null,
+            )?;
             source = &source[..start];
             q
         } else {
-            Qualifiers::default()
+            Qualifiers {
+                dots,
+                null,
+                ..Qualifiers::default()
+            }
         };
-        q.dots |= self.options.contains("globdots");
         let mut matches = match self.scan(source, &q, ext, fds) {
             Ok(matches) => matches,
             Err(ScanError::Pattern(_)) if !self.options.contains("badpattern") => {
@@ -552,16 +561,22 @@ impl Shell<'_> {
         };
         let numeric = self.options.contains("numericglobsort");
         matches.sort_by(|a, b| {
-            if q.by_time {
-                b.1.cmp(&a.1).then(a.0.cmp(&b.0))
+            let order = if q.by_time {
+                b.1.cmp(&a.1)
             } else if numeric {
                 numeric_cmp(&a.0, &b.0)
             } else {
                 a.0.cmp(&b.0)
-            }
+            };
+            let order = if q.reverse_sort {
+                order.reverse()
+            } else {
+                order
+            };
+            order.then_with(|| a.0.cmp(&b.0))
         });
         if matches.is_empty() {
-            if q.null || self.options.contains("nullglob") {
+            if q.null {
                 return Ok(());
             }
             if self.options.contains("cshnullglob") {
