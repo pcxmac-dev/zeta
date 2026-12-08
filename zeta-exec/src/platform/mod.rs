@@ -37,7 +37,7 @@ pub(crate) enum ReadEvent {
 }
 pub(crate) use os::{file_access, identity, identity_name};
 #[cfg(unix)]
-pub(crate) use unix::{release_worker_descriptors, start_monitor};
+pub(crate) use unix::{release_worker_descriptors, start_monitor, substitution_fd};
 #[cfg(windows)]
 pub(crate) use windows::pty_stdio;
 #[cfg(windows)]

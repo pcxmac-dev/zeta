@@ -3,6 +3,29 @@
 use super::*;
 use std::io::{Read, Seek};
 
+#[cfg(unix)]
+impl Runtime {
+    pub(super) fn substitution_pipe_path(
+        &mut self,
+        read: &std::fs::File,
+        fds: &Descriptors,
+    ) -> Result<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+        let file = platform::substitution_fd(read, fds)?;
+        let path = format!("/dev/fd/{}", file.as_raw_fd()).into_bytes();
+        self.substitution_pipes.push(Arc::new(file));
+        Ok(path)
+    }
+
+    pub(super) fn inherit_substitution_pipes(&self, fds: &mut Descriptors) {
+        use std::os::fd::AsRawFd;
+        for file in &self.substitution_pipes {
+            fds.entry(file.as_raw_fd())
+                .or_insert_with(|| Some(file.clone()));
+        }
+    }
+}
+
 pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
     let mut depth = 0usize;
     let mut quote = None;
@@ -502,6 +525,32 @@ impl Shell<'_> {
             .map(|r| s[r].to_vec())
             .collect()
     }
+    fn substitution_path(&mut self, kind: char, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
+        if kind == '=' {
+            let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
+            let mut output = fds.clone();
+            output.insert(1, Some(Arc::new(file)));
+            let mut child = self.subshell(false);
+            child.eval_context.push("equalsubst".into());
+            child.last = child.evaluate(code, self.name, &output, None)?;
+            child.dispatch_trap("EXIT", &output);
+            child.close_redirections()?;
+            let name = word::directory_bytes(&path);
+            self.substitution_files.push(Arc::new(path));
+            return Ok(name);
+        }
+        #[cfg(unix)]
+        if kind == '<' {
+            let (read, write) = platform::pipe()?;
+            let mut output = fds.clone();
+            output.insert(1, Some(Arc::new(write)));
+            let producer = self.spawn_worker(code, output, platform::Launch::Group)?;
+            self.substitution_child(producer);
+            return self.substitution_pipe_path(&read, fds);
+        }
+        Err(Fault::unsupported("process substitution"))
+    }
+
     fn capture(&mut self, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
         let file = Arc::new(tempfile::tempfile()?);
         let mut cloned = fds.clone();
@@ -795,7 +844,12 @@ impl Shell<'_> {
                     && mode != Mode::Pattern
                     && tail.starts_with('(')
                 {
-                    return Err(Fault::unsupported("process substitution"));
+                    let n = zeta_parse::command_sub_end(&tail[1..], self.encoding)
+                        .map_err(|e| Fault::error(e.message))?;
+                    let code = word::bytes(&tail[1..n], self.encoding);
+                    field.bytes.extend(self.substitution_path(c, &code, fds)?);
+                    i += n + 1;
+                    continue;
                 }
                 if quote.is_none()
                     && (c == '~'

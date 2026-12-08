@@ -6,6 +6,40 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn file_substitution_preserves_bytes_scope_and_command_lifetime() {
+    expect(
+        r#"value=outer
+        () { saved=$1; <$1; <$1; } =(value=inner; print $value; print; exit 9)
+        [[ ! -e $saved ]] && print "$value""#,
+        0,
+        "inner\n\ninner\n\nouter\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn substitution_pipe_paths_and_child_descriptors_refer_to_the_same_pipe() {
+    use std::os::fd::AsRawFd;
+    let mut state = new_runtime("zsh", tempdir().unwrap().path().to_owned(), &[]);
+    let mut fds = Descriptors::from([(17, None)]);
+    let (read, mut write) = platform::pipe().unwrap();
+    write.write_all(b"upstream").unwrap();
+    drop(write);
+    let path = state.substitution_pipe_path(&read, &fds).unwrap();
+    let path = std::str::from_utf8(&path).unwrap();
+    let number = path
+        .strip_prefix("/dev/fd/")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    assert!(number > 17);
+    state.inherit_substitution_pipes(&mut fds);
+    let reader = fds.get(&number).unwrap().as_ref().unwrap();
+    assert_eq!(reader.as_raw_fd(), number);
+    assert_eq!(fs::read(path).unwrap(), b"upstream");
+}
+
+#[test]
 fn always_can_clear_an_expansion_error_without_changing_its_status() {
     for (cleanup, result, output) in [
         (":", 1, "1\n"),
@@ -2789,7 +2823,10 @@ fn literal_words_and_unsupported_expansions() {
         0,
         "*\na[bc]\na\nb\n2\n",
     );
-    for raw in ["=(echo x)", "<(echo x)"] {
+    for raw in [">(echo x)"]
+        .into_iter()
+        .chain(cfg!(windows).then_some("<(echo x)"))
+    {
         let (status, out, err) = eval(&format!("! print {raw}; echo lost"));
         assert_eq!((status.last, out.as_str()), (1, ""), "{raw}");
         assert!(err.contains("not yet supported"), "{raw}: {err}");

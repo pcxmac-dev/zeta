@@ -559,6 +559,8 @@ impl Shell<'_> {
         launch: platform::Launch<'_>,
         pipeline_result: Option<&Arc<std::fs::File>>,
     ) -> Result<platform::Child> {
+        #[cfg(unix)]
+        self.inherit_substitution_pipes(&mut child_fds);
         let exe = self
             .worker
             .as_ref()

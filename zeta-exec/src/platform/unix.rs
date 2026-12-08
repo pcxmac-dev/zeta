@@ -148,6 +148,14 @@ fn duplicate(fd: i32, min: i32) -> io::Result<OwnedFd> {
     }
 }
 
+pub(crate) fn substitution_fd(file: &File, descriptors: &Descriptors) -> io::Result<File> {
+    let highest = descriptors.keys().next_back().copied().unwrap_or(2);
+    let min = highest
+        .checked_add(1)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EMFILE))?;
+    duplicate(file.as_raw_fd(), min.max(10)).map(File::from)
+}
+
 // Only the private CLI worker owns these raw, inherited descriptor numbers.
 // The table already holds independent CLOEXEC duplicates of all of them.
 pub(crate) fn release_worker_descriptors(table: &Descriptors) {

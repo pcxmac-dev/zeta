@@ -177,6 +177,9 @@ struct Runtime {
     error_handled: bool,
     jobs: jobs::Table,
     substitutions: jobs::Table,
+    substitution_files: Vec<Arc<tempfile::TempPath>>,
+    #[cfg(unix)]
+    substitution_pipes: Vec<Arc<std::fs::File>>,
     last_pid: u32,
     worker: Option<PathBuf>,
     job_warning_delay: u8,
@@ -595,6 +598,9 @@ fn runtime_from_environment(
         error_handled: false,
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
+        substitution_files: Vec::new(),
+        #[cfg(unix)]
+        substitution_pipes: Vec::new(),
         last_pid: 0,
         worker: None,
         job_warning_delay: 0,
@@ -923,7 +929,11 @@ impl<'a> Shell<'a> {
         // segments on demand; ordinary lists stay on the caller's thread.
         // A user math function also keeps its caller's expression parser on
         // the stack. Start the next segment earlier for these larger frames.
-        let segment = if self.math_calls == 0 && !self.eval_context.iter().any(|c| c == "globqual")
+        let segment = if self.math_calls == 0
+            && !self
+                .eval_context
+                .iter()
+                .any(|c| matches!(c.as_str(), "globqual" | "equalsubst"))
         {
             24
         } else {
@@ -1217,6 +1227,23 @@ impl<'a> Shell<'a> {
     }
 
     fn command(
+        &mut self,
+        cmd: &'a Command<'a>,
+        fds: Descriptors,
+        connected: Connected,
+        pipe_err: bool,
+    ) -> (i32, bool) {
+        let files = self.substitution_files.len();
+        #[cfg(unix)]
+        let pipes = self.substitution_pipes.len();
+        let result = self.command_inner(cmd, fds, connected, pipe_err);
+        self.substitution_files.truncate(files);
+        #[cfg(unix)]
+        self.substitution_pipes.truncate(pipes);
+        result
+    }
+
+    fn command_inner(
         &mut self,
         cmd: &'a Command<'a>,
         fds: Descriptors,
@@ -2244,6 +2271,7 @@ impl<'a> Shell<'a> {
             environment.replace_process = options.replace
                 && self.owns_process
                 && !self.in_pipeline
+                && self.substitution_files.is_empty()
                 && !self.persistent_relays.active();
         }
         if let Some(zero) = &options.argv0 {
@@ -2253,6 +2281,16 @@ impl<'a> Shell<'a> {
             zero.push(native);
             environment.set("ARGV0", &zero);
         }
+        #[cfg(unix)]
+        let mut inherited;
+        #[cfg(unix)]
+        let fds = if self.substitution_pipes.is_empty() {
+            fds
+        } else {
+            inherited = fds.clone();
+            self.inherit_substitution_pipes(&mut inherited);
+            &inherited
+        };
         let child =
             platform::spawn(native, &argv, &self.cwd, fds, &environment, launch).map_err(|e| {
                 let name = native.to_string_lossy();
