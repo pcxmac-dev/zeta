@@ -373,31 +373,33 @@ impl Shell<'_> {
         }
     }
 
-    pub fn store_param(&mut self, name: &str, mut param: Parameter) -> Result<()> {
+    pub(super) fn set_option_entry(&mut self, key: &[u8], value: &[u8], fds: &Descriptors) {
+        let key = String::from_utf8_lossy(key);
+        let result = match value {
+            b"on" => self.option(&key, true),
+            b"off" => self.option(&key, false),
+            _ => Err(Fault::error(format!(
+                "invalid value: {}",
+                String::from_utf8_lossy(value)
+            ))),
+        };
+        if let Err(warning) = result {
+            self.report_at(warning, fds, self.line);
+        }
+    }
+    pub fn store_param(
+        &mut self,
+        name: &str,
+        mut param: Parameter,
+        fds: &Descriptors,
+    ) -> Result<()> {
         if name == "options"
             && !param.hide_special
             && self.modules.resolve('p', name)
             && let Data::Association(map) = &param.data
         {
             for (key, value) in map {
-                let key = String::from_utf8_lossy(key);
-                let enable = match value.as_slice() {
-                    b"on" => true,
-                    b"off" => false,
-                    _ => {
-                        return Err(Fault::error(format!(
-                            "invalid value: {}",
-                            String::from_utf8_lossy(value)
-                        )));
-                    }
-                };
-                if key == "interactive" {
-                    if enable != self.options.contains("interactive") {
-                        return Err(Fault::error("can't change option: interactive"));
-                    }
-                } else {
-                    self.option(&key, enable)?;
-                }
+                self.set_option_entry(key, value, fds);
             }
             return Ok(());
         }
@@ -418,7 +420,7 @@ impl Shell<'_> {
             let joined = env::join_paths(paths?).map_err(|e| Fault::error(e.to_string()))?;
             let mut upper = self.current(storage);
             upper.data = Data::Scalar(joined.as_encoded_bytes().into());
-            return self.store_param(storage, upper);
+            return self.store_param(storage, upper, fds);
         }
         if param.unique
             && let Data::Array(vals) = &mut param.data
@@ -548,7 +550,7 @@ impl Shell<'_> {
                     .get(n)
                     .is_some_and(|p| p.reference_depth.is_some())
                 {
-                    return s.set_reference(n, data, s.current(n));
+                    return s.set_reference(n, data, s.current(n), fds);
                 }
                 s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
             });
@@ -561,6 +563,7 @@ impl Shell<'_> {
         name: &str,
         value: Data,
         mut p: Parameter,
+        fds: &Descriptors,
     ) -> Result<()> {
         let Data::Scalar(target) = &value else {
             return Err(Fault::error("invalid named reference"));
@@ -570,7 +573,7 @@ impl Shell<'_> {
         }
         p.data = value;
         let saved = self.snapshot(name);
-        self.store_param(name, p)?;
+        self.store_param(name, p, fds)?;
         if let Err(e) = self.with_reference(name, |_, _| Ok(())) {
             self.restore(HashMap::from([(name.into(), saved)]));
             return Err(e);
@@ -685,7 +688,7 @@ impl Shell<'_> {
                         } else {
                             Data::Array(values)
                         };
-                        return self.store_param(name, param);
+                        return self.store_param(name, param, fds);
                     }
                     if index.contains(',') && end >= 0 {
                         start = start.max(0);
@@ -809,7 +812,7 @@ impl Shell<'_> {
             }
             param.data = data;
         }
-        self.store_param(name, param)
+        self.store_param(name, param, fds)
     }
 
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {

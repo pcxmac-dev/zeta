@@ -1047,6 +1047,7 @@ impl Shell<'_> {
                         data,
                         ..Default::default()
                     },
+                    fds,
                 )?;
             }
             let outer = self

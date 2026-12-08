@@ -379,6 +379,7 @@ impl Shell<'_> {
                     data: Data::Association(map),
                     ..self.current(p)
                 },
+                fds,
             )?;
         }
         if flags.contains('D') {

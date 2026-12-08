@@ -325,7 +325,7 @@ pub fn execute_cli_input(
         let mut p = shell.current(key);
         p.data = Data::Scalar(value);
         shell
-            .store_param(key, p)
+            .store_param(key, p, &fds)
             .map_err(|e| io::Error::other(e.message))?;
     }
     shell.startup(&mut fds)?;

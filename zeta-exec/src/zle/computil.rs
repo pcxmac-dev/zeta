@@ -682,6 +682,7 @@ impl Shell<'_> {
                         data: Data::Association(spec.value_args),
                         ..self.current(text(p)?)
                     },
+                    fds,
                 )?;
                 Ok(0)
             }
@@ -772,6 +773,7 @@ impl Shell<'_> {
                         data: Data::Association(options),
                         ..self.current(text(opts)?)
                     },
+                    fds,
                 )?;
                 Ok(0)
             }

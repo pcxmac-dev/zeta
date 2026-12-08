@@ -158,7 +158,7 @@ fn local_stamp(start: u64, flags: &Flags) -> Option<String> {
 }
 
 impl Shell<'_> {
-    fn push_history(&mut self, args: &[Vec<u8>]) -> Result<i32> {
+    fn push_history(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         if args.len() > 3 {
             return Err(Fault::error("too many arguments"));
         }
@@ -223,6 +223,7 @@ impl Shell<'_> {
                     data: Data::Scalar(bytes),
                     ..Default::default()
                 },
+                fds,
             )?;
         }
         if let Some(path) = args.first().filter(|v| !v.is_empty()) {
@@ -232,6 +233,7 @@ impl Shell<'_> {
                     data: Data::Scalar(path.clone()),
                     ..Default::default()
                 },
+                fds,
             )?;
         } else {
             self.environment.remove("HISTFILE");
@@ -268,7 +270,7 @@ impl Shell<'_> {
         let flags = Flags::parse(name, args)?;
         self.history_settings()?;
         if flags.has(b'p') {
-            return self.push_history(flags.args);
+            return self.push_history(flags.args, fds);
         }
         if flags.has(b'P') {
             if !flags.args.is_empty() {

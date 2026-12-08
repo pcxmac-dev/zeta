@@ -31,9 +31,37 @@ fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
 #[test]
 fn option_parameter_round_trips_enabled_and_disabled_settings() {
     expect(
-        "zmodload zsh/parameter; saved=(${(kv)options}); options[nomatch]=off; options[globsubst]=on; print $options[nomatch] $options[globsubst]; options=($saved); [[ -o nomatch && ! -o globsubst ]]",
+        "zmodload zsh/parameter; saved=(${(kv)options}); options[nomatch]=off; options[globsubst]=on; [[ ! -o nomatch && -o globsubst ]] || exit 9; print $options[nomatch] $options[globsubst]; options=($saved); [[ -o nomatch && ! -o globsubst ]]",
         0,
         "off on\n",
+    );
+}
+
+#[test]
+fn invalid_option_entries_warn_and_leave_valid_updates_in_effect() {
+    let (status, out, err) = eval(
+        "options[bogus]=on; print $?
+         options[nomatch]=maybe; print $?
+         options[interactive]=on; print $?
+         options=(bad on globsubst on nomatch off); print $?
+         [[ -o globsubst && ! -o nomatch ]] || exit 8
+         unset 'options[missing]' 'options[globsubst]' 'options[interactive]'; print $?
+         [[ ! -o globsubst && ! -o interactive ]]",
+    );
+    assert_eq!((status.last, out.as_str()), (0, "0\n0\n0\n0\n0\n"));
+    let warnings: Vec<_> = err
+        .lines()
+        .map(|line| line.split_once(": ").unwrap().1)
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "no such option: bogus",
+            "invalid value: maybe",
+            "can't change option: interactive",
+            "no such option: bad",
+            "no such option: missing"
+        ]
     );
 }
 

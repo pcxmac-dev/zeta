@@ -254,7 +254,7 @@ impl<'a> Parser<'a, '_, '_> {
                     Int(_) => params::Numeric::Integer(self.output_base),
                     Float(_) => params::Numeric::Scientific(10),
                 };
-                self.shell.store_param(name, p)?;
+                self.shell.store_param(name, p, &Descriptors::new())?;
             }
             let text = match n {
                 Int(i) if matches!(self.shell.current(name).number, params::Numeric::None) => {

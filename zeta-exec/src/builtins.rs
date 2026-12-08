@@ -270,7 +270,8 @@ impl Shell<'_> {
             && let Some(index) = index
         {
             let key = self.scalar(index, fds)?;
-            return self.option(&String::from_utf8_lossy(&key), false);
+            self.set_option_entry(&key, b"off", fds);
+            return Ok(());
         }
         let mut p = self.current(name);
         if p.readonly {
@@ -296,7 +297,7 @@ impl Shell<'_> {
                 }
                 _ => {}
             }
-            self.store_param(name, p)?;
+            self.store_param(name, p, fds)?;
         } else {
             if name == "OLDPWD" {
                 self.old_cwd = None;
@@ -323,7 +324,7 @@ impl Shell<'_> {
             Initializer::Value(data) => return self.assign(name, data, append, fds),
             Initializer::Indexed(items) => items,
         };
-        self.with_reference(name, |s, n| s.initialize_indexed(n, items, append))
+        self.with_reference(name, |s, n| s.initialize_indexed(n, items, append, fds))
     }
 
     fn initialize_indexed(
@@ -331,6 +332,7 @@ impl Shell<'_> {
         name: &str,
         items: Vec<ArrayItem>,
         append: bool,
+        fds: &Descriptors,
     ) -> Result<()> {
         let mut p = self.current(name);
         if p.readonly {
@@ -389,7 +391,7 @@ impl Shell<'_> {
             }
             p.data = Data::Array(values);
         }
-        self.store_param(name, p)
+        self.store_param(name, p, fds)
     }
 
     pub(super) fn prepare(
@@ -491,7 +493,7 @@ impl Shell<'_> {
             if !declaring && !words.is_empty() || self.options.contains("allexport") {
                 let mut p = self.current(base);
                 p.exported = true;
-                self.store_param(base, p)?;
+                self.store_param(base, p, fds)?;
             }
         }
         Ok(Prepared {
@@ -733,7 +735,7 @@ impl Shell<'_> {
                     Some((Initializer::Value(v), false)) => v,
                     _ => return Err(Fault::error("invalid named reference")),
                 };
-                self.set_reference(name, data, p)?;
+                self.set_reference(name, data, p, fds)?;
                 continue;
             }
             if remove.contains('n') {
@@ -785,7 +787,7 @@ impl Shell<'_> {
             let readonly = kind == "readonly" || flags.contains('r');
             let default_numeric = !matches!(p.number, Numeric::None);
             let default = p.data.clone();
-            self.store_param(name, p)?;
+            self.store_param(name, p, fds)?;
             if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds)?;
             } else if default_numeric {
@@ -1528,6 +1530,13 @@ impl Shell<'_> {
         let name = name.to_ascii_lowercase().replace('_', "");
         let (key, invert) = option_key(&name);
         enable ^= invert;
+        if key == "interactive" {
+            return if enable == self.options.contains(key) {
+                Ok(())
+            } else {
+                Err(Fault::error(format!("can't change option: {name}")))
+            };
+        }
         if !OPTION_NAMES.contains(&key) {
             return Err(Fault::error(format!("no such option: {name}")));
         }
