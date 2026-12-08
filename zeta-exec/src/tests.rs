@@ -540,6 +540,11 @@ fn top_level_errreturn_exits_before_always_cleanup() {
 
 #[test]
 fn compound_commands_do_not_recheck_a_short_circuited_list() {
+    expect("setopt errexit; (false && true); print unreachable", 1, "");
+    let (status, out, err) =
+        eval("setopt errexit; { false && true } < /nonexistent; print unreachable");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(err.contains("/nonexistent"), "{err}");
     for option in ["errexit", "errreturn"] {
         expect(
             &format!("setopt {option}; case x in x) false && true;; esac; print after"),
@@ -551,6 +556,8 @@ fn compound_commands_do_not_recheck_a_short_circuited_list() {
             "if true; then false && true; fi",
             "case x in x) false && true;; esac",
             "for v in x; do false && true; done",
+            "i=0; while (( i++ == 0 )); do false && true; done",
+            "repeat 1 do false && true; done",
         ] {
             expect(
                 &format!(
