@@ -106,6 +106,24 @@ fn arithmetic_digit_groups_exclude_sign_radix_and_decimal_point() {
 }
 
 #[test]
+fn parameter_word_splitting_tracks_redirections_arrays_and_loop_headers() {
+    expect(
+        "s='<a> {b} (c)'; print -l -- ${(z)s}; s='x=(1) y=()'; print -l -- ${(z)s}; s='for (( a=1; a<4; a++ )); repeat 2 (x)'; print -l -- ${(z)s}",
+        0,
+        "<\na\n>\n{b}\n(\nc\n)\nx=(\n1\n)\ny=(\n)\nfor\n((\na=1;\na<4;\na++ \n))\n;\nrepeat\n2\n(\nx\n)\n",
+    );
+}
+
+#[test]
+fn parameter_word_splitting_can_keep_or_strip_comments_and_newlines() {
+    expect(
+        "s=$'one # literal\\ntwo'; print -l -- ${(Z:c:)s}; print -l -- ${(Z:Cn:)s}; s=':;(( 2 + '; print -r -l -- ${(z)s}",
+        0,
+        "one\n# literal\n;\ntwo\none\ntwo\n:\n;\n(( 2 + \n",
+    );
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

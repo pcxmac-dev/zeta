@@ -1096,6 +1096,7 @@ impl Shell<'_> {
         let mut join = None;
         let mut split = None;
         let mut getkeys = None;
+        let mut lex_flags = String::new();
         if expr.starts_with('(') {
             let mut it = expr[1..].char_indices();
             loop {
@@ -1104,7 +1105,7 @@ impl Shell<'_> {
                     expr = &expr[i + 2..];
                     break;
                 }
-                if matches!(c, 's' | 'j' | 'g') {
+                if matches!(c, 's' | 'j' | 'g' | 'Z') {
                     let (_, delim) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
                     let closing = match delim {
                         '(' => ')',
@@ -1120,6 +1121,14 @@ impl Shell<'_> {
                             break;
                         }
                         sep.push(ch);
+                    }
+                    if c == 'Z' {
+                        if !sep.bytes().all(|f| b"cCn".contains(&f)) {
+                            return Err(Fault::error("error in flags"));
+                        }
+                        lex_flags = sep;
+                        flags.push('z');
+                        continue;
                     }
                     if c == 'g' {
                         if !sep.bytes().all(|f| b"eoc".contains(&f)) {
@@ -1785,8 +1794,8 @@ impl Shell<'_> {
             let mut words = vec![];
             for value in fields {
                 let source = zeta_parse::decode_source(&value);
-                for r in zeta_parse::history_tokens(&source, false).words {
-                    words.push(value[r].to_vec());
+                for word in zeta_parse::parameter_words(&source, &lex_flags) {
+                    words.push(word::bytes(word, source.encoding()));
                 }
             }
             fields = words;

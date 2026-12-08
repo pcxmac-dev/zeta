@@ -149,6 +149,97 @@ pub fn history_tokens(source: &DecodedSource<'_>, comments: bool) -> HistoryToke
     result
 }
 
+/// Lex parameter (z)/(Z) words, preserving quoting and incomplete input.
+pub fn parameter_words<'a>(source: &'a DecodedSource<'_>, flags: &str) -> Vec<&'a str> {
+    let mut lexer = Lexer {
+        source,
+        encoding: source.encoding(),
+        pos: 0,
+        options: Options {
+            interactive: true,
+            ..Default::default()
+        },
+        depth: 0,
+        depth_limit: 16,
+        substitution,
+    };
+    let mut words = Vec::new();
+    let mut context = Command;
+    let mut after_operand = None;
+    let mut array = false;
+    let mut for_header = false;
+    loop {
+        let tail = &source[lexer.pos..];
+        let raw = tail.trim_start_matches([' ', '\t']);
+        lexer.pos += tail.len() - raw.len();
+        if raw.is_empty() {
+            break;
+        }
+        if raw.starts_with('#') && flags.contains(['c', 'C']) {
+            let end = raw.find('\n').unwrap_or(raw.len());
+            if !flags.contains('C') {
+                words.push(&raw[..end]);
+            }
+            lexer.pos += end;
+            continue;
+        }
+        let math_for = for_header && raw.starts_with("((");
+        let Ok(token) = lexer.next(if math_for { Command } else { context }) else {
+            words.push(raw);
+            break;
+        };
+        if token.kind == Kind::End {
+            break;
+        }
+        if token.kind == Kind::Arithmetic && math_for {
+            if let Ok(parts) = lexer.for_clauses(token) {
+                words.push("((");
+                for (i, part) in parts.into_iter().enumerate() {
+                    let start = part.as_ptr() as usize - source.as_ptr() as usize;
+                    words.push(source[start..start + part.len() + usize::from(i < 2)].trim_start());
+                }
+                words.push("))");
+            } else {
+                words.push(token.raw);
+            }
+        } else if token.kind == Kind::Newline {
+            if !flags.contains('n') {
+                words.push(";");
+            }
+        } else if token.raw == "(" && raw.starts_with("((") && !raw.contains(')') {
+            words.push(raw);
+            break;
+        } else {
+            words.push(token.raw);
+        }
+        for_header = context == Command && token.raw == "for";
+        if token.kind == Kind::Redirection
+            || for_header
+            || context == Command && token.raw == "repeat"
+        {
+            after_operand = Some(context);
+            context = Argument;
+        } else if let Some(previous) = after_operand.take() {
+            context = previous;
+        } else if token.kind == Kind::Array {
+            array = true;
+            context = Argument;
+        } else if token.raw == ")" {
+            context = if array { Command } else { Argument };
+            array = false;
+        } else if matches!(token.kind, Kind::Operator | Kind::Newline)
+            || context == Command
+                && (matches!(token.raw, "{" | "do" | "then" | "else" | "elif")
+                    || lexer.options.assignment(token.raw).is_some())
+        {
+            context = Command;
+        } else {
+            context = Argument;
+        }
+    }
+    words
+}
+
 /// Return the byte offset immediately after a command substitution's closing parenthesis.
 pub fn command_sub_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
     word_boundary(source, encoding, substitution)
