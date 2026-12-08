@@ -463,6 +463,11 @@ impl Shell<'_> {
     }
     fn worker_source(&self) -> Vec<u8> {
         let mut src = vec![];
+        for (name, dir) in &self.named_dirs {
+            src.extend(b"hash -d -- ");
+            literal(&mut src, &[name.as_slice(), b"=", dir.as_slice()].concat());
+            src.push(b'\n');
+        }
         for entry in self.history.entries() {
             src.extend(b"print -rs -- ");
             literal(&mut src, &entry.command);

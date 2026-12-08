@@ -251,10 +251,7 @@ impl Field {
                         b"" => sh.get("HOME"),
                         b"+" => sh.get("PWD"),
                         b"-" => sh.get("OLDPWD"),
-                        _ => sh
-                            .get(&String::from_utf8_lossy(name))
-                            .filter(|v| v.clone().scalar().starts_with(b"/"))
-                            .or_else(|| platform::user_home(name).map(Data::Scalar)),
+                        _ => sh.named_directory(name).map(Data::Scalar),
                     };
                     let Some(home) = home else {
                         if !sh.options.contains("nomatch") {

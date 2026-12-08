@@ -146,6 +146,7 @@ struct Definition {
 #[derive(Clone)]
 struct Runtime {
     automatic_fpath: Arc<HashSet<PathBuf>>,
+    named_dirs: BTreeMap<Vec<u8>, Vec<u8>>,
     ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
@@ -425,6 +426,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
     }
     Runtime {
         automatic_fpath: Arc::new(automatic_fpath),
+        named_dirs: BTreeMap::new(),
         ptys: Default::default(),
         pipeline_result: None,
         coprocess: None,

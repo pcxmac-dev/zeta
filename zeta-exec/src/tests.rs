@@ -32,6 +32,15 @@ pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, S
     (status, read(1), read(2))
 }
 #[test]
+fn named_directory_table_lists_matches_and_expands_tildes() {
+    expect(
+        "hash -d second=/two-words first=/one; hash -dm 's*'; print ~first/sub; unhash -d first; hash -dL; hash -rd; hash -d",
+        0,
+        "second=/two-words\n/one/sub\nhash -d second=/two-words\n",
+    );
+}
+
+#[test]
 fn dot_searches_path_and_source_prefers_the_working_directory() {
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("lib")).unwrap();

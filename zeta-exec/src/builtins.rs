@@ -56,6 +56,8 @@ pub(super) const BUILTINS: &[&str] = &[
     "emulate",
     "alias",
     "unalias",
+    "hash",
+    "unhash",
 ];
 enum Initializer {
     Value(Data),
@@ -752,6 +754,7 @@ impl Shell<'_> {
             "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
             "enable" => Err(Fault::error("unsupported arguments")),
             "alias" | "unalias" => self.alias_command(name, args, fds),
+            "hash" | "unhash" => self.directory_hash(name, args, fds),
             "getopts" => self.getopts(args, fds),
             "continue" | "break" => {
                 let n = match args {
@@ -1049,6 +1052,112 @@ impl Shell<'_> {
             }
         }
         Ok(status)
+    }
+    fn directory_hash(
+        &mut self,
+        cmd: &str,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let remove = cmd == "unhash";
+        let mut flags = Vec::new();
+        while let Some((flag, rest)) = args.split_first() {
+            let Some(option) = flag.strip_prefix(b"-") else {
+                break;
+            };
+            args = rest;
+            if option == b"-" {
+                break;
+            }
+            let allowed: &[u8] = if remove { b"dm" } else { b"dLrmv" };
+            if !option.iter().all(|b| allowed.contains(b)) {
+                return Err(Fault::error("bad hash option"));
+            }
+            flags.extend_from_slice(option);
+        }
+        if !flags.contains(&b'd') {
+            return Err(Fault::unsupported("command hash table"));
+        }
+        if flags.contains(&b'r') {
+            if !args.is_empty() {
+                return Err(Fault::error("too many arguments"));
+            }
+            self.named_dirs.clear();
+            return Ok(0);
+        }
+        let listing = flags.contains(&b'L');
+        let show = |name: &[u8], value: &[u8]| -> Result<()> {
+            let mut out = platform::file(fds, 1)?;
+            if listing {
+                out.write_all(b"hash -d ")?;
+            }
+            out.write_all(&expansion::quote_bytes(name))?;
+            out.write_all(b"=")?;
+            out.write_all(&expansion::quote_bytes(value))?;
+            writeln!(out)?;
+            Ok(())
+        };
+        if args.is_empty() {
+            if remove {
+                return Err(Fault::error("not enough arguments"));
+            }
+            for (name, value) in &self.named_dirs {
+                show(name, value)?;
+            }
+        }
+        let mut status = 0;
+        for arg in args {
+            if flags.contains(&b'm') {
+                let pat = self.compile_pattern(arg)?;
+                if remove {
+                    let before = self.named_dirs.len();
+                    self.named_dirs.retain(|k, _| !pat.matches(k));
+                    status |= i32::from(self.named_dirs.len() == before);
+                } else {
+                    for (name, value) in &self.named_dirs {
+                        if pat.matches(name) {
+                            show(name, value)?;
+                        }
+                    }
+                }
+            } else if remove {
+                status |= i32::from(self.named_dirs.remove(arg).is_none());
+            } else {
+                let name = if let Some(at) = arg.iter().position(|&b| b == b'=') {
+                    let name = &arg[..at];
+                    if name.is_empty()
+                        || !name
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b) || *b >= 128)
+                    {
+                        return Err(Fault::error("invalid character in directory name"));
+                    }
+                    self.named_dirs.insert(name.into(), arg[at + 1..].into());
+                    name
+                } else {
+                    arg.as_slice()
+                };
+                let value = self.named_directory(name).ok_or_else(|| {
+                    Fault::error(format!(
+                        "no such directory name: {}",
+                        String::from_utf8_lossy(name)
+                    ))
+                })?;
+                if flags.contains(&b'v') {
+                    show(name, &value)?;
+                }
+                self.named_dirs.entry(name.into()).or_insert(value);
+            }
+        }
+        Ok(status)
+    }
+    pub(super) fn named_directory(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        self.named_dirs.get(name).cloned().or_else(|| {
+            match self.get(&String::from_utf8_lossy(name)) {
+                Some(Data::Scalar(path)) if path.starts_with(b"/") => Some(path),
+                _ => platform::user_home(name),
+            }
+        })
     }
     fn getopts(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut posix = self.options.contains("posixbuiltins");
