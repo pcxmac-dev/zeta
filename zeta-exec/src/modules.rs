@@ -97,16 +97,25 @@ impl Modules {
         let f = format!("{kind}:{name}");
         self.loaded.values().any(|s| s.contains(&f))
             || self.autoload.get(&f).is_some_and(|m| {
-                !self.loaded.contains_key(m) && !self.shadowed_autoloads.contains(&f)
+                (!self.loaded.contains_key(m) || m == "zsh/parameter")
+                    && !self.shadowed_autoloads.contains(&f)
             })
     }
     pub fn resolve(&mut self, kind: char, name: &str) -> bool {
         let f = format!("{kind}:{name}");
         if let Some(m) = self.autoload.get(&f).cloned()
-            && !self.loaded.contains_key(&m)
             && !self.shadowed_autoloads.contains(&f)
         {
-            self.load(&m, true);
+            if !self.loaded.contains_key(&m) {
+                self.load(&m, true);
+            } else if m == "zsh/parameter" && !self.loaded[&m].contains(&f) {
+                // parameter.mdd registers autoload stubs at startup. Loading
+                // the module without features leaves those stubs available.
+                Arc::make_mut(&mut self.loaded)
+                    .get_mut(&m)
+                    .unwrap()
+                    .insert(f.clone());
+            }
         }
         self.loaded.values().any(|s| s.contains(&f))
     }
@@ -267,7 +276,7 @@ impl Shell<'_> {
                     }
                 }
             } else {
-                self.modules.load(module, wanted.is_empty());
+                self.modules.load(module, false);
                 let mut status = 0;
                 for w in wanted {
                     let f = w.trim_start_matches(['+', '-']);
@@ -280,8 +289,14 @@ impl Shell<'_> {
                         .unwrap();
                     if w.starts_with('-') {
                         set.remove(f);
+                        if module == "zsh/parameter" {
+                            Arc::make_mut(&mut self.modules.shadowed_autoloads).insert(f.into());
+                        }
                     } else {
                         set.insert(f.into());
+                        if module == "zsh/parameter" {
+                            Arc::make_mut(&mut self.modules.shadowed_autoloads).remove(f);
+                        }
                     }
                 }
                 return Ok(status);

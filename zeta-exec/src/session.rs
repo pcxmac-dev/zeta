@@ -95,6 +95,7 @@ impl Interactive {
     pub fn start_script(rcs: bool) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
         s.shell.options.remove("interactive");
+        s.shell.options.remove("hashdirs");
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         if !rcs {
@@ -241,6 +242,7 @@ impl Interactive {
             state: new_runtime("zsh", cwd, &[]),
         };
         shell.options.insert("interactive".into());
+        shell.options.insert("hashdirs".into());
         if ignore_space {
             shell.options.insert("histignorespace".into());
         }

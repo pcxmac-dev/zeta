@@ -406,6 +406,7 @@ pub fn execute_cli_input(
     }
     if interactive {
         shell.options.insert("interactive".into());
+        shell.options.insert("hashdirs".into());
     }
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
@@ -490,7 +491,15 @@ fn runtime_from_environment(
             .get("USERPROFILE")
             .map(std::ffi::OsStr::to_owned)
     {
-        environment.set("HOME", &home);
+        environment.set("HOME", home.to_string_lossy().replace('\\', "/").as_ref());
+    }
+    #[cfg(windows)]
+    if let Some(user) = environment.get("USERNAME").map(std::ffi::OsStr::to_owned) {
+        for key in ["USER", "LOGNAME"] {
+            if environment.get(key).is_none() {
+                environment.set(key, &user);
+            }
+        }
     }
     environment.set("PWD", cwd.as_os_str());
     let mut variables = BTreeMap::new();
@@ -655,7 +664,7 @@ fn runtime_from_environment(
         options: builtins::OPTION_NAMES
             .iter()
             .copied()
-            .filter(|key| builtins::option_default(key, "zsh"))
+            .filter(|key| *key != "hashdirs" && builtins::option_default(key, "zsh"))
             .map(str::to_owned)
             .collect(),
         seconds: std::time::Instant::now(),

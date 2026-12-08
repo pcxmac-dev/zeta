@@ -1894,7 +1894,11 @@ impl Shell<'_> {
                 }
                 out.write_all(&expansion::quote_bytes(&n))?;
                 out.write_all(b"=")?;
-                out.write_all(&expansion::quote_bytes(v))?;
+                out.write_all(&expansion::display_quoted(
+                    v,
+                    self.options.contains("extendedglob"),
+                    self.options.contains("rcquotes"),
+                ))?;
                 writeln!(out)?;
             } else {
                 status = 1;

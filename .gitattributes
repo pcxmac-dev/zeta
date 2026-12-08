@@ -1,2 +1,3 @@
 xtask/tests/cases/*.txt text eol=lf
 tools/zsh-functions.list text eol=lf
+tools/install-zsh-functions.sh text eol=lf

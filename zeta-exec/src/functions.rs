@@ -712,7 +712,8 @@ impl Shell<'_> {
         });
         self.install_emulation(&spec);
         if local {
-            self.options.insert("localoptions".into());
+            self.options
+                .extend(["localoptions", "localpatterns", "localtraps"].map(str::to_owned));
         }
         if let (Some(code), Some((options, mode, sticky))) = (command, saved) {
             self.sticky = Some(spec);

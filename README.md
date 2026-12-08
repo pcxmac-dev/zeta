@@ -30,9 +30,9 @@ On Windows, `zpty -d` waits up to two seconds for graceful shutdown. A timeout l
 
 Source the plugin's original entry point from your `.zshrc`. Scripts see `ZSH_NAME=zsh`, the fork's `ZSH_VERSION` and `ZSH_PATCHLEVEL`, and zeta's own `ZETA_VERSION`.
 
-At startup, an inherited `FPATH` takes precedence, including an explicitly empty value. Otherwise `ZETA_FPATH` can supply the initial directory list. Use semicolons on Windows and colons on Unix. Both settings feed the normal tied `FPATH` scalar and `fpath` array, so a plugin can append its own completion directory.
+At startup, an inherited `FPATH` takes precedence, including an explicitly empty value. A lowercase `fpath` also supplies the initial list. `ZETA_FPATH` is the fallback override. Use semicolons on Windows and colons on Unix. Both settings feed the normal tied `FPATH` scalar and `fpath` array, so a plugin can append its own completion directory.
 
-With neither variable set, zeta looks beside a `zsh` executable on `PATH` for the prefix's installed `share/zsh` library. It supports flat and grouped function directories. Set `ZETA_ZSH_TEST_DIR` to the fork's Test directory to opt into checkout discovery. The directories and opened function files must have trusted owners and be protected against changes by other accounts. Windows ancestors can allow creation of sibling entries if the entries on the path are protected against replacement.
+With no override, zeta first looks in its own prefix for the [packaged Xiu functions](docs/T77.md#xiu-function-data) under `share/zeta`, then beside a `zsh` executable on `PATH` for `share/zsh`. It supports flat and grouped function directories. Set `ZETA_ZSH_TEST_DIR` to the fork's Test directory to opt into checkout discovery. The directories and opened function files must have trusted owners and be protected against changes by other accounts. Windows ancestors can allow creation of sibling entries if the entries on the path are protected against replacement.
 
 Automatic discovery skips symlinked layouts, including linked Homebrew `site-functions` and NixOS profiles. To use a directory you trust, add it with `fpath=(/path/to/site-functions $fpath)` in `.zshrc`, or set `FPATH` before starting zeta.
 

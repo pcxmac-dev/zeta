@@ -148,16 +148,18 @@ fn installed(share: &Path) -> Vec<PathBuf> {
     vec![]
 }
 
+fn packaged_share(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.parent()?.join("share/zeta"))
+}
+
 fn discover() -> OsString {
     if let Ok(exe) = env::current_exe()
-        && let Some(prefix) = exe.parent().and_then(Path::parent)
+        && let Some(share) = packaged_share(&exe)
+        && trusted_ancestors(&share)
     {
-        let share = prefix.join("share/zeta");
-        if trusted_ancestors(&share) {
-            let paths = installed(&share);
-            if !paths.is_empty() {
-                return join(&paths);
-            }
+        let paths = installed(&share);
+        if !paths.is_empty() {
+            return join(&paths);
         }
     }
     for bin in env::var_os("PATH").iter().flat_map(env::split_paths) {
@@ -228,7 +230,12 @@ mod tests {
     #[test]
     fn installed_split_or_flat_library_with_site_precedence() {
         let tmp = tempfile::tempdir().unwrap();
-        let share = tmp.path().join("share");
+        let share = tmp.path().join("share/zeta");
+        fs::create_dir(share.parent().unwrap()).unwrap();
+        assert_eq!(
+            packaged_share(&tmp.path().join("bin/zeta")).as_ref(),
+            Some(&share)
+        );
         #[cfg(windows)]
         crate::platform::fixture_directory(&share, "FR");
         #[cfg(unix)]

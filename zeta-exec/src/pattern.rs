@@ -302,7 +302,10 @@ impl Parser<'_> {
         let negated = self.eat('^') || self.eat('!');
         let mut members = vec![];
         loop {
-            if !members.is_empty() && self.eat(']') {
+            if self.peek() == Some(']')
+                && (!members.is_empty() || !self.chars[self.at + 1..].contains(&']'))
+                && self.eat(']')
+            {
                 break;
             }
             if self.chars[self.at..].starts_with(&['[', ':'])

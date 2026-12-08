@@ -6,6 +6,56 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn rc_path_uniqueness_and_alias_printing() {
+    expect(
+        "typeset -U path fpath; path=(a a b); fpath=(c c d); print $path / $fpath; alias ll='ls -lh'; alias ll",
+        0,
+        "a b / c d\nll='ls -lh'\n",
+    );
+    assert!(
+        eval("print -r -- a=[]")
+            .2
+            .contains("no matches found: a=[]")
+    );
+}
+#[cfg(windows)]
+#[test]
+fn windows_profile_and_login_names_supply_shell_defaults() {
+    let mut env = platform::Environment::inherited();
+    for key in ["HOME", "USER", "LOGNAME"] {
+        env.remove(key);
+    }
+    env.set("USERPROFILE", r"D:\profiles\test".as_ref());
+    env.set("USERNAME", "test".as_ref());
+    let shell = runtime_from_environment("zsh", std::env::current_dir().unwrap(), &[], env);
+    let (_, out, err) = eval_in("print -r -- $HOME $USER $LOGNAME", shell);
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("D:/profiles/test test test\n", "")
+    );
+}
+
+#[test]
+fn inherited_function_path_uses_the_native_separator() {
+    let mut env = platform::Environment::inherited();
+    env.remove("FPATH");
+    let dirs = std::env::join_paths(["site", "functions"]).unwrap();
+    env.set("fpath", &dirs);
+    let shell = runtime_from_environment("zsh", std::env::current_dir().unwrap(), &[], env);
+    let (_, out, err) = eval_in("print -l -- \"${fpath[@]}\"", shell);
+    assert_eq!((out.as_str(), err.as_str()), ("site\nfunctions\n", ""));
+}
+
+#[test]
+fn emulate_local_keeps_debug_traps_inside_the_call() {
+    expect(
+        "f() { emulate -L zsh; [[ -o localtraps && -o localpatterns ]] && print local; trap 'print leak' ZERR; }; f; false; :",
+        0,
+        "local\n",
+    );
+}
+
+#[test]
 fn plugin_expansions_preserve_fields_positions_and_empty_arguments() {
     expect(
         r#"f() { print "$#/$*"; }; E=; f $=E x; unset E; f $=E x; E='p q'; f $=E x
@@ -95,6 +145,11 @@ fn named_widget_queries_stop_at_the_first_missing_widget() {
 
 #[test]
 fn parameter_module_with_no_feature_operands_exposes_live_tables() {
+    expect(
+        "zmodload -F zsh/datetime; zmodload -Fe zsh/datetime -p:EPOCHSECONDS; print $?; zmodload -F zsh/parameter -p:commands; print ${+commands}; zmodload -F zsh/parameter +p:commands; print ${+commands}",
+        0,
+        "0\n0\n1\n",
+    );
     expect(
         "alias ll=list; f() { :; }; zmodload -F zsh/parameter; print ${+commands} ${+functions[f]} ${+aliases[ll]} ${+options[beep]} ${+parameters[PATH]}",
         0,

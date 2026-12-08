@@ -538,6 +538,21 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        if matches!(name, "PATH" | "FPATH")
+            && param.unique
+            && let Data::Scalar(value) = &mut param.data
+        {
+            let paths = env::split_paths(word::native(value)?);
+            let mut seen = HashSet::new();
+            let unique = paths.filter(|p| seen.insert(p.as_os_str().to_owned()));
+            *value = env::join_paths(unique)
+                .map_err(|e| Fault::error(e.to_string()))?
+                .as_encoded_bytes()
+                .into();
+        }
+        if name == "PATH" {
+            self.command_cache = Default::default();
+        }
         if name == "argv" {
             self.positional = param.data.fields();
             return Ok(());
@@ -554,6 +569,7 @@ impl Shell<'_> {
             let paths: Result<Vec<_>> = components.iter().map(|s| word::native(s)).collect();
             let joined = env::join_paths(paths?).map_err(|e| Fault::error(e.to_string()))?;
             let mut upper = self.current(storage);
+            upper.unique = param.unique;
             upper.data = Data::Scalar(joined.as_encoded_bytes().into());
             return self.store_param(storage, upper, fds);
         }

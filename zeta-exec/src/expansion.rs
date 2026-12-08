@@ -627,7 +627,7 @@ fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
 
 // quotedzputs quotes all nonempty runs between apostrophes once the
 // word needs quoting. RC_QUOTES instead quotes the word in one piece.
-fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Vec<u8> {
+pub(super) fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Vec<u8> {
     if word.is_empty() {
         return b"''".to_vec();
     }
