@@ -2349,7 +2349,8 @@ impl Shell<'_> {
     fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut timeout = None;
         let mut from_stack = false;
-        let (mut fd, mut delim, mut count) = (0, b'\n', None);
+        let (mut fd, mut delim, mut count) = (0, &b"\n"[..], None);
+        let multibyte = self.options.contains("multibyte");
         let (mut raw, mut array, mut echo, mut assign, mut query) =
             (false, false, false, true, false);
         while let Some((arg, tail)) = args.split_first() {
@@ -2417,7 +2418,18 @@ impl Shell<'_> {
                             v
                         };
                         match f {
-                            b'd' => delim = val.first().copied().unwrap_or(0),
+                            b'd' => {
+                                let first = val
+                                    .utf8_chunks()
+                                    .next()
+                                    .and_then(|chunk| chunk.valid().chars().next());
+                                let size = if multibyte {
+                                    first.map_or(1, char::len_utf8)
+                                } else {
+                                    1
+                                };
+                                delim = val.get(..size).unwrap_or(b"\0");
+                            }
                             b'u' => {
                                 fd = String::from_utf8_lossy(val)
                                     .parse()
@@ -2466,7 +2478,9 @@ impl Shell<'_> {
             input.is_none()
         };
         let mut escaped = false;
-        while count.is_none_or(|n| bytes.len() < n) {
+        let mut chars = 0;
+        let mut char_start = 0;
+        while count.is_none_or(|n| chars < n) {
             let mut b = [0];
             if let Some(input) = input
                 && (self.host.is_some() || timeout.is_some())
@@ -2503,9 +2517,18 @@ impl Shell<'_> {
                 Err(e) => return Err(e.into()),
             }
             let c = b[0];
-            if !from_stack && count.is_none() && !escaped && c == delim {
+            let prefix = &delim[..delim.len() - 1];
+            if !from_stack
+                && count.is_none()
+                && !escaped
+                && delim.last() == Some(&c)
+                && bytes.ends_with(prefix)
+                && !protected[protected.len() - prefix.len()..].contains(&true)
+            {
+                bytes.truncate(bytes.len() - prefix.len());
+                protected.truncate(bytes.len());
                 #[cfg(windows)]
-                if delim == b'\n' && bytes.last() == Some(&b'\r') {
+                if delim == b"\n" && bytes.last() == Some(&b'\r') {
                     bytes.pop();
                     protected.pop();
                 }
@@ -2518,6 +2541,19 @@ impl Shell<'_> {
             if !escaped || c != b'\n' {
                 bytes.push(c);
                 protected.push(escaped);
+                if count.is_some() {
+                    if !multibyte {
+                        chars += 1;
+                    } else {
+                        match std::str::from_utf8(&bytes[char_start..]) {
+                            Err(e) if e.error_len().is_none() => {}
+                            _ => {
+                                chars += 1;
+                                char_start = bytes.len();
+                            }
+                        }
+                    }
+                }
             }
             escaped = false;
         }

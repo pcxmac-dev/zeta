@@ -104,11 +104,11 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
             opts.write = true;
             opts.create = true;
         }
-        "&>>" | ">>" => {
+        "&>>" | ">>&" | ">>" => {
             opts.append = true;
             opts.create = shell.options.contains("clobber");
         }
-        ">>|" | ">>!" => {
+        ">>|" | ">>!" | ">>&|" | ">>&!" | "&>>|" | "&>>!" => {
             opts.append = true;
             opts.create = true;
         }
@@ -190,7 +190,9 @@ impl Redirections {
                 None => i32::from(!input),
             };
             self.changed.insert(fd);
-            let mut both = matches!(redir.operator, "&>" | "&>>");
+            let mut both = redir.operator.starts_with("&>")
+                || redir.operator.starts_with(">>&")
+                || matches!(redir.operator, ">&|" | ">&!");
             let file = if redir.operator == "<"
                 && let Some(code) = redir
                     .target

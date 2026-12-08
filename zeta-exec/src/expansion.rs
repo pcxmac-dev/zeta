@@ -2079,9 +2079,16 @@ fn unquote(s: &[u8]) -> Vec<u8> {
 }
 
 pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {
-    let sep =
-        |i: usize| i < s.len() && !escaped.get(i).copied().unwrap_or(false) && ifs.contains(&s[i]);
-    let white = |i| sep(i) && matches!(s[i], b' ' | b'\t' | b'\n');
+    let delimiters = params::characters(ifs);
+    let sep = |i: usize| {
+        delimiters
+            .iter()
+            .find(|d| {
+                s[i..].starts_with(d) && !(i..i + d.len()).any(|j| escaped.get(j) == Some(&true))
+            })
+            .map_or(0, Vec::len)
+    };
+    let white = |i| i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n') && sep(i) == 1;
     let mut fields = vec![];
     let mut i = 0;
     while white(i) {
@@ -2089,15 +2096,16 @@ pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Ran
     }
     while i < s.len() {
         let start = i;
-        while i < s.len() && !sep(i) {
+        while i < s.len() && sep(i) == 0 {
             i += 1;
         }
         fields.push(start..i);
         while white(i) {
             i += 1;
         }
-        if sep(i) {
-            i += 1;
+        let width = sep(i);
+        if width != 0 {
+            i += width;
             while white(i) {
                 i += 1;
             }

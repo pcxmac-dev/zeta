@@ -616,6 +616,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "exec",
             "appendhistory",
             "multios",
+            "multibyte",
             "clobber",
             "glob",
             "nomatch",

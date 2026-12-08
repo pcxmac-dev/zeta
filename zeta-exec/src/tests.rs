@@ -199,6 +199,42 @@ fn declaring_a_missing_referent_creates_it_in_the_current_frame() {
 }
 
 #[test]
+fn multibyte_read_consumes_exact_delimiters_and_character_counts() {
+    expect(
+        "{ read -d £ one; read -d £ two; read -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
+        0,
+        "¤alpha\nβ\n«»\ntail\na\né\nc\n",
+    );
+}
+
+#[test]
+fn both_output_streams_follow_forced_and_append_redirections() {
+    let dir = tempdir().unwrap();
+    for op in [
+        ">&|", ">&!", "&>|", "&>!", ">>&", "&>>", ">>&|", ">>&!", "&>>|", "&>>!",
+    ] {
+        fs::write(dir.path().join("log"), "old\n").unwrap();
+        let (status, out, err) =
+            eval_at(&format!("(print one; print -u2 two) {op}log"), dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "", ""),
+            "{op}"
+        );
+        let expected = if op.contains(">>") {
+            "old\none\ntwo\n"
+        } else {
+            "one\ntwo\n"
+        };
+        assert_eq!(
+            fs::read_to_string(dir.path().join("log")).unwrap(),
+            expected,
+            "{op}"
+        );
+    }
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",
