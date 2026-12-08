@@ -113,8 +113,11 @@ impl Shell<'_> {
         if !self.options.contains("promptpercent") {
             return text;
         }
+        self.expand_prompt_percent(&text)
+    }
+    pub(super) fn expand_prompt_percent(&mut self, text: &str) -> String {
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-        self.with_prompt(false, columns, |prompt| prompt.expand(&text))
+        self.with_prompt(false, columns, |prompt| prompt.expand(text))
     }
     fn with_prompt<T>(
         &mut self,
@@ -148,6 +151,7 @@ impl Shell<'_> {
             cwd: &String::from_utf8_lossy(&cwd),
             named: named.map(|(name, path)| (name.as_slice(), path.len())),
             script: self.name,
+            source: &self.file_location(self.line).0,
             context: &self.prompt_context,
             line: self.line,
             event: self.history.number,

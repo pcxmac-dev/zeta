@@ -590,6 +590,7 @@ impl Shell<'_> {
                     "alwayslastprompt",
                     "automenu",
                     "autolist",
+                    "multibyte",
                 ]
                 .into_iter()
                 .map(str::to_owned),

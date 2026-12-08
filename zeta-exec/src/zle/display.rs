@@ -10,6 +10,7 @@ pub(super) struct Prompt<'a> {
     pub cwd: &'a str,
     pub named: Option<(&'a [u8], usize)>,
     pub script: &'a str,
+    pub source: &'a str,
     pub context: &'a [&'static str],
     pub line: usize,
     pub event: usize,
@@ -78,6 +79,7 @@ impl Prompt<'_> {
                         .join(" "),
                 ),
                 Some('N') => s.push_str(self.script),
+                Some('x') => s.push_str(self.source),
                 Some('i') => {
                     let _ = write!(s, "{}", self.line);
                 }

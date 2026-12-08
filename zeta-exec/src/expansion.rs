@@ -1167,7 +1167,7 @@ impl Shell<'_> {
                 } else if matches!(c, 'C' | 'U' | 'L') {
                     flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
                     flags.push(c);
-                } else if "Akv@qQPoit%OnMSNzVu~paebwW".contains(c)
+                } else if "Akv@qQXPoit%OnMSNzVu~paebcwW".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1724,6 +1724,8 @@ impl Shell<'_> {
                     .iter()
                     .map(|v| word_count(v, split.as_deref(), &ifs, flag == 'W'))
                     .sum()
+            } else if flags.contains('c') {
+                params::characters(&data.scalar()).len()
             } else {
                 data.length()
             };
@@ -1862,11 +1864,13 @@ impl Shell<'_> {
                     .collect();
             }
             if flags.contains('%') {
-                let s = String::from_utf8_lossy(field);
-                *field = s
-                    .replace("%N", self.name)
-                    .replace("%x", &self.file_location(self.line).0)
-                    .into_bytes();
+                let text = String::from_utf8_lossy(field);
+                *field = if flags.matches('%').count() > 1 {
+                    self.expand_prompt(text.into_owned(), fds)
+                } else {
+                    self.expand_prompt_percent(&text)
+                }
+                .into_bytes();
             }
             if flags.contains('C') {
                 let mut out = Vec::new();
@@ -1904,7 +1908,7 @@ impl Shell<'_> {
                 *field = String::from_utf8_lossy(field).to_lowercase().into_bytes();
             }
             if flags.contains('Q') {
-                *field = unquote(field);
+                *field = unquote(field, flags.contains('X'))?;
             }
             if flags.contains('V') {
                 let mut visible = vec![];
@@ -2038,7 +2042,7 @@ fn word_count(value: &[u8], separator: Option<&[u8]>, ifs: &[u8], count_empty: b
     count + usize::from(after_nonwhite)
 }
 
-fn unquote(s: &[u8]) -> Vec<u8> {
+fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
     let mut out = vec![];
     let mut quote = None;
     let mut i = 0;
@@ -2054,6 +2058,9 @@ fn unquote(s: &[u8]) -> Vec<u8> {
                     i += 1;
                 }
                 i += 1;
+            }
+            if strict && i == s.len() {
+                return Err(Fault::error("unmatched '"));
             }
             let source = zeta_lex::decode_source(&s[start..i]);
             out.extend(zeta_lex::heredoc::dollar_quoted_bytes(
@@ -2075,7 +2082,10 @@ fn unquote(s: &[u8]) -> Vec<u8> {
             out.push(c);
         }
     }
-    out
+    if strict && let Some(q) = quote {
+        return Err(Fault::error(format!("unmatched {}", char::from(q))));
+    }
+    Ok(out)
 }
 
 pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {

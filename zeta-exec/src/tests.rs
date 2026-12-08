@@ -201,7 +201,7 @@ fn declaring_a_missing_referent_creates_it_in_the_current_frame() {
 #[test]
 fn multibyte_read_consumes_exact_delimiters_and_character_counts() {
     expect(
-        "{ read -d £ one; read -d £ two; read -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
+        "unsetopt multibyte; emulate -R zsh; { read -d £ one; read -d £ two; read -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
         0,
         "¤alpha\nβ\n«»\ntail\na\né\nc\n",
     );
@@ -264,6 +264,27 @@ fn arithmetic_reserves_inf_but_allows_a_variable_named_infinity() {
     expect("Infinity=5; print $(( Infinity )) $(( iNF ))", 0, "5 Inf\n");
     let (status, _, err) = eval("print $(( Inf[0] ))");
     assert_eq!((status.last, err.as_str()), (1, "zsh:1: bad base syntax\n"));
+}
+
+#[test]
+fn parameter_prompt_flags_select_substitution_and_percent_expansion() {
+    expect(
+        "psvar=(pet); who=cat; s='%1v $who'; setopt promptsubst; print -r -- ${(%)s} ${(%%)s}; unsetopt promptpercent; print -r -- ${(%)s} ${(%%)s}; f() { local v='%N %x'; print ${(%)v}; }; f",
+        0,
+        "pet $who pet cat\npet $who %1v cat\nf zsh\n",
+    );
+}
+
+#[test]
+fn strict_unquoting_reports_missing_quotes_and_c_counts_joined_characters() {
+    expect("a=(é 'two words'); print ${(c)#a}", 0, "11\n");
+    for (value, quote) in [(r#"word\""#, '"'), (r"word\'", '\''), (r"word\$\'", '\'')] {
+        let (status, out, err) = eval(&format!("a={value}; print ${{(QX)a}}; print lost"));
+        assert_eq!(
+            (status.last, out, err),
+            (1, String::new(), format!("zsh:1: unmatched {quote}\n"))
+        );
+    }
 }
 
 #[test]
