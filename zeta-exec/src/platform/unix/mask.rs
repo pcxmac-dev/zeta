@@ -357,6 +357,7 @@ mod tests {
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         let opts = FileOpen {
             read: true,
+            write: true,
             ..Default::default()
         };
         assert!(File::open(&path).is_ok());
