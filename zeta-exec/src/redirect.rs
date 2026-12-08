@@ -170,9 +170,7 @@ impl Redirections {
                                 "can't clobber parameter {key} containing file descriptor {n}"
                             )));
                         }
-                        let fd = (10..)
-                            .find(|i| self.fds.get(i).is_none_or(Option::is_none))
-                            .unwrap();
+                        let fd = shell.unused_descriptor(&self.fds)?;
                         shell.assign(
                             key,
                             super::Data::Scalar(fd.to_string().into_bytes()),

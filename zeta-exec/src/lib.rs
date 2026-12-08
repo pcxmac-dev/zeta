@@ -962,6 +962,21 @@ impl<'a> Shell<'a> {
         status
     }
 
+    fn unused_descriptor(&self, fds: &Descriptors) -> Result<i32> {
+        (10..i32::MAX)
+            .find(|fd| {
+                #[cfg(unix)]
+                if self.substitution_pipes.iter().any(|pipe| {
+                    use std::os::fd::AsRawFd;
+                    pipe.as_raw_fd() == *fd
+                }) {
+                    return false;
+                }
+                fds.get(fd).is_none_or(Option::is_none)
+            })
+            .ok_or_else(|| Fault::error("no available descriptor"))
+    }
+
     fn persist_descriptor(&mut self, fd: i32, file: Option<Arc<std::fs::File>>) {
         self.fd_revision += 1;
         let revision = self.fd_revision;
@@ -2306,7 +2321,7 @@ impl<'a> Shell<'a> {
             fds
         } else {
             inherited = fds.clone();
-            self.inherit_substitution_pipes(&mut inherited);
+            self.inherit_substitution_pipes(&mut inherited)?;
             &inherited
         };
         let child =

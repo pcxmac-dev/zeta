@@ -55,10 +55,14 @@ fn substitution_pipe_paths_and_child_descriptors_refer_to_the_same_pipe() {
         .parse::<i32>()
         .unwrap();
     assert!(number > 17);
-    state.inherit_substitution_pipes(&mut fds);
+    state.inherit_substitution_pipes(&mut fds).unwrap();
     let reader = fds.get(&number).unwrap().as_ref().unwrap();
     assert_eq!(reader.as_raw_fd(), number);
     assert_eq!(fs::read(path).unwrap(), b"upstream");
+    for collision in [None, Some(Arc::new(tempfile().unwrap()))] {
+        fds.insert(number, collision);
+        assert!(state.inherit_substitution_pipes(&mut fds).is_err());
+    }
 }
 
 #[test]

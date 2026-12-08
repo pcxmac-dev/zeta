@@ -580,9 +580,7 @@ impl Shell<'_> {
         let target = dest.ok_or_else(|| Fault::error("descriptor required"))?;
         let variable = params::identifier(target);
         let fd = if variable {
-            (10..i32::MAX)
-                .find(|fd| fds.get(fd).is_none_or(Option::is_none))
-                .ok_or_else(|| Fault::error("no available descriptor"))?
+            self.unused_descriptor(fds)?
         } else {
             target
                 .parse::<i32>()

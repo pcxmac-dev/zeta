@@ -17,12 +17,18 @@ impl Runtime {
         Ok(path)
     }
 
-    pub(super) fn inherit_substitution_pipes(&self, fds: &mut Descriptors) {
+    pub(super) fn inherit_substitution_pipes(&self, fds: &mut Descriptors) -> Result<()> {
         use std::os::fd::AsRawFd;
         for file in &self.substitution_pipes {
-            fds.entry(file.as_raw_fd())
-                .or_insert_with(|| Some(file.clone()));
+            let fd = file.as_raw_fd();
+            if fds.contains_key(&fd) {
+                return Err(Fault::error(format!(
+                    "descriptor {fd} is in use by process substitution"
+                )));
+            }
+            fds.insert(fd, Some(file.clone()));
         }
+        Ok(())
     }
 }
 

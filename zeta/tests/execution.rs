@@ -89,6 +89,26 @@ fn native_children_preserve_argv_and_descriptor_numbers() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn named_descriptors_skip_live_substitution_pipes() {
+    // Allocate through the pipe's actual number even if the host has other fds open.
+    let code = r#"f() {
+        local x=0 limit=${1:t}
+        while (( x < limit )); do exec {x}>/dev/null || return 1; done
+        cat "$1"
+    }
+    f <(print collide)"#;
+    check(
+        Command::new(SHELL)
+            .args(["-f", "-c", code])
+            .output()
+            .unwrap(),
+        0,
+        b"collide\n",
+    );
+}
+
 #[test]
 fn script_literals_and_heredocs_preserve_source_bytes() {
     let dir = tempdir().unwrap();

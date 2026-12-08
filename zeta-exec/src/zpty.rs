@@ -536,9 +536,7 @@ impl Shell<'_> {
             child_fds,
             platform::Launch::Pty(&console),
         )?;
-        let fd = (10..)
-            .find(|i| fds.get(i).is_none_or(Option::is_none))
-            .unwrap();
+        let fd = self.unused_descriptor(fds)?;
         let output = Arc::new(output);
         self.persist_descriptor(fd, Some(output.clone()));
         self.ptys.insert(
