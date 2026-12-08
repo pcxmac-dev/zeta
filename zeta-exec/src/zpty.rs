@@ -5,10 +5,15 @@ use platform::{JobBackend, JobState};
 use std::{fs::File, io::Read, sync::Mutex, time::Duration};
 
 pub(super) struct Session {
-    input: File,
+    input: Option<File>,
+    #[cfg(windows)]
+    stop_writer: Option<File>,
     output: Arc<File>,
     console: Option<platform::Pty>,
+    #[cfg(unix)]
     child: Option<platform::Child>,
+    #[cfg(windows)]
+    child: Option<Box<dyn JobBackend>>,
     fd: i32,
     command: Vec<Vec<u8>>,
     echo: bool,
@@ -136,13 +141,83 @@ fn pty_eof(e: &io::Error) -> bool {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            self.input.take();
+            self.stop_writer.take();
+            let mut child = self.child.take();
+            let mut console = self.console.take();
+            let output = self.output.clone();
+            if child.is_some() || console.is_some() {
+                thread::spawn(move || drain_close(&mut child, &mut console, &output, None));
+            }
+        }
+        #[cfg(unix)]
         if let Some(child) = self.child.take() {
-            let _ = child.signal(if cfg!(windows) { 15 } else { 1 });
+            let _ = child.signal(1);
             thread::spawn(move || child.wait());
         }
         if let Some(console) = self.console.take() {
             thread::spawn(move || drop(console));
         }
+    }
+}
+#[cfg(windows)]
+fn drain_close(
+    child: &mut Option<Box<dyn JobBackend>>,
+    console: &mut Option<platform::Pty>,
+    mut output: &File,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
+    let mut eof = false;
+    let mut done = child.is_none();
+    let mut buffer = [0; 8192];
+    let tick = Duration::from_millis(10);
+    loop {
+        if !done && let Some(job) = child {
+            done = job.event(false)?.and_then(JobState::exit_status).is_some();
+        }
+        if done {
+            if let Some(console) = console.take() {
+                thread::spawn(move || drop(console));
+            }
+            if eof {
+                child.take();
+                return Ok(());
+            }
+        }
+        if eof {
+            thread::sleep(tick);
+        } else if platform::ready(output, tick)? {
+            match output.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Err(e) if pty_eof(&e) => eof = true,
+                Err(e) => return Err(e),
+                Ok(_) => (),
+            }
+        }
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "PTY close timed out; retry zpty -d or force with zpty -df",
+            ));
+        }
+    }
+}
+#[cfg(windows)]
+impl Session {
+    fn close(&mut self, force: bool, timeout: Duration) -> io::Result<()> {
+        self.input.take();
+        self.stop_writer.take();
+        if force && let Some(child) = &self.child {
+            child.signal(9)?;
+        }
+        drain_close(
+            &mut self.child,
+            &mut self.console,
+            &self.output,
+            Some(std::time::Instant::now() + timeout),
+        )
     }
 }
 #[cfg(test)]
@@ -151,7 +226,9 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
     let (read, mut write) = platform::pipe().unwrap();
     write.write_all(b"prompt>next\n").unwrap();
     let mut s = Session {
-        input: write,
+        input: Some(write),
+        #[cfg(windows)]
+        stop_writer: None,
         output: Arc::new(read),
         console: None,
         child: None,
@@ -169,6 +246,86 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
     assert_eq!(s.read(true, true, None, false).unwrap().0, b"next\n");
     assert_eq!(s.read(true, true, None, false).unwrap().0, b"");
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn graceful_removal_drains_the_flush_and_retains_a_slow_job() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Worker {
+        input: File,
+        shutdown: File,
+        output: Mutex<Option<File>>,
+        acknowledge: Arc<AtomicBool>,
+        reader: Arc<File>,
+    }
+    impl JobBackend for Worker {
+        fn pid(&self) -> u32 {
+            42
+        }
+        fn event(&self, _: bool) -> io::Result<Option<JobState>> {
+            for end in [&self.input, &self.shutdown] {
+                assert!(matches!(
+                    platform::read_event(end, Duration::ZERO)?,
+                    Some(platform::ReadEvent::Hangup)
+                ));
+            }
+            if !self.acknowledge.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if let Some(mut out) = self.output.lock().unwrap().take() {
+                out.write_all(b"final flush")?;
+            }
+            Ok(Some(JobState::Done(0)))
+        }
+        fn signal(&self, sig: i32) -> io::Result<()> {
+            panic!("unexpected signal {sig}")
+        }
+    }
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            assert!(matches!(
+                platform::read_event(&self.reader, Duration::ZERO).unwrap(),
+                Some(platform::ReadEvent::Hangup)
+            ));
+        }
+    }
+    for delayed in [false, true] {
+        let (input, write) = platform::pipe().unwrap();
+        let (shutdown, stop) = platform::pipe().unwrap();
+        let (read, output) = platform::pipe().unwrap();
+        let read = Arc::new(read);
+        let acknowledge = Arc::new(AtomicBool::new(!delayed));
+        let worker = Worker {
+            input,
+            shutdown,
+            output: Mutex::new(Some(output)),
+            acknowledge: acknowledge.clone(),
+            reader: read.clone(),
+        };
+        let mut session = Session {
+            input: Some(write),
+            stop_writer: Some(stop),
+            child: Some(Box::new(worker)),
+            console: None,
+            output: read,
+            fd: 10,
+            command: vec![],
+            echo: false,
+            nonblocking: false,
+            partial: vec![],
+        };
+        if delayed {
+            assert_eq!(
+                session.close(false, Duration::ZERO).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(session.child.as_ref().unwrap().pid(), 42);
+            acknowledge.store(true, Ordering::Relaxed);
+        }
+        session.close(false, Duration::from_secs(1)).unwrap();
+        assert!(session.child.is_none());
+    }
+}
 impl Shell<'_> {
     pub(super) fn zpty(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
@@ -181,7 +338,7 @@ impl Shell<'_> {
                 break;
             }
             for &b in &s[1..] {
-                if !b"bdeLrtwmn".contains(&b) {
+                if !(b"bdeLrtwmn".contains(&b) || cfg!(windows) && b == b'f') {
                     return Err(Fault::error("bad zpty option"));
                 }
                 flags.push(b as char);
@@ -194,6 +351,7 @@ impl Shell<'_> {
             || conflict('n', "bertdLm")
             || conflict('d', "beLtm")
             || conflict('L', "bem")
+            || has('f') && !has('d')
         {
             return Err(Fault::error("invalid option combination"));
         }
@@ -204,11 +362,16 @@ impl Shell<'_> {
                 args.to_vec()
             };
             for name in names {
-                let p = self
-                    .ptys
-                    .remove(&name)
-                    .ok_or_else(|| Fault::error("no such pty command"))?;
-                let fd = p.lock().unwrap().fd;
+                let fd = {
+                    let p = self
+                        .ptys
+                        .get(&name)
+                        .ok_or_else(|| Fault::error("no such pty command"))?;
+                    #[cfg(windows)]
+                    p.lock().unwrap().close(has('f'), Duration::from_secs(2))?;
+                    p.lock().unwrap().fd
+                };
+                self.ptys.remove(&name);
                 self.persist_descriptor(fd, None);
             }
             return Ok(0);
@@ -253,8 +416,12 @@ impl Shell<'_> {
                 .ok_or_else(|| Fault::error("no such pty command"))?;
             if has('w') {
                 let mut p = p.lock().unwrap();
+                let input = p
+                    .input
+                    .as_mut()
+                    .ok_or_else(|| Fault::error("PTY input closed"))?;
                 if args.is_empty() {
-                    io::copy(&mut platform::file(fds, 0)?, &mut p.input)?;
+                    io::copy(&mut platform::file(fds, 0)?, input)?;
                 } else {
                     let data = args.join(&b' ');
                     #[cfg(windows)]
@@ -265,10 +432,9 @@ impl Shell<'_> {
                             .map(|b| if b == b'\n' { b'\r' } else { b })
                             .collect()
                     };
-                    p.input.write_all(&data)?;
+                    input.write_all(&data)?;
                     if !has('n') {
-                        p.input
-                            .write_all(if cfg!(windows) { b"\r" } else { b"\n" })?;
+                        input.write_all(if cfg!(windows) { b"\r" } else { b"\n" })?;
                     }
                 }
                 return Ok(0);
@@ -326,6 +492,8 @@ impl Shell<'_> {
             return Err(Fault::error("missing command or duplicate pty name"));
         }
         let (console, output, input) = platform::Pty::open(has('e'))?;
+        #[cfg(windows)]
+        let mut console = console;
         let mut child_fds = fds.clone();
         child_fds.retain(|&fd, _| fd > 2);
         let child = self.spawn_worker(
@@ -341,9 +509,14 @@ impl Shell<'_> {
         self.ptys.insert(
             name.clone(),
             Arc::new(Mutex::new(Session {
-                input,
+                input: Some(input),
+                #[cfg(windows)]
+                stop_writer: console.stop_writer.take(),
                 output,
                 console: Some(console),
+                #[cfg(windows)]
+                child: Some(Box::new(child)),
+                #[cfg(unix)]
                 child: Some(child),
                 fd,
                 command: args.to_vec(),

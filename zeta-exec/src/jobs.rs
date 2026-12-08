@@ -279,11 +279,21 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     file.as_ref().read_to_end(&mut bytes)?;
     drop(file);
     let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+    let mut bytes = bytes;
     #[cfg(windows)]
     if matches!(mode, 1 | 2) {
+        let stop = fds
+            .remove(&(read_number(&mut bytes)? as i32))
+            .flatten()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // Only the parent holds the write end. EOF requests HUP at a shell
+        // safe point and leaves the worker free to flush or handle the trap.
+        thread::spawn(move || {
+            let _ = stop.as_ref().read(&mut [0]);
+            signals::queue(1);
+        });
         platform::pty_stdio(&mut fds, mode == 2)?;
     }
-    let mut bytes = bytes;
     let pipeline_result = if mode == 3 {
         Some(
             fds.remove(&(read_number(&mut bytes)? as i32))
@@ -531,6 +541,12 @@ impl Shell<'_> {
                 platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
                 _ => 0,
             }])?;
+            #[cfg(windows)]
+            if let platform::Launch::Pty(pty) = launch {
+                let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+                child_fds.insert(fd, Some(pty.stop_reader.clone()));
+                file.write_all(&fd.to_le_bytes())?;
+            }
         }
         for n in [
             self.shell_pid,

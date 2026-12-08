@@ -176,7 +176,7 @@ impl Attributes {
                     attrs.ptr(),
                     0,
                     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                    pty.0 as *const _,
+                    pty.console as *const _,
                     size_of::<isize>(),
                     ptr::null_mut(),
                     ptr::null(),
@@ -429,6 +429,7 @@ pub(super) fn spawn(
             handle,
             job,
             pid: process.dwProcessId,
+            wait_for_pty_job: pty.is_some(),
         })
     }
 }
@@ -437,6 +438,7 @@ pub(crate) struct Child {
     handle: OwnedHandle,
     job: Option<OwnedHandle>,
     pid: u32,
+    wait_for_pty_job: bool,
 }
 impl Child {
     pub(crate) fn wait(self) -> io::Result<i32> {
@@ -485,6 +487,29 @@ impl JobBackend for Child {
             if result != WAIT_OBJECT_0 || GetExitCodeProcess(handle.as_raw_handle(), &mut code) == 0
             {
                 return Err(io::Error::last_os_error());
+            }
+        }
+        if self.wait_for_pty_job {
+            use windows_sys::Win32::System::JobObjects::{
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+                QueryInformationJobObject,
+            };
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let job = self.job.as_ref().expect("PTY has its own job");
+            if unsafe {
+                QueryInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if info.ActiveProcesses != 0 {
+                return Ok(None);
             }
         }
         if let Ok([user, kernel]) = process_times(handle.as_raw_handle()) {
@@ -578,7 +603,12 @@ pub(crate) fn cpu_times() -> io::Result<[f64; 4]> {
     ]
     .map(|v| v as f64 / 1e7))
 }
-pub(crate) struct Pty(isize, bool);
+pub(crate) struct Pty {
+    console: isize,
+    echo: bool,
+    pub stop_reader: Arc<File>,
+    pub stop_writer: Option<File>,
+}
 pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Console::{
         ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, SetConsoleMode,
@@ -607,12 +637,13 @@ pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
 }
 impl Pty {
     pub(crate) fn echo(&self) -> bool {
-        self.1
+        self.echo
     }
     pub(crate) fn open(echo: bool) -> io::Result<(Self, File, File)> {
         use windows_sys::Win32::System::Console::{COORD, CreatePseudoConsole};
         let (input, write) = pipe()?;
         let (read, output) = pipe()?;
+        let (stop_reader, stop_writer) = pipe()?;
         let mut console = 0;
         let result = unsafe {
             CreatePseudoConsole(
@@ -626,13 +657,22 @@ impl Pty {
         if result < 0 {
             return Err(io::Error::from_raw_os_error(result & 0xffff));
         }
-        Ok((Self(console, echo), read, write))
+        Ok((
+            Self {
+                console,
+                echo,
+                stop_reader: Arc::new(stop_reader),
+                stop_writer: Some(stop_writer),
+            },
+            read,
+            write,
+        ))
     }
 }
 impl Drop for Pty {
     fn drop(&mut self) {
         unsafe {
-            windows_sys::Win32::System::Console::ClosePseudoConsole(self.0);
+            windows_sys::Win32::System::Console::ClosePseudoConsole(self.console);
         }
     }
 }
