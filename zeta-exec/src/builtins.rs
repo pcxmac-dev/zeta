@@ -80,7 +80,63 @@ enum Operand<T = Vec<u8>> {
     Word(T),
     Assign(Assignment),
 }
+#[derive(Default)]
+pub(super) struct ExecOptions {
+    pub argv0: Option<Vec<u8>>,
+    pub clear_env: bool,
+    pub login: bool,
+}
+
+impl ExecOptions {
+    fn parse(
+        words: &mut std::iter::Peekable<impl Iterator<Item = expansion::Field>>,
+    ) -> Result<Self> {
+        let mut options = Self::default();
+        while words
+            .peek()
+            .is_some_and(|w| w.bytes.starts_with(b"-") && w.bytes.len() > 1)
+        {
+            let option = words.next().unwrap().bytes;
+            if words.peek().is_none() {
+                return Err(Fault::error("exec requires a command to execute"));
+            }
+            if option == b"--" {
+                break;
+            }
+            for (i, flag) in option[1..].iter().enumerate() {
+                match flag {
+                    b'l' => options.login = true,
+                    b'c' => options.clear_env = true,
+                    b'a' => {
+                        options.argv0 = Some(if option.len() > i + 2 {
+                            option[i + 2..].to_vec()
+                        } else {
+                            let zero = words.next().unwrap().bytes;
+                            if words.peek().is_none() {
+                                return Err(Fault::error("exec flag -a requires a parameter"));
+                            }
+                            zero
+                        });
+                        break;
+                    }
+                    _ => {
+                        return Err(Fault::error(format!(
+                            "unknown exec flag -{}",
+                            *flag as char
+                        )));
+                    }
+                }
+            }
+        }
+        if words.next_if(|w| w.bytes == b"-").is_some() {
+            options.login = true;
+        }
+        Ok(options)
+    }
+}
+
 pub(super) struct Prepared {
+    pub(super) exec: Option<ExecOptions>,
     pub(super) words: Vec<Vec<u8>>,
     declaration: Vec<Operand>,
     nullcmd: bool,
@@ -490,6 +546,17 @@ impl Shell<'_> {
                 } => prefix.push((*name, value, *append)),
             }
         }
+        let mut pending = pending.into_iter().peekable();
+        if matches!(precommand, None | Some("builtin"))
+            && alias.is_none()
+            && (precommand.is_some() || !self.functions.contains_key(b"exec".as_slice()))
+            && pending.next_if(|f| f.bytes == b"exec").is_some()
+        {
+            precommand = Some("exec");
+        }
+        let exec = (precommand == Some("exec"))
+            .then(|| ExecOptions::parse(&mut pending))
+            .transpose()?;
         for field in pending {
             let jobspec = field.bytes.starts_with(b"%")
                 && words.first().is_none_or(|first: &Vec<u8>| {
@@ -530,6 +597,7 @@ impl Shell<'_> {
             }
         }
         Ok(Prepared {
+            exec,
             words,
             declaration,
             nullcmd: parts.is_empty(),
@@ -564,7 +632,7 @@ impl Shell<'_> {
             self.active_aliases.remove(&alias);
             result
         } else {
-            self.simple(&cmd.words, fds, cmd.precommand)
+            self.simple(&cmd.words, fds, cmd.precommand, cmd.exec.as_ref())
         };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();

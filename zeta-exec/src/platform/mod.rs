@@ -181,6 +181,7 @@ impl FileOpen {
 // to that shell until it passes the environment block to an external child.
 #[derive(Clone, Default)]
 pub(crate) struct Environment {
+    pub clear_for_exec: bool,
     values: Arc<BTreeMap<OsString, OsString>>,
     #[cfg(target_os = "linux")]
     pub ignore_interrupt: bool,
@@ -201,6 +202,7 @@ impl Environment {
     }
     pub fn inherited() -> Self {
         Self {
+            clear_for_exec: false,
             values: Arc::new(env::vars_os().collect()),
             #[cfg(target_os = "linux")]
             ignore_interrupt: false,
@@ -268,12 +270,12 @@ impl Environment {
     // zsh consumes it before the child sees the exported environment.
     fn child_command<'a>(&'a self, name: &'a OsStr) -> (&'a OsStr, Self) {
         let mut child = self.clone();
-        if let Some(argzero) = self.get("ARGV0") {
-            child.remove("ARGV0");
-            (argzero, child)
+        if self.clear_for_exec {
+            child.values = Default::default();
         } else {
-            (name, child)
+            child.remove("ARGV0");
         }
+        (self.get("ARGV0").unwrap_or(name), child)
     }
     fn entries(&self) -> impl Iterator<Item = OsString> + '_ {
         self.values.iter().map(|(k, v)| {
@@ -296,6 +298,12 @@ fn argv0_is_consumed_only_in_the_child() {
     assert_eq!(argzero, "sh");
     assert_eq!(child.get("ARGV0"), None);
     assert_eq!(env.get("ARGV0"), Some(OsStr::new("sh")));
+    env.set("PATH", OsStr::new("lookup-directory"));
+    env.clear_for_exec = true;
+    let (zero, child) = env.child_command(exe);
+    assert_eq!(zero, "sh");
+    assert_eq!(child.entries().count(), 0);
+    assert_eq!(env.search_path().count(), 1);
 }
 
 // Unix wait status exposes eight exit bits. A Windows process returns a DWORD.

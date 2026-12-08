@@ -162,6 +162,7 @@ struct Runtime {
     host: Option<signals::Host>,
     traps: BTreeMap<String, Vec<u8>>,
     in_trap: bool,
+    replaced: bool,
     suppress_error: ErrorSuppression,
     error_handled: bool,
     jobs: jobs::Table,
@@ -477,6 +478,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         host: None,
         traps: Default::default(),
         in_trap: false,
+        replaced: false,
         suppress_error: ErrorSuppression::None,
         error_handled: false,
         jobs: jobs::Table::default(),
@@ -1008,7 +1010,7 @@ impl<'a> Shell<'a> {
         }
         let mut temporary = HashMap::new();
         let result = (|| {
-            let mut words = match &cmd.form {
+            let words = match &cmd.form {
                 Form::Simple(parts) => Some(
                     self.prepare(parts, &io.fds, &mut temporary)
                         .inspect_err(|e| {
@@ -1032,19 +1034,6 @@ impl<'a> Shell<'a> {
             ) {
                 return Ok(Stage::Finished(self.last));
             }
-            if let Some(p) = &mut words
-                && p.precommand == Some("builtin")
-                && p.words.first().is_some_and(|w| w == b"exec")
-            {
-                p.words.remove(0);
-                p.precommand = Some("exec");
-            }
-            if let Some(p) = &words
-                && p.precommand == Some("exec")
-                && !p.words.is_empty()
-            {
-                return Err(Fault::unsupported("exec with command"));
-            }
             if !defining {
                 io.apply(self, &cmd.redirections)?;
             }
@@ -1052,7 +1041,8 @@ impl<'a> Shell<'a> {
                 io.pipe_stderr()?;
             }
             if let Some(prepared) = &words
-                && prepared.precommand == Some("exec")
+                && prepared.exec.is_some()
+                && prepared.words.is_empty()
             {
                 if io.has_relays() {
                     return Err(Fault::unsupported("persistent multio redirection"));
@@ -1063,7 +1053,15 @@ impl<'a> Shell<'a> {
                 return Ok(Stage::Finished(0));
             }
             match words {
-                Some(prepared) => self.execute_simple(prepared, &io.fds),
+                Some(prepared) => {
+                    let replacing = prepared.exec.is_some();
+                    let result = self.execute_simple(prepared, &io.fds);
+                    if replacing && (result.is_ok() || !self.options.contains("interactive")) {
+                        self.jump = Some(Jump::Exit);
+                        self.replaced = result.is_ok();
+                    }
+                    result
+                }
                 None => {
                     let is_loop = usize::from(matches!(
                         cmd.form,
@@ -1464,18 +1462,24 @@ impl<'a> Shell<'a> {
         words: &[Vec<u8>],
         fds: &Descriptors,
         precommand: Option<&str>,
+        exec: Option<&builtins::ExecOptions>,
     ) -> Result<Stage> {
         let Some((name, args)) = words.split_first() else {
             // The default non-interactive NULLCMD copies the redirected stream.
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
             return Ok(Stage::Finished(0));
         };
-        if matches!(precommand, None | Some("-")) && self.functions.contains_key(name) {
+        if let Some(options) = exec
+            && self.options.contains("posixbuiltins")
+        {
+            return self.external(name, args, fds, options).map(Stage::Running);
+        }
+        if matches!(precommand, None | Some("-" | "exec")) && self.functions.contains_key(name) {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
         if precommand.is_none() && name == b"command" && !args.is_empty() {
-            return self.simple(args, fds, Some("command"));
+            return self.simple(args, fds, Some("command"), None);
         }
         if precommand == Some("command") && matches!(name.as_slice(), b"-v" | b"-V") {
             let lookup: &[u8] = if name == b"-v" { b"whence" } else { b"type" };
@@ -1535,7 +1539,15 @@ impl<'a> Shell<'a> {
             ))),
             _ => {
                 return self
-                    .external(name, args, fds, precommand == Some("-"))
+                    .external(
+                        name,
+                        args,
+                        fds,
+                        exec.unwrap_or(&builtins::ExecOptions {
+                            login: precommand == Some("-"),
+                            ..Default::default()
+                        }),
+                    )
                     .map(Stage::Running);
             }
         }?;
@@ -1723,13 +1735,13 @@ impl<'a> Shell<'a> {
         name: &[u8],
         args: &[Vec<u8>],
         fds: &Descriptors,
-        login: bool,
+        options: &builtins::ExecOptions,
     ) -> Result<platform::Child> {
         self.launch_external(
             name,
             args,
             fds,
-            login,
+            options,
             if self.monitor_foreground() {
                 platform::Launch::Group
             } else {
@@ -1742,7 +1754,7 @@ impl<'a> Shell<'a> {
         name: &[u8],
         args: &[Vec<u8>],
         fds: &Descriptors,
-        login: bool,
+        options: &builtins::ExecOptions,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
         let native = word::native(name)?;
@@ -1751,7 +1763,10 @@ impl<'a> Shell<'a> {
             .map(|arg| word::native(arg))
             .collect::<Result<Vec<_>>>()?;
         let mut environment = self.child_environment();
-        if login && environment.get("ARGV0").is_none() {
+        environment.clear_for_exec = options.clear_env;
+        if let Some(zero) = &options.argv0 {
+            environment.set("ARGV0", word::native(zero)?);
+        } else if options.login && environment.get("ARGV0").is_none() {
             let mut zero = std::ffi::OsString::from("-");
             zero.push(native);
             environment.set("ARGV0", &zero);

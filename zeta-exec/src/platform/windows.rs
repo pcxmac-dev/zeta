@@ -311,6 +311,9 @@ pub(super) fn spawn(
     for entry in entries {
         env_block.extend(wide(&entry)?);
     }
+    if env_block.is_empty() {
+        env_block.push(0);
+    }
     env_block.push(0);
     let count = fds
         .iter()

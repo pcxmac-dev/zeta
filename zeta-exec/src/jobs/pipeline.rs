@@ -340,7 +340,8 @@ impl Shell<'_> {
                     .words
                     .split_first()
                     .ok_or_else(|| Fault::error("missing command"))?;
-                let result = shell.launch_external(name, args, &io.fds, false, launch);
+                let result =
+                    shell.launch_external(name, args, &io.fds, &Default::default(), launch);
                 if io.has_relays() {
                     thread::spawn(move || io.finish());
                 }

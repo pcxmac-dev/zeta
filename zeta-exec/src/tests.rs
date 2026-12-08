@@ -21,6 +21,21 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 }
 
 #[test]
+fn exec_options_precede_globbing_and_end_only_the_current_shell() {
+    expect(
+        r#"opts=(-la "missing*" ); (exec $opts print -r -- one; print unreachable); ('exec' -c false; print unreachable); print $?; builtin exec 3>file; print two >&3; exec 3>&-; <file"#,
+        0,
+        "one\n1\ntwo\n",
+    );
+    let (status, out, err) = eval("exec missing-command-for-exec; print unreachable");
+    assert_eq!((status.last, out.as_str()), (127, ""));
+    assert!(err.contains("command not found"));
+    let (status, _, err) = eval("exec -a zero");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("exec flag -a requires a parameter"));
+}
+
+#[test]
 fn print_consumes_dash_terminator_and_format_overrides_columns() {
     expect(
         r#"print ---; print --- -n; print -f '<%s>\n' -C2 a b; print -C 2 a bb c d"#,

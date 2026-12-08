@@ -193,7 +193,7 @@ impl Shell<'_> {
         Ok(0)
     }
     pub(super) fn dispatch_trap(&mut self, sig: &str, fds: &Descriptors) -> bool {
-        if self.in_trap {
+        if self.in_trap || self.replaced {
             return false;
         }
         let func = format!("TRAP{sig}").into_bytes();
