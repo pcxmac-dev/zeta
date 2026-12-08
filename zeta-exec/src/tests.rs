@@ -321,6 +321,15 @@ fn quoted_evaluation_preserves_multiline_command_substitution() {
 }
 
 #[test]
+fn typeset_prints_the_unique_attribute_on_a_global_array() {
+    expect(
+        "items=(x x y); f() { typeset -gU items; typeset -p items; }; f",
+        0,
+        "typeset -g -aU items=( x y )\n",
+    );
+}
+
+#[test]
 fn single_word_expansion_preserves_explicit_split_delimiters() {
     expect(
         r#"a='x::y:z'

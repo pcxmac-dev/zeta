@@ -1240,6 +1240,9 @@ impl Parameter {
         if let Some(case) = self.case {
             flags.push(if case { 'u' } else { 'l' });
         }
+        if self.unique {
+            flags.push('U');
+        }
         if self.exported && command != "export" {
             flags.push('x');
         }
