@@ -322,7 +322,7 @@ mod tests {
         let host = inherited_mask().unwrap();
         let mask = host | 0o077;
         let script = format!(
-            "umask {mask:o}; print ok > new; umask 777; print ok >> prior; print done > other"
+            "umask {mask:o}; print ok > new; umask 777; print ok >> prior; print done > other; umask 0; print ok > wide"
         );
         let (status, _, err) = crate::tests::eval_in(&script, runtime);
         assert_eq!((status.last, err.as_str()), (0, ""));
@@ -335,6 +335,10 @@ mod tests {
             0
         );
         assert_eq!(prior.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            dir.path().join("wide").metadata().unwrap().mode() & 0o777,
+            0o666
+        );
         // Exercise the helper even on hosts whose inherited mask is zero.
         let mask = host ^ 0o666;
         let opts = FileOpen {
