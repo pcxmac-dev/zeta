@@ -469,6 +469,26 @@ fn invalid_test_patterns_and_set_options_end_the_current_script() {
 #[test]
 fn top_level_errreturn_exits_before_always_cleanup() {
     expect(
+        "f() { { exit 3 } always { print cleanup; }; }; f; print after",
+        3,
+        "cleanup\n",
+    );
+    expect(
+        "g() { f() { exit 4 }; { f } always { print cleanup; }; }; g; print after",
+        4,
+        "cleanup\n",
+    );
+    expect(
+        "f() { exit 5 }; { f } always { print unreachable }; print after",
+        5,
+        "",
+    );
+    expect(
+        "f() { ( { exit 6 } always { print unreachable } ); print subshell $? }; f",
+        0,
+        "subshell 6\n",
+    );
+    expect(
         "setopt errreturn; f() { false; }; { f } always { print unreachable; }; print after",
         1,
         "",
@@ -510,6 +530,11 @@ fn errreturn_stops_a_function_called_from_a_test() {
 
 #[test]
 fn errreturn_rechecks_failed_functions_in_each_caller() {
+    expect(
+        "setopt errreturn; trap 'print zerr' ZERR; g() { y=${ false; print r }; print in-g $y; }; g; print after",
+        0,
+        "in-g zerr\nafter\n",
+    );
     for (caller, output) in [("f", "zerr\nafter\n"), ("g", "zerr\nin-g\nafter\n")] {
         expect(
             &format!(

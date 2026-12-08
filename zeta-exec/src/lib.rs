@@ -59,6 +59,7 @@ pub struct Status {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Jump {
     Exit,
+    DeferredExit,
     EndEval,
     EndInput,
     Return,
@@ -210,6 +211,8 @@ struct Runtime {
     jump: Option<Jump>,
     depth: usize,
     calls: usize,
+    // A function entered since the last subshell boundary defers explicit exit.
+    defer_exit: bool,
     in_eval: bool,
     eval_context: Vec<String>,
     subshell_level: u32,
@@ -524,6 +527,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         jump: None,
         depth: 0,
         calls: 0,
+        defer_exit: false,
         in_eval: false,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
@@ -536,6 +540,7 @@ impl<'a> Shell<'a> {
     fn subshell(&self) -> Self {
         let mut child = self.clone();
         child.subshell_level += 1;
+        child.defer_exit = false;
         child.host = None;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;
@@ -995,6 +1000,7 @@ impl<'a> Shell<'a> {
                 self.jump,
                 Some(
                     Jump::Exit
+                        | Jump::DeferredExit
                         | Jump::ErrReturn { .. }
                         | Jump::EndEval
                         | Jump::EndInput
@@ -1249,7 +1255,7 @@ impl<'a> Shell<'a> {
                 }
                 let jump = self.jump.take();
                 self.list(cleanup, fds);
-                if self.jump.is_none() {
+                if self.jump.is_none() || jump == Some(Jump::DeferredExit) {
                     self.jump = jump;
                 }
                 Ok(code)
@@ -1325,6 +1331,7 @@ impl<'a> Shell<'a> {
         if suppression == ErrorSuppression::ExitAndReturn {
             self.suppress_error = ErrorSuppression::Exit;
         }
+        let outer_defer_exit = std::mem::replace(&mut self.defer_exit, true);
         let mut status = work(self);
         self.suppress_error = suppression;
         self.eval_context.pop();
@@ -1386,7 +1393,9 @@ impl<'a> Shell<'a> {
             self.functions
                 .extend(outer_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
         }
+        self.defer_exit = outer_defer_exit;
         match self.jump {
+            Some(Jump::DeferredExit) if !outer_defer_exit => self.jump = Some(Jump::Exit),
             Some(Jump::ErrReturn { trapped }) => {
                 // A dispatched ZERR handles this failure for the callers too.
                 self.error_handled = trapped;
@@ -1455,7 +1464,9 @@ impl<'a> Shell<'a> {
                     [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
                     _ => return Err(Fault::error(format!("{name}: too many arguments"))),
                 };
-                self.jump = Some(if name == "exit" {
+                self.jump = Some(if name == "exit" && self.defer_exit {
+                    Jump::DeferredExit
+                } else if name == "exit" {
                     Jump::Exit
                 } else {
                     Jump::Return
