@@ -76,18 +76,17 @@ enum ScriptHeader<'a> {
 fn script_header(bytes: &[u8]) -> Option<ScriptHeader<'_>> {
     if let Some(line) = bytes.strip_prefix(b"#!") {
         let end = line.iter().position(|&b| b == b'\n')?;
-        let line = line[..end].trim_ascii();
-        if line.is_empty() || line.contains(&0) {
+        let line = &line[..end];
+        let end = line.iter().rposition(|b| !matches!(b, b' ' | b'\t'))? + 1;
+        let start = line[..end].iter().position(|&b| b != b' ')?;
+        let line = &line[start..end];
+        if line.contains(&0) {
             return None;
         }
-        let split = line
-            .iter()
-            .position(|b| matches!(b, b' ' | b'\t'))
-            .unwrap_or(line.len());
-        let arg = line[split..].trim_ascii();
+        let split = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
         return Some(ScriptHeader::Interpreter(
             &line[..split],
-            (!arg.is_empty()).then_some(arg),
+            line.get(split + 1..),
         ));
     }
     if let Some(nul) = bytes.iter().position(|&b| b == 0) {
@@ -117,6 +116,19 @@ fn script_fallback_distinguishes_binary_text_and_interpreter_arguments() {
     );
     assert_eq!(script_header(b"\x7fELF\0"), None);
     assert_eq!(script_header(b"#!truncated"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn shebang_preserves_carriage_returns_tabs_and_argument_spacing() {
+    assert_eq!(
+        script_header(b"#!/bin/sh\r\n"),
+        Some(ScriptHeader::Interpreter(b"/bin/sh\r", None))
+    );
+    assert_eq!(
+        script_header(b"#!  run\tner  -a b \t\n"),
+        Some(ScriptHeader::Interpreter(b"run\tner", Some(b" -a b")))
+    );
 }
 
 impl JobState {
@@ -497,6 +509,9 @@ pub(crate) fn spawn(
         ) {
             Ok(child) => return Ok(child),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
+            // Lookup succeeded. A missing dependency at launch is an execution
+            // failure (126), even when the loader also reports ENOENT.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(io::Error::other(e)),
             Err(e) => return Err(e),
         }
     }

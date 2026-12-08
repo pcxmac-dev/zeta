@@ -44,7 +44,7 @@ pub(super) fn with_creation_mask<T: Send>(
     })
 }
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     mem::MaybeUninit,
     os::unix::{
         ffi::OsStrExt,
@@ -204,6 +204,7 @@ impl Drop for Attributes {
 
 struct ScriptCommand {
     path: CString,
+    searched_path: Option<CString>,
     argv: Vec<CString>,
     shebang: bool,
 }
@@ -222,14 +223,19 @@ impl ScriptCommand {
         let mut bytes = [0u8; 128];
         let count = file.read(&mut bytes).ok()?;
         let header = script_header(&bytes[..count])?;
-        let (path, zero, arg) = match header {
-            ScriptHeader::Shell => (PathBuf::from("/bin/sh"), OsStr::new("sh"), None),
+        let (path, zero, arg, searched_path) = match header {
+            ScriptHeader::Shell => (OsStr::new("/bin/sh"), OsStr::new("sh"), None, None),
             ScriptHeader::Interpreter(name, arg) => {
                 let name = OsStr::from_bytes(name);
-                let path = paths(name, cwd, search)
-                    .into_iter()
-                    .find(|p| p.is_file() && check_execute(p).is_ok())?;
-                (path, name, arg.map(OsStr::from_bytes))
+                let searched_path = if name.as_bytes().contains(&b'/') {
+                    None
+                } else {
+                    paths(name, cwd, search)
+                        .into_iter()
+                        .find(|p| p.is_file() && check_execute(p).is_ok())
+                        .and_then(|p| cstr(p.as_os_str()).ok())
+                };
+                (name, name, arg.map(OsStr::from_bytes), searched_path)
             }
         };
         let argv = std::iter::once(zero)
@@ -240,14 +246,30 @@ impl ScriptCommand {
             .collect::<io::Result<Vec<_>>>()
             .ok()?;
         Some(Self {
-            path: cstr(path.as_os_str()).ok()?,
+            path: cstr(path).ok()?,
+            searched_path,
             argv,
             shebang: matches!(header, ScriptHeader::Interpreter(..)),
         })
     }
 
-    fn retry(&self, errno: i32) -> bool {
-        errno == libc::ENOEXEC || self.shebang && errno == libc::ENOENT
+    fn retry_path(&self, errno: i32) -> Option<&CStr> {
+        match errno {
+            libc::ENOEXEC => Some(&self.path),
+            libc::ENOENT => self.searched_path.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn launch_error(&self, error: io::Error) -> io::Error {
+        if self.shebang && error.raw_os_error() == Some(libc::ENOENT) {
+            io::Error::other(format!(
+                "bad interpreter: {}: no such file or directory",
+                self.path.to_string_lossy()
+            ))
+        } else {
+            error
+        }
     }
 }
 
@@ -259,9 +281,9 @@ fn fallback_keeps_the_script_path_and_argument_boundaries() {
     std::fs::write(&path, b"echo done\n").unwrap();
     let args = [OsStr::new("two words"), OsStr::new("")];
     let cmd = ScriptCommand::prepare(&path, &args, dir.path(), &Environment::default()).unwrap();
-    assert!(cmd.retry(libc::ENOEXEC));
-    assert!(!cmd.retry(libc::EACCES));
-    assert!(!cmd.retry(libc::ENOENT));
+    assert_eq!(cmd.retry_path(libc::ENOEXEC), Some(c"/bin/sh"));
+    assert_eq!(cmd.retry_path(libc::EACCES), None);
+    assert_eq!(cmd.retry_path(libc::ENOENT), None);
     assert_eq!(cmd.path.as_bytes(), b"/bin/sh");
     let av: Vec<_> = cmd.argv.iter().map(|s| s.as_bytes()).collect();
     assert_eq!(
@@ -273,6 +295,17 @@ fn fallback_keeps_the_script_path_and_argument_boundaries() {
             b""
         ]
     );
+
+    let mut search = Environment::default();
+    search.set("PATH", OsStr::new("/bin"));
+    for name in ["sh", "/bin/sh", "./sh"] {
+        std::fs::write(&path, format!("#!{name}\n")).unwrap();
+        let cmd = ScriptCommand::prepare(&path, &[], Path::new("/bin"), &search).unwrap();
+        assert_eq!(
+            cmd.retry_path(libc::ENOENT),
+            (name == "sh").then_some(c"/bin/sh")
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,47 +320,32 @@ pub(super) fn spawn(
     launch: Launch<'_>,
 ) -> io::Result<Child> {
     let interpreter = ScriptCommand::prepare(path, args, cwd, search);
+    let run = |mask| {
+        spawn_child(
+            path,
+            name,
+            args,
+            cwd,
+            fds,
+            environment,
+            launch,
+            mask,
+            interpreter.as_ref(),
+        )
+        .map_err(|e| match &interpreter {
+            Some(cmd) => cmd.launch_error(e),
+            None => e,
+        })
+    };
     #[cfg(target_os = "linux")]
     {
         if environment.replace_process {
-            return spawn_child(
-                path,
-                name,
-                args,
-                cwd,
-                fds,
-                environment,
-                launch,
-                environment.creation_mask,
-                interpreter.as_ref(),
-            );
+            return run(environment.creation_mask);
         }
-        environment.with_creation_mask(|fallback| {
-            spawn_child(
-                path,
-                name,
-                args,
-                cwd,
-                fds,
-                environment,
-                launch,
-                fallback,
-                interpreter.as_ref(),
-            )
-        })
+        environment.with_creation_mask(run)
     }
     #[cfg(not(target_os = "linux"))]
-    spawn_child(
-        path,
-        name,
-        args,
-        cwd,
-        fds,
-        environment,
-        launch,
-        None,
-        interpreter.as_ref(),
-    )
+    run(None)
 }
 
 const CHILD_DEFAULT_SIGNALS: [i32; 7] = [
@@ -384,9 +402,9 @@ fn spawn_child(
         libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
         let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if let Some((cmd, av)) = &fallback
-            && cmd.retry(errno)
+            && let Some(path) = cmd.retry_path(errno)
         {
-            libc::execve(cmd.path.as_ptr(), av.as_ptr().cast(), envp.as_ptr().cast());
+            libc::execve(path.as_ptr(), av.as_ptr().cast(), envp.as_ptr().cast());
         }
     };
     // Both launchers use the same argv, environment and snapshot of the source fds.
@@ -436,14 +454,13 @@ fn spawn_child(
                 }
             }
             exec();
-            let error = io::Error::last_os_error();
+            let mut error = io::Error::last_os_error();
+            if let Some(cmd) = interpreter {
+                error = cmd.launch_error(error);
+            }
             let message = format!("{}: {}\n", path.to_string_lossy(), error);
             libc::write(2, message.as_ptr().cast(), message.len());
-            libc::_exit(if error.kind() == io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            });
+            libc::_exit(126);
         }
     }
     #[cfg(target_os = "linux")]
@@ -528,7 +545,7 @@ fn spawn_child(
         if let Some(probe) = probe {
             return Err(probe(None));
         }
-        let mut launch = |path: &CString, argv: &[*mut libc::c_char]| {
+        let mut launch = |path: &CStr, argv: &[*mut libc::c_char]| {
             libc::posix_spawn(
                 &mut pid,
                 path.as_ptr(),
@@ -540,9 +557,9 @@ fn spawn_child(
         };
         let mut errno = launch(&path, &argvp);
         if let Some((cmd, av)) = &fallback
-            && cmd.retry(errno)
+            && let Some(path) = cmd.retry_path(errno)
         {
-            errno = launch(&cmd.path, av);
+            errno = launch(path, av);
         }
         check(errno)?;
         Ok(Child(pid))

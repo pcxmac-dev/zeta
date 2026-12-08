@@ -64,6 +64,41 @@ fn missing_command_handler_gets_arguments_in_a_subshell() {
     );
 }
 
+#[cfg(unix)]
+fn executable_fixture(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_shebang_interpreter_reports_126_without_running_the_handler() {
+    let dir = tempdir().unwrap();
+    for (header, name) in [
+        ("#!/bin/sh\r", "/bin/sh\r"),
+        ("#!nosuchinterp", "nosuchinterp"),
+    ] {
+        executable_fixture(
+            dir.path(),
+            "badinterp",
+            format!("{header}\necho ran\n").as_bytes(),
+        );
+        for invocation in ["badinterp", "exec badinterp"] {
+            let (status, out, err) = eval_at(
+                &format!(
+                    "path=($PWD); command_not_found_handler() {{ print HANDLER; return 9; }}; {invocation}"
+                ),
+                dir.path(),
+            );
+            assert_eq!(status.last, 126, "{invocation}: {out} {err}");
+            assert!(out.is_empty(), "{out}");
+            assert!(err.contains(&format!("bad interpreter: {name}")), "{err}");
+        }
+    }
+}
+
 #[test]
 fn debug_before_command_can_skip_assignment_and_restore_errexit() {
     expect(
