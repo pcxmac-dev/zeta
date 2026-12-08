@@ -499,6 +499,11 @@ fn subshells_reset_string_traps() {
 #[test]
 fn top_level_errreturn_exits_before_always_cleanup() {
     expect(
+        "f() { { exit 3 } always { exit 7 }; }; f; print after",
+        7,
+        "",
+    );
+    expect(
         "setopt errexit; f() { { exit 3 } always { exit 7 }; }; f; print after",
         7,
         "",
