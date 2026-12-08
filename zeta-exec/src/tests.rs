@@ -66,6 +66,49 @@ fn invalid_option_entries_warn_and_leave_valid_updates_in_effect() {
 }
 
 #[test]
+fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
+    let dir = tempdir().unwrap();
+    let mut shell = new_runtime("zsh", dir.path().into(), &[]);
+    shell.options.insert("interactive".into());
+    let (status, out, err) = eval_in(
+        "options+=(GLOB_SUBST on); [[ -o globsubst ]] || exit 8
+         options+=([GLOB_SUBST]=off); [[ ! -o globsubst ]] || exit 9
+         unset 'options[interactive]' 'options[nomatch]'; print $?
+         [[ -o interactive && ! -o nomatch ]]",
+        shell,
+    );
+    assert_eq!((status.last, out.as_str()), (0, "0\n"));
+    assert_eq!(err, "zsh: can't change option: interactive\n");
+}
+
+#[test]
+fn local_options_associations_shadow_the_live_table_until_return() {
+    for declare in [
+        "local -A options",
+        "typeset -A options",
+        "zparseopts -A options - a:",
+    ] {
+        expect(
+            &format!(
+                "f() {{ {declare}; print ${{#options}}; options[globsubst]=on; options[private]=saved; print $options[private]; [[ ! -o globsubst ]]; }}; f || exit 7; print ${{+options[private]}} $options[globsubst]; [[ ! -o globsubst ]]"
+            ),
+            0,
+            "0\nsaved\n0 off\n",
+        );
+    }
+    expect(
+        "f() { local -A options; zparseopts -A options - a:; print $options[-a]; }; f -a yes; print ${+options[-a]}",
+        0,
+        "yes\n0\n",
+    );
+    expect(
+        "f() { local -A options; unset options; print ${+options}; typeset -A options; options[globsubst]=on; }; f; [[ ! -o globsubst ]]",
+        0,
+        "0\n",
+    );
+}
+
+#[test]
 fn kill_preserves_trap_exit_and_counts_each_invalid_operand() {
     expect(
         "(trap 'exit 37' TERM; kill $$); print $?; kill -l HUP 137 9009",

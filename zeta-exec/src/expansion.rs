@@ -912,7 +912,7 @@ impl Shell<'_> {
                     name.into(),
                     Parameter {
                         readonly: true,
-                        readonly_unset: true,
+                        unset: true,
                         ..Default::default()
                     },
                 );

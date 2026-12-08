@@ -306,7 +306,17 @@ impl Shell<'_> {
                 self.positional.clear();
             }
             let storage = params::path_scalar(name).unwrap_or(name);
-            self.variables.remove(storage);
+            if name == "options" && self.scopes.iter().any(|scope| scope.contains_key(name)) {
+                self.variables.insert(
+                    name.into(),
+                    Parameter {
+                        unset: true,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                self.variables.remove(storage);
+            }
             self.environment.remove(storage);
         }
         Ok(())
@@ -341,6 +351,14 @@ impl Shell<'_> {
         if let Data::Association(map) = &mut p.data {
             if !append {
                 map.clear();
+            } else if p.live_options {
+                // An alias in the update can refer to an option under another
+                // key. Reapplying untouched entries would undo that change.
+                let keys: HashSet<_> = items
+                    .iter()
+                    .filter_map(|item| item.key.as_ref().map(|(key, _)| key))
+                    .collect();
+                map.retain(|key, _| keys.contains(key));
             }
             for item in items {
                 let (key, add) = item.key.ok_or_else(|| {

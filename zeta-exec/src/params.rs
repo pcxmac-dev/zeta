@@ -57,12 +57,15 @@ pub(crate) struct Parameter {
     pub numeric_value: Option<arithmetic::Number>,
     pub exported: bool,
     pub readonly: bool,
-    // A shell-owned, unset binding (the private stdout-capture parameter).
-    pub readonly_unset: bool,
+    // Keep the binding in scope while parameter expansion treats it as unset.
+    pub unset: bool,
     pub case: Option<bool>,
     pub tied_to: Option<(String, u8)>,
     pub unique: bool,
     pub hide_special: bool,
+    // Set only on the binding supplied by zsh/parameter. A local declaration
+    // with the same name starts with the ordinary parameter defaults.
+    pub live_options: bool,
     pub hide_value: bool,
     pub reference_depth: Option<usize>,
 }
@@ -205,7 +208,7 @@ impl Shell<'_> {
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Data> {
-        if self.variables.get(name).is_some_and(|p| p.readonly_unset) {
+        if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
         if let Some(editor) = &self.editor
@@ -393,7 +396,8 @@ impl Shell<'_> {
         mut param: Parameter,
         fds: &Descriptors,
     ) -> Result<()> {
-        if name == "options"
+        param.unset = false;
+        if param.live_options
             && !param.hide_special
             && self.modules.resolve('p', name)
             && let Data::Association(map) = &param.data
@@ -463,6 +467,7 @@ impl Shell<'_> {
                     data: self
                         .module_parameter(name)
                         .expect("options is an association"),
+                    live_options: true,
                     ..Default::default()
                 };
             }
@@ -636,7 +641,7 @@ impl Shell<'_> {
             }
         }
         param.exported |= self.options.contains("allexport");
-        if param.readonly_unset {
+        if param.readonly && param.unset {
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"
             )));
@@ -665,6 +670,16 @@ impl Shell<'_> {
                         )));
                     }
                     let key = self.scalar(index, fds)?;
+                    if param.live_options && !param.hide_special {
+                        let mut value = if append {
+                            map.remove(&key).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        value.extend(data.scalar());
+                        self.set_option_entry(&key, &value, fds);
+                        return Ok(());
+                    }
                     let value = map.entry(key).or_default();
                     if !append {
                         value.clear();
@@ -726,7 +741,11 @@ impl Shell<'_> {
                         "bad set of key/value pairs for associative array",
                     ));
                 }
-                let mut map = if append { old.clone() } else { BTreeMap::new() };
+                let mut map = if append && !param.live_options {
+                    old.clone()
+                } else {
+                    BTreeMap::new()
+                };
                 for pair in pairs.as_chunks::<2>().0 {
                     map.insert(pair[0].clone(), pair[1].clone());
                 }

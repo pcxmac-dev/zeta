@@ -343,7 +343,11 @@ impl Shell<'_> {
                 i = start + 1;
             }
         }
-        let mut map = if flags.contains('K')
+        let local_options = assoc == Some("options")
+            && !self.scopes.is_empty()
+            && self.current("options").live_options;
+        let mut map = if !local_options
+            && flags.contains('K')
             && let Some(Data::Association(m)) = assoc.and_then(|n| self.get(n))
         {
             m
@@ -373,11 +377,22 @@ impl Shell<'_> {
             }
         }
         if let Some(p) = assoc {
+            let parameter = if local_options {
+                let saved = self.snapshot(p);
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .entry(p.into())
+                    .or_insert(saved);
+                Parameter::default()
+            } else {
+                self.current(p)
+            };
             self.store_param(
                 p,
                 Parameter {
                     data: Data::Association(map),
-                    ..self.current(p)
+                    ..parameter
                 },
                 fds,
             )?;
