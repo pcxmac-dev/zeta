@@ -15,6 +15,10 @@ impl Default for Data {
     }
 }
 impl Data {
+    fn retain_unique(values: &mut Vec<Vec<u8>>) {
+        let mut seen = HashSet::new();
+        values.retain(|v| seen.insert(v.clone()));
+    }
     pub fn fields(self) -> Vec<Vec<u8>> {
         match self {
             Self::Scalar(v) => vec![v],
@@ -433,17 +437,24 @@ impl Shell<'_> {
         if param.unique
             && let Data::Array(vals) = &mut param.data
         {
-            let mut seen = HashSet::new();
-            vals.retain(|v| seen.insert(v.clone()));
+            Data::retain_unique(vals);
         }
         if let Some((peer, sep)) = &param.tied_to {
             let mut other = self.current(peer);
-            other.data = match &param.data {
-                Data::Scalar(v) => Data::Array(v.split(|c| c == sep).map(<[u8]>::to_vec).collect()),
-                Data::Array(v) => Data::Scalar(v.join(sep)),
-                _ => return Err(Fault::error("invalid tied parameter type")),
-            };
             if other.tied_to.as_ref().is_some_and(|(n, _)| n == name) {
+                other.data = match &mut param.data {
+                    Data::Scalar(v) => {
+                        let mut fields: Vec<_> =
+                            v.split(|c| c == sep).map(<[u8]>::to_vec).collect();
+                        if param.unique {
+                            Data::retain_unique(&mut fields);
+                            *v = fields.join(sep);
+                        }
+                        Data::Array(fields)
+                    }
+                    Data::Array(v) => Data::Scalar(v.join(sep)),
+                    _ => return Err(Fault::error("invalid tied parameter type")),
+                };
                 self.store_single(peer, other)?;
             }
         }
@@ -1224,7 +1235,13 @@ impl Parameter {
         words.push(name.into());
         words.join(" ")
     }
-    pub fn declaration(&self, name: &str, one_per_line: bool, command: &str) -> Vec<u8> {
+    pub fn declaration(
+        &self,
+        name: &str,
+        one_per_line: bool,
+        command: &str,
+        peer: Option<&Parameter>,
+    ) -> Vec<u8> {
         let mut flags = String::new();
         match self.data {
             Data::Array(_) => flags.push('a'),
@@ -1245,6 +1262,9 @@ impl Parameter {
         }
         if self.exported && command != "export" {
             flags.push('x');
+        }
+        if peer.is_some() {
+            flags.push('T');
         }
         match self.number {
             Numeric::Integer(base) => {
@@ -1267,7 +1287,26 @@ impl Parameter {
             out.extend(flags.bytes());
             out.push(b' ');
         }
-        out.extend(self.assignment_text(name, one_per_line, false));
+        if let (Some(other), Some((peer_name, sep))) = (peer, &self.tied_to) {
+            let (scalar, array_name, array) = if matches!(self.data, Data::Array(_)) {
+                (peer_name.as_str(), name, self)
+            } else {
+                (name, peer_name.as_str(), other)
+            };
+            out.extend(scalar.bytes());
+            out.push(b' ');
+            out.extend(array.assignment_text(array_name, one_per_line, false));
+            if *sep != b':' {
+                out.push(b' ');
+                out.extend(declaration_word(if *sep == 0 {
+                    &[]
+                } else {
+                    std::slice::from_ref(sep)
+                }));
+            }
+        } else {
+            out.extend(self.assignment_text(name, one_per_line, false));
+        }
         out
     }
     pub fn assignment_text(&self, name: &str, one_per_line: bool, display: bool) -> Vec<u8> {
@@ -1283,6 +1322,9 @@ impl Parameter {
             return out;
         }
         let word = |v: &[u8]| {
+            if display && v.contains(&0) {
+                return expansion::dollar_quote(v, true);
+            }
             let quoted = declaration_word(v);
             if !display {
                 return quoted;

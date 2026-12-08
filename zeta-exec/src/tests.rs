@@ -593,6 +593,25 @@ fn errreturn_stops_a_function_called_from_a_test() {
 }
 
 #[test]
+fn uniqueness_on_a_tied_scalar_updates_both_values_and_keeps_distinct_attributes() {
+    expect(
+        r"typeset -T bytes=$'x\0y\0x' parts ''; typeset -U bytes; typeset -p parts; typeset -m bytes",
+        0,
+        "typeset -aT bytes parts=( x y ) ''\nbytes=$'x\\C-@y'\n",
+    );
+    expect(
+        r"typeset -T bytes=$'a\x83b\x83a' parts $'\x83'; typeset -U bytes; print -l $parts; [[ $bytes = $'a\x83b' ]]",
+        0,
+        "a\nb\n",
+    );
+    expect(
+        "f() { typeset -T LABELS=a,b,a labels ','; typeset -U LABELS; print \"$LABELS\" \"$labels\"; typeset -p LABELS labels; print ${(t)LABELS} ${(t)labels}; LABELS=b,a,b; print \"$LABELS\"; typeset +U LABELS; LABELS=a,a; print \"$labels\" }; f",
+        0,
+        "a,b a b\ntypeset -UT LABELS labels=( a b ) ,\ntypeset -aT LABELS labels=( a b ) ,\nscalar-local-tied-unique array-local-tied\nb,a\na a\n",
+    );
+}
+
+#[test]
 fn errreturn_rechecks_failed_functions_in_each_caller() {
     expect(
         "setopt errreturn; trap 'print zerr' ZERR; g() { y=${ false; print r }; print in-g $y; }; g; print after",

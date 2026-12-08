@@ -381,10 +381,11 @@ fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
     out
 }
 
-fn dollar_quote(s: &[u8]) -> Vec<u8> {
+pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
     let mut out = b"$'".to_vec();
     for (i, &b) in s.iter().enumerate() {
         match b {
+            0 if display_control_nul => out.extend(br"\C-@"),
             b'\n' => out.extend(b"\\n"),
             b'\t' => out.extend(b"\\t"),
             b'\r' => out.extend(b"\\r"),
@@ -1569,10 +1570,11 @@ impl Shell<'_> {
             return Ok(Data::Scalar(length.to_string().into_bytes()));
         }
         if flags.contains('t') {
+            let param = self.current(name);
             let kind = match data {
                 Data::Association(_) => "association",
                 Data::Array(_) => "array",
-                _ => match self.current(name).number {
+                _ => match param.number {
                     params::Numeric::None => "scalar",
                     params::Numeric::Integer(_) => "integer",
                     _ => "float",
@@ -1582,8 +1584,14 @@ impl Shell<'_> {
             if self.scopes.iter().any(|s| s.contains_key(name)) {
                 text.push_str("-local");
             }
-            if self.current(name).exported {
+            if param.tied_to.is_some() {
+                text.push_str("-tied");
+            }
+            if param.exported {
                 text.push_str("-export");
+            }
+            if param.unique {
+                text.push_str("-unique");
             }
             return Ok(Data::Scalar(text.into_bytes()));
         }
@@ -1721,7 +1729,7 @@ impl Shell<'_> {
             if flags.contains("qqqq")
                 || flags.contains("q+") && field.iter().any(u8::is_ascii_control)
             {
-                *field = dollar_quote(field);
+                *field = dollar_quote(field, false);
             } else if flags.contains("qq")
                 || (flags.contains("q-") || flags.contains("q+")) && quote_bytes(field) != *field
             {

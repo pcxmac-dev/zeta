@@ -576,6 +576,7 @@ impl Shell<'_> {
         let mut precision = None;
         let mut width = 0;
         let mut keys = vec![];
+        let mut tie_separator = None;
         for arg in args {
             match arg {
                 Operand::Word(v)
@@ -606,6 +607,10 @@ impl Shell<'_> {
                     }
                 }
                 Operand::Word(v) => {
+                    if flags.contains('T') && keys.len() == 2 && tie_separator.is_none() {
+                        tie_separator = Some(v.first().copied().unwrap_or(0));
+                        continue;
+                    }
                     let s = String::from_utf8_lossy(&v);
                     if keys.is_empty()
                         && flags.ends_with(['i', 'F', 'E', 'R', 'Z'])
@@ -705,14 +710,10 @@ impl Shell<'_> {
             return Ok(0);
         }
         let tie = if flags.contains('T') {
-            if !(2..=3).contains(&keys.len()) {
+            if keys.len() != 2 {
                 return Err(Fault::error("typeset -T requires a scalar and an array"));
             }
-            let sep = if keys.len() == 3 {
-                keys.pop().unwrap().0.bytes().next().unwrap_or(0)
-            } else {
-                b':'
-            };
+            let sep = tie_separator.unwrap_or(b':');
             Some((keys[0].0.clone(), keys[1].0.clone(), sep))
         } else {
             None
@@ -735,7 +736,11 @@ impl Shell<'_> {
                 } else {
                     "typeset"
                 };
-                out.write_all(&p.declaration(name, precision == Some(1), command))?;
+                let peer = p
+                    .tied_to
+                    .as_ref()
+                    .and_then(|(other, _)| self.variables.get(other));
+                out.write_all(&p.declaration(name, precision == Some(1), command, peer))?;
                 writeln!(out)?;
                 continue;
             }
@@ -802,7 +807,7 @@ impl Shell<'_> {
             }
             p.hide_special = (p.hide_special || flags.contains('h')) && !remove.contains('h');
             p.hide_value = (p.hide_value || flags.contains('H')) && !remove.contains('H');
-            p.unique |= flags.contains('U');
+            p.unique = (p.unique || flags.contains('U')) && !remove.contains('U');
             if flags.contains('A') {
                 if !matches!(p.data, Data::Association(_)) {
                     p.data = Data::Association(BTreeMap::new());
