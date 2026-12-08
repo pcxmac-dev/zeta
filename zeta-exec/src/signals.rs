@@ -225,7 +225,19 @@ impl Shell<'_> {
         if matches!(self.jump, None | Some(Jump::Funcnest))
             || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error)
         {
-            self.last = status;
+            // A failed EXIT handler supplies the status on normal completion.
+            // An exit already in progress keeps its chosen status.
+            let explicit_exit = matches!(jump, Some(Jump::Exit | Jump::DeferredExit(_)))
+                && self.explicit_exit_status.is_some();
+            self.last = if sig == "EXIT"
+                && self.jump == Some(Jump::Funcnest)
+                && !explicit_exit
+                && self.emulation != "sh"
+            {
+                1
+            } else {
+                status
+            };
             self.pipeline = pipeline;
             self.jump = jump;
         } else {

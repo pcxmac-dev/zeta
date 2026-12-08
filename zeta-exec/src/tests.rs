@@ -227,6 +227,37 @@ fn funcnest_in_a_signal_trap_honors_errexit() {
 }
 
 #[test]
+fn funcnest_in_an_exit_trap_sets_the_status() {
+    for (script, expected, output) in [
+        ("trap 'f' EXIT; echo body", 1, "body\n"),
+        ("trap 'f; echo lost' EXIT; true", 1, ""),
+        ("TRAPEXIT() { f }; echo body", 1, "body\n"),
+        (
+            "g() { trap 'f' EXIT; echo in-g }; g; echo after st=$?",
+            0,
+            "in-g\nafter st=1\n",
+        ),
+        ("trap 'f' EXIT; exit 5", 5, ""),
+        ("trap 'f' EXIT; { true } always { exit 5 }", 5, ""),
+        ("set -e; trap 'f' EXIT; exit 5", 5, ""),
+        ("set -e; trap 'f' EXIT; (exit 5)", 1, ""),
+        ("emulate sh; trap 'f' EXIT; true", 0, ""),
+    ] {
+        let (status, out, err) = eval(&format!("FUNCNEST=3; f() {{ f }}; {script}"));
+        assert_eq!(
+            (status.last, out.as_str()),
+            (expected, output),
+            "{script}: {err}"
+        );
+        assert_eq!(
+            err.matches("maximum nested function level reached").count(),
+            1,
+            "{script}: {err}"
+        );
+    }
+}
+
+#[test]
 fn glob_assign_recreates_only_parameters_assigned_a_pattern() {
     let dir = tempdir().unwrap();
     for name in ["item1", "item2"] {

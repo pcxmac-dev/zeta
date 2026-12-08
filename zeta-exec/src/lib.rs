@@ -237,6 +237,8 @@ struct Runtime {
     calls: usize,
     // A function entered since the last subshell boundary defers explicit exit.
     defer_exit: bool,
+    // The exit builtin's chosen status survives execution of an EXIT trap.
+    explicit_exit_status: Option<i32>,
     // A return or exit suspended while an always block runs.
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
@@ -689,6 +691,7 @@ fn runtime_from_environment(
         depth: 0,
         calls: 0,
         defer_exit: false,
+        explicit_exit_status: None,
         cleanup_status: None,
         in_eval: false,
         eval_line: None,
@@ -704,6 +707,7 @@ impl<'a> Shell<'a> {
         let mut child = self.clone();
         child.subshell_level += 1;
         child.defer_exit = false;
+        child.explicit_exit_status = None;
         // entersubsh resets exit_val to zero but inherits exit_pending.
         child.cleanup_status = match self.cleanup_status {
             Some(CleanupStatus::Exit(_)) => Some(CleanupStatus::Exit(0)),
@@ -1120,7 +1124,9 @@ impl<'a> Shell<'a> {
                             && self.options.contains("errexit")
                             && matches!(self.jump, None | Some(Jump::Return | Jump::Funcnest))
                         {
-                            if self.jump != Some(Jump::Return)
+                            if funcnest && let Some(status) = self.explicit_exit_status {
+                                self.last = status;
+                            } else if self.jump != Some(Jump::Return)
                                 && let Some(
                                     CleanupStatus::Exit(status) | CleanupStatus::Return(status),
                                 ) = self.cleanup_status
@@ -2042,10 +2048,13 @@ impl<'a> Shell<'a> {
                     [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
                     _ => return Err(Fault::error(format!("{name}: too many arguments"))),
                 };
-                self.jump = Some(if name == "exit" && self.defer_exit {
-                    Jump::DeferredExit(code)
-                } else if name == "exit" {
-                    Jump::Exit
+                self.jump = Some(if name == "exit" {
+                    self.explicit_exit_status = Some(code);
+                    if self.defer_exit {
+                        Jump::DeferredExit(code)
+                    } else {
+                        Jump::Exit
+                    }
                 } else {
                     Jump::Return
                 });
