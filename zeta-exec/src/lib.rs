@@ -612,6 +612,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "banghist",
             "equals",
             "evallineno",
+            "globalexport",
             "exec",
             "appendhistory",
             "multios",

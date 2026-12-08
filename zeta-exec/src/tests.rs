@@ -170,6 +170,35 @@ fn rooted_glob_exclusion_matches_an_absolute_path() {
 }
 
 #[test]
+fn global_export_respects_local_and_explicit_scope() {
+    expect(
+        "x=outer; y=outer; f() { typeset -x x=inside; typeset +g -x y=local; }; unsetopt globalexport; f; print $x $y; emulate zsh; f; print $x $y",
+        0,
+        "outer outer\ninside outer\n",
+    );
+    let (status, _, err) = eval("f() { local -n ptr[2]=var; }; f");
+    assert_eq!(
+        (status.last, err.as_str()),
+        (1, "f: ptr[2]: reference variable cannot be an array\n")
+    );
+}
+
+#[test]
+fn declaring_a_missing_referent_creates_it_in_the_current_frame() {
+    let (status, out, err) = eval(
+        "f() { local -n p=dest; p=first; typeset -p dest; unset p; typeset p=(second third); typeset -p dest; unset p; typeset -p dest; print $?; }; f; typeset -p dest",
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            1,
+            "typeset -g dest=first\ntypeset -a dest=( second third )\n0\n",
+            "zsh:typeset:1: no such variable: dest\n"
+        )
+    );
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

@@ -601,6 +601,7 @@ impl Shell<'_> {
         for opt in [
             "equals",
             "evallineno",
+            "globalexport",
             "cshnullglob",
             "functionargzero",
             "posixargzero",
@@ -624,9 +625,8 @@ impl Shell<'_> {
             let enable = match opt {
                 "glob" => true,
                 "cshnullglob" => mode == "csh",
-                "equals" | "evallineno" | "functionargzero" | "multios" | "bareglobqual" => {
-                    mode == "zsh"
-                }
+                "equals" | "evallineno" | "globalexport" | "functionargzero" | "multios"
+                | "bareglobqual" => mode == "zsh",
                 "promptpercent" | "nomatch" | "badpattern" => matches!(mode, "zsh" | "csh"),
                 "typesetsilent" | "promptsubst" | "shwordsplit" | "ksharrays" | "ignorebraces"
                 | "posixstrings" => {

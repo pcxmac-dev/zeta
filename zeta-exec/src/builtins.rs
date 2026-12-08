@@ -196,6 +196,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "glob",
     "evallineno",
     "globassign",
+    "globalexport",
     "globdots",
     "globsubst",
     "histexpiredupsfirst",
@@ -953,6 +954,9 @@ impl Shell<'_> {
             let mut p = self.current(name);
             if flags.contains('p') {
                 if !self.variables.contains_key(name) && self.get(name).is_none() {
+                    if self.scopes.iter().any(|scope| scope.contains_key(name)) {
+                        continue;
+                    }
                     status = self.report_at(
                         Fault {
                             builtin: Some("typeset"),
@@ -1002,7 +1006,18 @@ impl Shell<'_> {
             let mut declare_unset = value.is_none()
                 && self.options.contains("typesettounset")
                 && self.get(name).is_none();
-            if !self.scopes.is_empty() && !flags.contains('g') && kind != "export" {
+            if flags.contains('n') && target != name {
+                return Err(Fault::error(format!(
+                    "{target}: reference variable cannot be an array"
+                )));
+            }
+            let global = flags.contains('g')
+                || kind == "export"
+                || kind != "local"
+                    && flags.contains('x')
+                    && !remove.contains('g')
+                    && self.options.contains("globalexport");
+            if !self.scopes.is_empty() && !global {
                 if target != name && !self.scopes.last().unwrap().contains_key(name) {
                     return Err(Fault {
                         builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
@@ -1052,9 +1067,6 @@ impl Shell<'_> {
                 continue;
             }
             if flags.contains('n') {
-                if target != name {
-                    return Err(Fault::error("reference variable cannot be an array"));
-                }
                 if flags.chars().any(|c| !"nghHru".contains(c)) {
                     return Err(Fault::error("invalid named reference"));
                 }
@@ -1077,6 +1089,22 @@ impl Shell<'_> {
                     self.set_reference(name, data, p, fds)?;
                 }
                 continue;
+            }
+            if p.reference_depth.is_some()
+                && !global
+                && value.is_some()
+                && flags.is_empty()
+                && remove.is_empty()
+            {
+                let (dest, hidden) = self.reference_binding(name)?;
+                if dest != name && hidden.is_none() && self.get(&dest).is_none() {
+                    let saved = self.snapshot(&dest);
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.entry(dest).or_insert(saved);
+                    }
+                    // The declaration creates the referent in this frame.
+                    p.reference_depth = Some(self.scopes.len());
+                }
             }
             if remove.contains('n') && p.reference_depth.take().is_some() {
                 // The reference stores its target's name even when the target is unset.
