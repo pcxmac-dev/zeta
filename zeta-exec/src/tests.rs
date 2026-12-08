@@ -6,6 +6,15 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn function_listing_formats_always_and_anonymous_calls_with_arguments() {
+    expect(
+        r#"f() { { :; } always { function { print "$1"; } 'two words' ""; }; }; functions f"#,
+        0,
+        "f () {\n\t{\n\t\t:\n\t} always {\n\t\t() {\n\t\t\tprint \"$1\"\n\t\t} 'two words' \"\"\n\t}\n}\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

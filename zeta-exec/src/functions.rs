@@ -168,6 +168,14 @@ fn pipeline_text(
                 out.push('{');
                 (body, '}')
             }
+            Form::Always { body, cleanup } => {
+                out.push('{');
+                list_text(body, indent, depth + 1, documents, out);
+                out.push('\n');
+                out.push_str(&indent.repeat(depth));
+                out.push_str("} always {");
+                (cleanup, '}')
+            }
             Form::Subshell(body) => {
                 out.push('(');
                 (body, ')')
@@ -177,12 +185,16 @@ fn pipeline_text(
                 body,
                 traced: false,
                 ..
-            } if !names.is_empty() => {
+            } => {
                 if names.len() > 1 {
                     out.push_str("function ");
                 }
                 out.push_str(&names.join(" "));
-                out.push_str(if names.len() == 1 { " () {" } else { " {" });
+                out.push_str(match names.len() {
+                    0 => "() {",
+                    1 => " () {",
+                    _ => " {",
+                });
                 (body, '}')
             }
             _ => {
@@ -194,6 +206,12 @@ fn pipeline_text(
         out.push('\n');
         out.push_str(&indent.repeat(depth));
         out.push(close);
+        if let Form::Function { arguments, .. } = &cmd.form {
+            for arg in arguments {
+                out.push(' ');
+                out.push_str(arg);
+            }
+        }
     }
 }
 
