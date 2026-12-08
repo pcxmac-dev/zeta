@@ -290,6 +290,7 @@ mod tests {
                 Path::new("."),
                 &Descriptors::new(),
                 &environment,
+                &environment,
                 Launch::Inherited,
             );
             assert_eq!(

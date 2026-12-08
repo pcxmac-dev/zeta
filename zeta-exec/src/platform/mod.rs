@@ -65,6 +65,60 @@ pub(crate) enum JobState {
     Done(i32),
 }
 
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq)]
+enum ScriptHeader<'a> {
+    Shell,
+    Interpreter(&'a [u8], Option<&'a [u8]>),
+}
+
+#[cfg(any(unix, test))]
+fn script_header(bytes: &[u8]) -> Option<ScriptHeader<'_>> {
+    if let Some(line) = bytes.strip_prefix(b"#!") {
+        let end = line.iter().position(|&b| b == b'\n')?;
+        let line = line[..end].trim_ascii();
+        if line.is_empty() || line.contains(&0) {
+            return None;
+        }
+        let split = line
+            .iter()
+            .position(|b| matches!(b, b' ' | b'\t'))
+            .unwrap_or(line.len());
+        let arg = line[split..].trim_ascii();
+        return Some(ScriptHeader::Interpreter(
+            &line[..split],
+            (!arg.is_empty()).then_some(arg),
+        ));
+    }
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        let end = bytes[..nul].iter().rposition(|&b| b == b'\n')?;
+        let complete = &bytes[..end];
+        if !complete
+            .iter()
+            .any(|b| b.is_ascii_lowercase() || matches!(b, b'$' | b'`'))
+        {
+            return None;
+        }
+    }
+    Some(ScriptHeader::Shell)
+}
+
+#[cfg(test)]
+#[test]
+fn script_fallback_distinguishes_binary_text_and_interpreter_arguments() {
+    assert_eq!(
+        script_header(b"#!runner -a b\nbody"),
+        Some(ScriptHeader::Interpreter(b"runner", Some(b"-a b")))
+    );
+    assert_eq!(script_header(b"echo done"), Some(ScriptHeader::Shell));
+    assert_eq!(
+        script_header(b"echo done\n\0data"),
+        Some(ScriptHeader::Shell)
+    );
+    assert_eq!(script_header(b"\x7fELF\0"), None);
+    assert_eq!(script_header(b"#!truncated"), None);
+}
+
 impl JobState {
     pub fn exit_status(self) -> Option<i32> {
         match self {
@@ -422,6 +476,7 @@ pub(crate) fn spawn(
                 cwd,
                 fds,
                 &child_environment,
+                environment,
                 launch,
             );
         }
@@ -432,6 +487,8 @@ pub(crate) fn spawn(
             cwd,
             fds,
             &child_environment,
+            #[cfg(unix)]
+            environment,
             launch,
         ) {
             Ok(child) => return Ok(child),

@@ -202,6 +202,80 @@ impl Drop for Attributes {
     }
 }
 
+struct ScriptCommand {
+    path: CString,
+    argv: Vec<CString>,
+    shebang: bool,
+}
+
+impl ScriptCommand {
+    fn prepare(script: &Path, args: &[&OsStr], cwd: &Path, search: &Environment) -> Option<Self> {
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(script)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = [0u8; 128];
+        let count = file.read(&mut bytes).ok()?;
+        let header = script_header(&bytes[..count])?;
+        let (path, zero, arg) = match header {
+            ScriptHeader::Shell => (PathBuf::from("/bin/sh"), OsStr::new("sh"), None),
+            ScriptHeader::Interpreter(name, arg) => {
+                let name = OsStr::from_bytes(name);
+                let path = paths(name, cwd, search)
+                    .into_iter()
+                    .find(|p| p.is_file() && check_execute(p).is_ok())?;
+                (path, name, arg.map(OsStr::from_bytes))
+            }
+        };
+        let argv = std::iter::once(zero)
+            .chain(arg)
+            .chain([script.as_os_str()])
+            .chain(args.iter().copied())
+            .map(cstr)
+            .collect::<io::Result<Vec<_>>>()
+            .ok()?;
+        Some(Self {
+            path: cstr(path.as_os_str()).ok()?,
+            argv,
+            shebang: matches!(header, ScriptHeader::Interpreter(..)),
+        })
+    }
+
+    fn retry(&self, errno: i32) -> bool {
+        errno == libc::ENOEXEC || self.shebang && errno == libc::ENOENT
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fallback_keeps_the_script_path_and_argument_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("-script");
+    std::fs::write(&path, b"echo done\n").unwrap();
+    let args = [OsStr::new("two words"), OsStr::new("")];
+    let cmd = ScriptCommand::prepare(&path, &args, dir.path(), &Environment::default()).unwrap();
+    assert!(cmd.retry(libc::ENOEXEC));
+    assert!(!cmd.retry(libc::EACCES));
+    assert!(!cmd.retry(libc::ENOENT));
+    assert_eq!(cmd.path.as_bytes(), b"/bin/sh");
+    let av: Vec<_> = cmd.argv.iter().map(|s| s.as_bytes()).collect();
+    assert_eq!(
+        av,
+        [
+            b"sh".as_slice(),
+            path.as_os_str().as_bytes(),
+            b"two words",
+            b""
+        ]
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     path: &Path,
     name: &OsStr,
@@ -209,8 +283,10 @@ pub(super) fn spawn(
     cwd: &Path,
     fds: &Descriptors,
     environment: &Environment,
+    search: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
+    let interpreter = ScriptCommand::prepare(path, args, cwd, search);
     #[cfg(target_os = "linux")]
     {
         if environment.replace_process {
@@ -223,14 +299,35 @@ pub(super) fn spawn(
                 environment,
                 launch,
                 environment.creation_mask,
+                interpreter.as_ref(),
             );
         }
         environment.with_creation_mask(|fallback| {
-            spawn_child(path, name, args, cwd, fds, environment, launch, fallback)
+            spawn_child(
+                path,
+                name,
+                args,
+                cwd,
+                fds,
+                environment,
+                launch,
+                fallback,
+                interpreter.as_ref(),
+            )
         })
     }
     #[cfg(not(target_os = "linux"))]
-    spawn_child(path, name, args, cwd, fds, environment, launch, None)
+    spawn_child(
+        path,
+        name,
+        args,
+        cwd,
+        fds,
+        environment,
+        launch,
+        None,
+        interpreter.as_ref(),
+    )
 }
 
 const CHILD_DEFAULT_SIGNALS: [i32; 7] = [
@@ -253,6 +350,7 @@ fn spawn_child(
     environment: &Environment,
     launch: Launch<'_>,
     _fallback_mask: Option<u32>,
+    interpreter: Option<&ScriptCommand>,
 ) -> io::Result<Child> {
     #[cfg(all(test, target_os = "linux"))]
     let probe = environment.probe_spawn_mask;
@@ -280,6 +378,17 @@ fn spawn_child(
     };
     let argvp = pointers(&argv);
     let envp = pointers(&environment);
+    let fallback = interpreter.map(|cmd| (cmd, pointers(&cmd.argv)));
+    // Both vectors are owned in the parent before fork or descriptor remapping.
+    let exec = || unsafe {
+        libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if let Some((cmd, av)) = &fallback
+            && cmd.retry(errno)
+        {
+            libc::execve(cmd.path.as_ptr(), av.as_ptr().cast(), envp.as_ptr().cast());
+        }
+    };
     // Both launchers use the same argv, environment and snapshot of the source fds.
     let min = fds
         .keys()
@@ -326,7 +435,7 @@ fn spawn_child(
                     libc::close(*fd);
                 }
             }
-            libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
+            exec();
             let error = io::Error::last_os_error();
             let message = format!("{}: {}\n", path.to_string_lossy(), error);
             libc::write(2, message.as_ptr().cast(), message.len());
@@ -350,9 +459,7 @@ fn spawn_child(
             launch,
             _fallback_mask,
             ignore_interrupt,
-            || unsafe {
-                libc::execve(path.as_ptr(), argvp.as_ptr().cast(), envp.as_ptr().cast());
-            },
+            exec,
         );
     }
     // SAFETY: each opaque object is initialized before use and destroyed by its
@@ -421,14 +528,23 @@ fn spawn_child(
         if let Some(probe) = probe {
             return Err(probe(None));
         }
-        check(libc::posix_spawn(
-            &mut pid,
-            path.as_ptr(),
-            &actions.0,
-            &attrs.0,
-            argvp.as_ptr(),
-            envp.as_ptr(),
-        ))?;
+        let mut launch = |path: &CString, argv: &[*mut libc::c_char]| {
+            libc::posix_spawn(
+                &mut pid,
+                path.as_ptr(),
+                &actions.0,
+                &attrs.0,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        };
+        let mut errno = launch(&path, &argvp);
+        if let Some((cmd, av)) = &fallback
+            && cmd.retry(errno)
+        {
+            errno = launch(&cmd.path, av);
+        }
+        check(errno)?;
         Ok(Child(pid))
     }
 }
