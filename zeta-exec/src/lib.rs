@@ -59,7 +59,7 @@ pub struct Status {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Jump {
     Exit,
-    DeferredExit,
+    DeferredExit(i32),
     EndEval,
     EndInput,
     Return,
@@ -1014,7 +1014,7 @@ impl<'a> Shell<'a> {
                 self.jump,
                 Some(
                     Jump::Exit
-                        | Jump::DeferredExit
+                        | Jump::DeferredExit(_)
                         | Jump::ErrReturn { .. }
                         | Jump::EndEval
                         | Jump::EndInput
@@ -1286,8 +1286,11 @@ impl<'a> Shell<'a> {
                     return Ok(code);
                 }
                 let jump = self.jump.take();
-                self.list(cleanup, fds);
-                if self.jump.is_none() || jump == Some(Jump::DeferredExit) {
+                let cleanup_status = self.list(cleanup, fds);
+                if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
+                    return Ok(cleanup_status);
+                }
+                if self.jump.is_none() || matches!(jump, Some(Jump::DeferredExit(_))) {
                     self.jump = jump;
                 }
                 Ok(code)
@@ -1427,7 +1430,10 @@ impl<'a> Shell<'a> {
         }
         self.defer_exit = outer_defer_exit;
         match self.jump {
-            Some(Jump::DeferredExit) if !outer_defer_exit => self.jump = Some(Jump::Exit),
+            Some(Jump::DeferredExit(code)) if !outer_defer_exit => {
+                self.jump = Some(Jump::Exit);
+                status = Ok(code);
+            }
             Some(Jump::ErrReturn { trapped }) => {
                 // A dispatched ZERR handles this failure for the callers too.
                 self.error_handled = trapped;
@@ -1497,7 +1503,7 @@ impl<'a> Shell<'a> {
                     _ => return Err(Fault::error(format!("{name}: too many arguments"))),
                 };
                 self.jump = Some(if name == "exit" && self.defer_exit {
-                    Jump::DeferredExit
+                    Jump::DeferredExit(code)
                 } else if name == "exit" {
                     Jump::Exit
                 } else {

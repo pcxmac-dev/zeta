@@ -469,6 +469,30 @@ fn invalid_test_patterns_and_set_options_end_the_current_script() {
 #[test]
 fn top_level_errreturn_exits_before_always_cleanup() {
     expect(
+        "f() { { exit 3 } always { exit 7 }; }; f; print after",
+        7,
+        "",
+    );
+    expect(
+        "f() { { exit 3 } always { return 7 }; }; f; print after",
+        3,
+        "",
+    );
+    expect(
+        "setopt errexit; f() { { exit 3 } always { false }; }; f",
+        1,
+        "",
+    );
+    expect(
+        "setopt errexit; f() { { false } always { print unreachable }; }; f",
+        1,
+        "",
+    );
+    let (status, out, err) =
+        eval("f() { { print ${absent?missing} } always { print unreachable }; }; f");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(err.contains("missing"), "{err}");
+    expect(
         "f() { { exit 3 } always { print cleanup; }; }; f; print after",
         3,
         "cleanup\n",
