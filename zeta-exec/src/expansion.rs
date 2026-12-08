@@ -1231,6 +1231,7 @@ impl Shell<'_> {
         let mut lex_flags = String::new();
         let mut left_pad = None;
         let mut right_pad = None;
+        let mut occurrence = 1;
         if expr.starts_with('(') {
             let mut it = expr[1..].char_indices();
             loop {
@@ -1239,9 +1240,19 @@ impl Shell<'_> {
                     expr = &expr[i + 2..];
                     break;
                 }
-                if matches!(c, 's' | 'j' | 'g' | 'Z' | 'l' | 'r') {
+                if matches!(c, 's' | 'j' | 'g' | 'Z' | 'l' | 'r' | 'I') {
                     let (_, delim) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
                     let sep = flag_arg(&mut it, delim)?;
+                    if c == 'I' {
+                        let raw = self.scalar(&sep, fds)?;
+                        occurrence = self
+                            .math(&String::from_utf8_lossy(&raw))?
+                            .integer()
+                            .unsigned_abs()
+                            .max(1);
+                        flags.push(c);
+                        continue;
+                    }
                     if matches!(c, 'l' | 'r') {
                         let expr = self.scalar(&sep, fds)?;
                         let width = self
@@ -1814,8 +1825,19 @@ impl Shell<'_> {
                 } else if op == b'/' {
                     let mut out = vec![];
                     let mut i = 0;
+                    let mut skip = occurrence - 1;
                     loop {
                         if let Some(end) = self.match_at(&pat, &subject, i, replacement_end, fds)? {
+                            if skip > 0 {
+                                skip -= 1;
+                                if i == count {
+                                    break;
+                                }
+                                let next = if longest { end.max(i + 1) } else { i + 1 };
+                                out.extend(subject.slice(i..next));
+                                i = next;
+                                continue;
+                            }
                             out.extend(self.scalar(repl, fds)?);
                             if !longest {
                                 out.extend(subject.slice(end..count));
@@ -1851,11 +1873,15 @@ impl Shell<'_> {
                     let last_start = if op == b'#' && !substring { 0 } else { count };
                     let reverse = op == b'%' && (substring || !longest);
                     let mut matched = None;
+                    let mut remaining = if substring { occurrence } else { 1 };
                     for offset in 0..=last_start {
                         let start = if reverse { count - offset } else { offset };
                         if let Some(stop) = self.match_at(&pat, &subject, start, end, fds)? {
-                            matched = Some(start..stop);
-                            break;
+                            remaining -= 1;
+                            if remaining == 0 {
+                                matched = Some(start..stop);
+                                break;
+                            }
                         }
                     }
                     let span = matched.unwrap_or(0..0);

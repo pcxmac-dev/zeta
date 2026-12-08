@@ -691,7 +691,7 @@ impl Shell<'_> {
                 let arg = remaining.get(field).map_or(&[][..], Vec::as_slice);
                 let mut stop = false;
                 let mut text = match spec {
-                    b's' => arg[..precision.unwrap_or(arg.len()).min(arg.len())].into(),
+                    b's' => arg.to_vec(),
                     b'q' => expansion::quote_bytes(arg),
                     b'b' => {
                         let mut out = vec![];
@@ -790,7 +790,28 @@ impl Shell<'_> {
                         });
                     }
                 };
-                let padding = (width.unsigned_abs() as usize).saturating_sub(text.len());
+                let mut length = text.len();
+                if matches!(spec, b's' | b'b') {
+                    let limit = precision.unwrap_or(usize::MAX);
+                    if self.options.contains("multibyte") && (width != 0 || precision.is_some()) {
+                        let units = text.utf8_chunks().flat_map(|chunk| {
+                            chunk
+                                .valid()
+                                .chars()
+                                .map(char::len_utf8)
+                                .chain(std::iter::repeat_n(1, chunk.invalid().len()))
+                        });
+                        let (chars, bytes) = units
+                            .take(limit)
+                            .fold((0, 0), |(n, bytes), size| (n + 1, bytes + size));
+                        text.truncate(bytes);
+                        length = chars;
+                    } else {
+                        text.truncate(limit);
+                        length = text.len();
+                    }
+                }
+                let padding = (width.unsigned_abs() as usize).saturating_sub(length);
                 if width < 0 || flags.contains(&b'-') {
                     text.resize(text.len() + padding, b' ');
                 } else if precision.is_none()

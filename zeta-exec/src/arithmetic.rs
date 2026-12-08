@@ -334,7 +334,7 @@ impl<'a> Parser<'a, '_, '_> {
         if active {
             if !name.contains('[')
                 && match self.shell.get(name) {
-                    None => true,
+                    None => !self.shell.options.contains("posixidentifiers"),
                     Some(Data::Array(_)) => {
                         !self.shell.options.contains("ksharrays")
                             && self.shell.current(name).tied_to.is_none()

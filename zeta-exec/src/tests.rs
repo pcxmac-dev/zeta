@@ -25,6 +25,19 @@ fn file_substitution_preserves_bytes_scope_and_command_lifetime() {
     );
 }
 
+#[test]
+fn recursive_qualifiers_and_file_substitutions_reach_their_depth_checks() {
+    for (call, expected) in [
+        (": *(Ne:f:)", "glob qualifier nested too deeply"),
+        (": =(f)", "substitution nested too deeply"),
+    ] {
+        let (_, _, err) = eval(&format!(
+            "integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
+        ));
+        assert!(err.contains(expected), "{call}: {err}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn substitution_pipe_paths_and_child_descriptors_refer_to_the_same_pipe() {
@@ -146,6 +159,33 @@ fn arithmetic_reports_trailing_parentheses_after_expanding_a_parameter() {
     assert_eq!(
         err.matches("bad math expression: unexpected ')'").count(),
         2
+    );
+}
+
+#[test]
+fn indexed_pattern_flags_select_overlapping_or_global_matches() {
+    expect(
+        "s=aaaa; print ${(SI:1+1:BEN)s#aa}; print ${(I:2:)s/aa/X}; print ${(I:2:)s//aa/X}; print ${(SI:8:N)s#aa}",
+        0,
+        "2 4 2\naXa\naaX\n0\n",
+    );
+}
+
+#[test]
+fn posix_identifiers_creates_scalars_for_untyped_arithmetic_assignments() {
+    expect(
+        "((a=2)); setopt posix_identifiers; ((b=3)); integer c; ((c=4)); print ${(t)a} ${(t)b} ${(t)c}",
+        0,
+        "integer scalar integer\n",
+    );
+}
+
+#[test]
+fn printf_counts_characters_after_decoding_percent_b() {
+    expect(
+        r#"printf '<%4.2s><%-4.2b>\n' é界x '\u754céx'; unsetopt multibyte; printf '<%3.2s>' é界x"#,
+        0,
+        "<  é界><界é  >\n< é>",
     );
 }
 
