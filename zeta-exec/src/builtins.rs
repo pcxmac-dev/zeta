@@ -2387,7 +2387,9 @@ impl Shell<'_> {
                 right,
             } => {
                 let left = self.scalar(left, fds)?;
-                if *operator == "=~" {
+                if matches!(*operator, "=~" | "-regex-match")
+                    && self.modules.resolve('C', "regex-match")
+                {
                     let pattern = self.scalar(right, fds)?;
                     return self.regex_condition(&left, &pattern, fds);
                 }
@@ -2408,27 +2410,82 @@ impl Shell<'_> {
         }
     }
     fn regex_condition(&mut self, text: &[u8], pattern: &[u8], fds: &Descriptors) -> Result<bool> {
-        let re = regex::bytes::RegexBuilder::new(&String::from_utf8_lossy(pattern))
-            .case_insensitive(!self.options.contains("casematch"))
-            .dot_matches_new_line(true)
-            .build()
-            .map_err(|e| Fault::error(format!("failed to compile regex: {e}")))?;
-        let Some(captures) = re.captures(text) else {
+        use onig::{
+            EncodedBytes, EncodedChars, MatchParam, Regex, RegexOptions, Region, SearchOptions,
+            Syntax,
+        };
+        let mut options =
+            RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
+        if !self.options.contains("casematch") {
+            options |= RegexOptions::REGEX_OPTION_IGNORECASE;
+        }
+        let encoding = if self.options.contains("multibyte")
+            && std::str::from_utf8(pattern).is_ok()
+            && std::str::from_utf8(text).is_ok()
+        {
+            "".encoding()
+        } else {
+            EncodedBytes::ascii(b"").encoding()
+        };
+        let re = match Regex::with_options_and_encoding(
+            EncodedBytes::from_parts(pattern, encoding),
+            options,
+            Syntax::posix_extended(),
+        ) {
+            Ok(re) => re,
+            Err(err) => {
+                self.report_at(
+                    Fault::error(format!("failed to compile regex: {err}")),
+                    fds,
+                    self.line,
+                );
+                return Ok(false);
+            }
+        };
+        let haystack = || EncodedBytes::from_parts(text, encoding);
+        let Some(start) = re
+            .search_with_param(
+                haystack(),
+                0,
+                text.len(),
+                SearchOptions::empty(),
+                None,
+                MatchParam::default(),
+            )
+            .map_err(|e| Fault::error(e.to_string()))?
+        else {
             return Ok(false);
         };
+        // POSIX ERE chooses the longest match at the earliest starting point.
+        let mut captures = Region::new();
+        let longest =
+            SearchOptions::from_bits_retain(RegexOptions::REGEX_OPTION_FIND_LONGEST.bits());
+        re.match_with_param(
+            haystack(),
+            start,
+            longest,
+            Some(&mut captures),
+            MatchParam::default(),
+        )
+        .map_err(|e| Fault::error(e.to_string()))?;
+
         let mut groups = vec![];
         let mut starts = vec![];
         let mut ends = vec![];
         let origin = i64::from(!self.options.contains("ksharrays"));
         let bash = self.options.contains("bashrematch");
-        let offset = |i| String::from_utf8_lossy(&text[..i]).chars().count() as i64 + origin;
-        for (i, group) in captures.iter().enumerate() {
-            let (value, begin, end) = group.map_or((vec![], -1, -1), |m| {
-                (
-                    m.as_bytes().to_vec(),
-                    offset(m.start()),
-                    offset(m.end()) - 1,
-                )
+        let multibyte = self.options.contains("multibyte");
+        let offset = |i| {
+            (if multibyte {
+                String::from_utf8_lossy(&text[..i]).chars().count()
+            } else {
+                i
+            }) as i64
+                + origin
+        };
+        for i in 0..captures.len() {
+            let (value, begin, end) = captures.pos(i).map_or((vec![], -1, -1), |(start, end)| {
+                (text[start..end].to_vec(), offset(start), offset(end) - 1)
             });
             if bash {
                 groups.push(value);

@@ -56,6 +56,20 @@ fn emulate_local_keeps_debug_traps_inside_the_call() {
 }
 
 #[test]
+fn regex_uses_the_longest_match_at_the_leftmost_start() {
+    let (s, out, err) = eval(
+        "bad='['; [[ x =~ $bad ]] || print missed; zmodload zsh/regex && [[ a -regex-match a ]] && print match",
+    );
+    assert_eq!((s.last, out.as_str()), (0, "missed\nmatch\n"));
+    assert!(err.contains("failed to compile regex"));
+    expect(
+        "x='aa zzz'; [[ $x =~ (a|aa|zzz) ]] && print $MATCH $match[1]; setopt bashrematch; [[ z =~ (x)?(z) ]] && print -l \"${BASH_REMATCH[@]}\"",
+        0,
+        "aa aa\nz\n\nz\n",
+    );
+}
+
+#[test]
 fn plugin_expansions_preserve_fields_positions_and_empty_arguments() {
     expect(
         r#"f() { print "$#/$*"; }; E=; f $=E x; unset E; f $=E x; E='p q'; f $=E x

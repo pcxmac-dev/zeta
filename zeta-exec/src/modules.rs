@@ -15,6 +15,7 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     ("zsh/complist", ""),
     ("zsh/zpty", "b:zpty"),
+    ("zsh/regex", "C:regex-match"),
     (
         "zsh/computil",
         "b:compdescribe b:comparguments b:compvalues b:compquote b:comptags b:comptry b:compfiles b:compgroups",

@@ -14,7 +14,7 @@ zeta-parse = { path = "../zeta-parse" }
 tempfile = { version = "3", default-features = false }
 libc = "0.2"
 unicode-width = "0.2"
-regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+onig = { version = "6.5.3", default-features = false }
 
 [dev-dependencies]
 xtask = { path = "../xtask" }
