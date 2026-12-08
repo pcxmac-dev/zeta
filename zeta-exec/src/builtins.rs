@@ -677,6 +677,10 @@ impl Shell<'_> {
                     && (!flags.contains('r') && kind != "readonly" || p.readonly)
                     && (!flags.contains('n') || p.reference_depth.is_some())
                 {
+                    if flags.contains('n') && matches!(&p.data, Data::Scalar(v) if v.is_empty()) {
+                        writeln!(platform::file(fds, 1)?, "{name}")?;
+                        continue;
+                    }
                     writeln!(
                         platform::file(fds, 1)?,
                         "{name}={}",

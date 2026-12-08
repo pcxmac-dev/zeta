@@ -440,22 +440,53 @@ impl Shell<'_> {
             Data::retain_unique(vals);
         }
         if let Some((peer, sep)) = &param.tied_to {
-            let mut other = self.current(peer);
-            if other.tied_to.as_ref().is_some_and(|(n, _)| n == name) {
+            // The tie belongs to one scope. A local with the peer's name can
+            // hide its binding without breaking the tie in the outer scope.
+            let depth = self
+                .scopes
+                .iter()
+                .rposition(|s| s.contains_key(name))
+                .map_or(0, |i| i + 1);
+            let hidden = self.scopes[depth..]
+                .iter()
+                .position(|s| s.contains_key(peer))
+                .map(|i| depth + i);
+            let other = match hidden {
+                Some(i) => self.scopes[i][peer].parameter.clone(),
+                None => self.variables.get(peer).cloned(),
+            };
+            if let Some(mut other) = other
+                && other.tied_to.as_ref().is_some_and(|(n, _)| n == name)
+            {
                 other.data = match &mut param.data {
                     Data::Scalar(v) => {
                         let mut fields: Vec<_> =
                             v.split(|c| c == sep).map(<[u8]>::to_vec).collect();
-                        if param.unique {
+                        if param.unique || other.unique {
                             Data::retain_unique(&mut fields);
                             *v = fields.join(sep);
                         }
                         Data::Array(fields)
                     }
-                    Data::Array(v) => Data::Scalar(v.join(sep)),
+                    Data::Array(v) => {
+                        if other.unique {
+                            Data::retain_unique(v);
+                        }
+                        Data::Scalar(v.join(sep))
+                    }
                     _ => return Err(Fault::error("invalid tied parameter type")),
                 };
-                self.store_single(peer, other)?;
+                if let Some(i) = hidden {
+                    let saved = self.scopes[i].get_mut(peer).unwrap();
+                    if other.exported
+                        && let Data::Scalar(bytes) = &other.data
+                    {
+                        saved.environment = Some(word::native(bytes)?.to_owned());
+                    }
+                    saved.parameter = Some(other);
+                } else {
+                    self.store_single(peer, other)?;
+                }
             }
         }
         self.store_single(name, param)
@@ -668,6 +699,14 @@ impl Shell<'_> {
         }
         if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
             return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        if index.is_none()
+            && matches!(param.data, Data::Association(_))
+            && matches!(data, Data::Scalar(_))
+            && !param.live_options
+            && !self.options.contains("ksharrays")
+        {
+            param.data = Data::default();
         }
         let index = match (&param.data, index) {
             (Data::Array(_), Some("@" | "*")) => {

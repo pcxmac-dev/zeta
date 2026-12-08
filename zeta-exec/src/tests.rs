@@ -10,6 +10,33 @@ fn eval(source: &str) -> (Status, String, String) {
     fs::create_dir(dir.path().join("sub")).unwrap();
     eval_at(source, dir.path())
 }
+
+#[test]
+fn tied_scalar_updates_the_array_hidden_by_a_local() {
+    expect(
+        "typeset -T LIST items=(one two one); f() { local -i items=7; typeset -gU LIST; print $items; }; f; print $LIST; print -l $items; items+=(three two); print $LIST",
+        0,
+        "7\none:two\none\ntwo\none:two:three\n",
+    );
+}
+
+#[test]
+fn scalar_append_replaces_an_ordinary_association() {
+    expect(
+        "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",
+        0,
+        "scalar two\ntwomore\n",
+    );
+}
+
+#[test]
+fn nameref_listing_omits_assignment_for_unbound_reference() {
+    expect(
+        "typeset -n ptr; typeset -n; ptr=target; typeset -n",
+        0,
+        "ptr\nptr=target\n",
+    );
+}
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
