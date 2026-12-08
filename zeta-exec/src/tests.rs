@@ -109,6 +109,32 @@ fn local_options_associations_shadow_the_live_table_until_return() {
 }
 
 #[test]
+fn single_word_expansion_preserves_explicit_split_delimiters() {
+    expect(
+        r#"a='x::y:z'
+              x=${(s/:/)a}; print -r -- "$x"
+              b=$'one\n\ntwo'; x=${(f)b}; print -r -- "$x"
+              [[ ${(s/:/)a} == 'x y z' ]] && exit 7
+              case ${(s/:/)a} in ('x y z') exit 8;; (x::y:z) print case;; esac
+              print -l -- ${(s/:/)a}"#,
+        0,
+        "x::y:z\none\n\ntwo\ncase\nx\ny\nz\n",
+    );
+}
+
+#[test]
+fn parameter_word_length_uses_ifs_or_the_explicit_separator() {
+    expect(
+        r#"a=x:y:z; print ${(w)#a}
+              a=('a b' ' c  d '); print ${(w)#a}
+              b=x::y::z; print ${(ws/:/)#b} ${(Ws/:/)#b}
+              IFS=:; print ${(w)#b}"#,
+        0,
+        "1\n4\n3 5\n5\n",
+    );
+}
+
+#[test]
 fn kill_preserves_trap_exit_and_counts_each_invalid_operand() {
     expect(
         "(trap 'exit 37' TERM; kill $$); print $?; kill -l HUP 137 9009",

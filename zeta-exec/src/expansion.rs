@@ -1033,7 +1033,11 @@ impl Shell<'_> {
                     } else {
                         split = Some(sep);
                     }
-                } else if "AULfFkv@qQPoit%OnMNzVu~paeb".contains(c)
+                } else if c == 'f' {
+                    split = Some(vec![b'\n']);
+                } else if c == 'F' {
+                    join = Some(vec![b'\n']);
+                } else if "AULkv@qQPoit%OnMNzVu~paebwW".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1053,8 +1057,8 @@ impl Shell<'_> {
             split_words = false;
             expr = s;
         } else if let Some(s) = expr.strip_prefix('=') {
-            split_words = true;
-            forced_split = true;
+            split_words = mode == Mode::Argument;
+            forced_split = split_words;
             expr = s;
         }
         let length = expr.starts_with('#') && expr.len() > 1;
@@ -1533,7 +1537,16 @@ impl Shell<'_> {
             return Err(Fault::error(format!("{name}: parameter not set")));
         }
         if length {
-            return Ok(Data::Scalar(data.length().to_string().into_bytes()));
+            let length = if let Some(flag) = flags.chars().rev().find(|c| matches!(c, 'w' | 'W')) {
+                let ifs = self.ifs();
+                data.fields()
+                    .iter()
+                    .map(|v| word_count(v, split.as_deref(), &ifs, flag == 'W'))
+                    .sum()
+            } else {
+                data.length()
+            };
+            return Ok(Data::Scalar(length.to_string().into_bytes()));
         }
         if flags.contains('t') {
             let kind = match data {
@@ -1563,9 +1576,14 @@ impl Shell<'_> {
         {
             return Ok(data);
         }
+        // A single-word context joins arrays, but never performs the explicit
+        // field splitting that would discard delimiters and empty fields.
+        if mode != Mode::Argument {
+            split = None;
+        }
         let mut array = !matches!(data, Data::Scalar(_)) && join.is_none()
             || split.is_some()
-            || flags.contains(['f', 'z'])
+            || flags.contains('z')
             || split_words;
         let mut fields = match data {
             Data::Association(map) if flags.contains('k') => {
@@ -1591,14 +1609,8 @@ impl Shell<'_> {
             fields = words;
             separate = true;
         }
-        if flags.contains('F') {
-            join = Some(vec![b'\n']);
-        }
         if let Some(sep) = join {
             fields = vec![fields.join(sep.as_slice())];
-        }
-        if flags.contains('f') {
-            split = Some(vec![b'\n']);
         }
         if let Some(sep) = split {
             separate = true;
@@ -1746,6 +1758,45 @@ impl Shell<'_> {
         })
     }
 }
+fn word_count(value: &[u8], separator: Option<&[u8]>, ifs: &[u8], count_empty: bool) -> usize {
+    if let Some(sep) = separator {
+        if sep.is_empty() {
+            return params::characters(value).len().max(1);
+        }
+        let mut count = 1;
+        let mut tail = value;
+        while let Some(end) = tail.windows(sep.len()).position(|v| v == sep) {
+            count += usize::from(end != 0 || count_empty);
+            tail = &tail[end + sep.len()..];
+        }
+        return count;
+    }
+    let delimiters = params::characters(ifs);
+    let chars = params::characters(value);
+    let mut count = 0;
+    let mut in_word = false;
+    let mut after_nonwhite = false;
+    for ch in &chars {
+        if delimiters.contains(ch) {
+            let whitespace = !count_empty
+                && matches!(ch.as_slice(), b" " | b"\t" | b"\n")
+                && !delimiters
+                    .windows(2)
+                    .any(|pair| pair[0] == *ch && pair[1] == *ch);
+            if !whitespace {
+                count += usize::from(count == 0 || after_nonwhite);
+                after_nonwhite = true;
+            }
+            in_word = false;
+        } else {
+            count += usize::from(!in_word);
+            in_word = true;
+            after_nonwhite = false;
+        }
+    }
+    count + usize::from(after_nonwhite)
+}
+
 fn unquote(s: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     let mut quote = None;
