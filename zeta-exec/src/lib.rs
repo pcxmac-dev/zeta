@@ -548,7 +548,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
 }
 
 impl<'a> Shell<'a> {
-    fn subshell(&self) -> Self {
+    fn subshell(&self, keep_traps: bool) -> Self {
         let mut child = self.clone();
         child.subshell_level += 1;
         child.defer_exit = false;
@@ -557,7 +557,11 @@ impl<'a> Shell<'a> {
         child.ancestor_loops |= child.loops != 0;
         child.loops = 0;
         child.pipeline_result = None;
-        child.traps.remove("EXIT");
+        if keep_traps {
+            child.traps.remove("EXIT");
+        } else {
+            child.traps.clear();
+        }
         child.functions.remove(b"TRAPEXIT".as_slice());
         child.options.remove("monitor");
         child
@@ -939,7 +943,7 @@ impl<'a> Shell<'a> {
                     input = Some(Arc::new(reader));
                     fds.insert(1, Some(Arc::new(writer)));
                     connected.insert(1, Direction::Output);
-                    let mut child = self.subshell();
+                    let mut child = self.subshell(true);
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let (code, _) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
@@ -1111,7 +1115,7 @@ impl<'a> Shell<'a> {
         match &cmd.form {
             Form::Group(body) => Ok(self.list(body, fds)),
             Form::Subshell(body) => {
-                let mut child = self.subshell();
+                let mut child = self.subshell(false);
                 child.list(body, fds);
                 child.dispatch_trap("EXIT", fds);
                 let code = child.last;

@@ -150,8 +150,13 @@ fn pathext_uses_shell_cwd_and_native_executables() {
 fn signal_death_is_reported_in_shell_status() {
     #[cfg(target_os = "linux")]
     let (script, stdout) = (
-        "trap '' INT; sh -c 'kill -INT $$; echo survived; kill -TERM $$'; echo $?",
-        &b"survived\n143\n"[..],
+        "trap '' INT
+         sh -c 'kill -INT $$; echo survived; kill -TERM $$'; echo $?
+         (sh -c 'kill -INT $$; echo survived'); echo st=$?
+         print x$(sh -c 'kill -INT $$; echo survived')
+         sh -c 'kill -INT $$; echo pipeline' | cat
+         cat < <(sh -c 'kill -INT $$; echo procsubst')",
+        &b"survived\n143\nst=130\nx\npipeline\nprocsubst\n"[..],
     );
     #[cfg(not(target_os = "linux"))]
     let (script, stdout) = ("sh -c 'kill -TERM $$'; echo $?", &b"143\n"[..]);

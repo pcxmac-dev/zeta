@@ -436,7 +436,7 @@ impl Shell<'_> {
         let file = Arc::new(tempfile::tempfile()?);
         let mut cloned = fds.clone();
         cloned.insert(1, Some(file.clone()));
-        let mut child = self.subshell();
+        let mut child = self.subshell(false);
         child.eval_context.push("cmdsubst".into());
         child.last = child.evaluate(code, self.name, &cloned, None)?;
         child.dispatch_trap("EXIT", &cloned);

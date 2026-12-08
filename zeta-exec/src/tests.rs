@@ -467,6 +467,15 @@ fn invalid_test_patterns_and_set_options_end_the_current_script() {
 }
 
 #[test]
+fn subshells_reset_string_traps() {
+    expect(
+        "trap '' INT; trap 'print caught' TERM; (trap); print x$(trap); trap",
+        0,
+        "x\ntrap -- '' INT\ntrap -- 'print caught' TERM\n",
+    );
+}
+
+#[test]
 fn top_level_errreturn_exits_before_always_cleanup() {
     expect(
         "f() { { exit 3 } always { exit 7 }; }; f; print after",
