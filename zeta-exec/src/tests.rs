@@ -143,6 +143,20 @@ fn temporary_scalar_shadows_a_ksh_array_after_expanding_its_rhs() {
 }
 
 #[test]
+fn same_named_local_references_follow_the_saved_outer_binding() {
+    expect(
+        r#"v=before; typeset -n r=v
+        () { typeset -n r=r; () { typeset -n r=r; r=after; print $r; }; typeset -p r; }
+        print $v"#,
+        0,
+        "after\ntypeset -n r=r\nafter\n",
+    );
+    let (status, _, err) = eval("typeset -n ref='v[1]junk'");
+    assert_eq!(status.last, 1);
+    assert_eq!(err, "zsh:1: invalid variable name: v[1]junk\n");
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",

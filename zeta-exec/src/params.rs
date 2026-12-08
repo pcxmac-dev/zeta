@@ -742,7 +742,10 @@ impl Shell<'_> {
             return Err(Fault::error("invalid named reference"));
         };
         if !target.is_empty() && !std::str::from_utf8(target).is_ok_and(identifier) {
-            return Err(Fault::error("invalid named reference"));
+            return Err(Fault::error(format!(
+                "invalid variable name: {}",
+                String::from_utf8_lossy(target)
+            )));
         }
         if p.reference_depth == Some(self.scopes.len())
             && let Ok(target_name) = std::str::from_utf8(target)
@@ -750,12 +753,17 @@ impl Shell<'_> {
                 || self.environment.get(target_name).is_some()
                 || self.modules.resolve('p', target_name))
         {
-            p.reference_depth = Some(
-                self.scopes
-                    .iter()
-                    .rposition(|s| s.contains_key(target_name))
-                    .map_or(0, |i| i + 1),
-            );
+            let scope = self
+                .scopes
+                .iter()
+                .rposition(|s| s.contains_key(target_name));
+            p.reference_depth = Some(scope.map_or(0, |i| {
+                if target_name == name && self.scopes[i][name].parameter.is_some() {
+                    i
+                } else {
+                    i + 1
+                }
+            }));
         }
         p.data = value;
         let saved = self.snapshot(name);
