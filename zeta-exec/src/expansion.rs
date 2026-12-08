@@ -83,7 +83,11 @@ impl Field {
             .extend(other.syntax.iter().map(|i| self.bytes.len() + i));
         self.bytes.extend(&other.bytes);
     }
-    fn alternatives(&self) -> Result<Option<(usize, usize, Vec<Field>)>> {
+    fn alternatives(
+        &self,
+        ccl: bool,
+        multibyte: bool,
+    ) -> Result<Option<(usize, usize, Vec<Field>)>> {
         // Prefer the outermost choice. A comma in a nested pair belongs to that pair.
         for (index, &open) in self
             .syntax
@@ -121,30 +125,14 @@ impl Field {
                             {
                                 break;
                             }
-                            if let (Ok(lo), Ok(hi)) = (a.parse::<i64>(), b.parse::<i64>()) {
-                                let size = lo.abs_diff(hi);
-                                if size > 100_000 {
-                                    return Err(Fault::error("brace expansion too large"));
-                                }
-                                let width = if a.starts_with('0') || b.starts_with('0') {
-                                    a.len().max(b.len())
-                                } else {
-                                    0
-                                };
-                                let values = (0..=size)
-                                    .map(|n| {
-                                        let i = if lo <= hi {
-                                            lo + n as i64
-                                        } else {
-                                            lo - n as i64
-                                        };
-                                        Field {
-                                            bytes: format!("{i:0width$}").into_bytes(),
-                                            keep: true,
-                                            syntax: vec![],
-                                        }
-                                    })
-                                    .collect();
+                            let (end, step) = b.split_once("..").unwrap_or((b, "1"));
+                            let step_at = dot + 2 + end.len();
+                            if (end.len() == b.len()
+                                || [step_at, step_at + 1]
+                                    .iter()
+                                    .all(|i| self.syntax.binary_search(i).is_ok()))
+                                && let Some(values) = numeric_range(a, end, step)?
+                            {
                                 return Ok(Some((open, at, values)));
                             }
                             if let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>()) {
@@ -163,6 +151,43 @@ impl Field {
                                 }
                                 return Ok(Some((open, at, values)));
                             }
+                        }
+                        let bytes = &self.bytes[open + 1..at];
+                        if !multibyte
+                            && let [a, b'.', b'.', b] = *bytes
+                            && [open + 2, open + 3]
+                                .iter()
+                                .all(|i| self.syntax.binary_search(i).is_ok())
+                        {
+                            let mut values: Vec<_> = (a.min(b)..=a.max(b))
+                                .map(|v| Field::literal(visible_byte(v)))
+                                .collect();
+                            if a > b {
+                                values.reverse();
+                            }
+                            return Ok(Some((open, at, values)));
+                        }
+                        if ccl && !bytes.is_empty() {
+                            let mut chars = std::collections::BTreeSet::new();
+                            let mut previous = None;
+                            for (i, &b) in bytes.iter().enumerate() {
+                                if b == b'-'
+                                    && self.syntax.binary_search(&(open + 1 + i)).is_ok()
+                                    && let (Some(start), Some(&end)) = (previous, bytes.get(i + 1))
+                                    && start <= end
+                                {
+                                    chars.extend(start..end);
+                                    previous = None;
+                                } else {
+                                    chars.insert(b);
+                                    previous = Some(b);
+                                }
+                            }
+                            return Ok(Some((
+                                open,
+                                at,
+                                chars.into_iter().map(|b| Field::literal(vec![b])).collect(),
+                            )));
                         }
                         break;
                     }
@@ -230,7 +255,10 @@ impl Field {
     fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>) -> Result<()> {
         let mut pending = vec![self];
         while let Some(mut field) = pending.pop() {
-            if let Some((open, close, values)) = field.alternatives()? {
+            if let Some((open, close, values)) = field.alternatives(
+                sh.options.contains("braceccl"),
+                sh.options.contains("multibyte"),
+            )? {
                 if pending.len() + out.len() + values.len() > 100_000 {
                     return Err(Fault::error("brace expansion too large"));
                 }
@@ -275,6 +303,48 @@ impl Field {
         }
         Ok(())
     }
+}
+fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>>> {
+    let (Ok(lo), Ok(hi), Ok(stride)) = (
+        start.parse::<i64>(),
+        end.parse::<i64>(),
+        step.parse::<i64>(),
+    ) else {
+        return Ok(None);
+    };
+    if stride == 0 {
+        return Ok(None);
+    }
+    let width = [start, end, step]
+        .iter()
+        .find(|s| s.trim_start_matches('-').starts_with('0'))
+        .map_or(0, |s| s.len());
+    let steps = lo.abs_diff(hi) / stride.unsigned_abs();
+    if steps >= 100_000 || (steps as usize + 1).saturating_mul(width) > 16 * 1024 * 1024 {
+        return Err(Fault::error("brace expansion too large"));
+    }
+    let delta = i128::from(stride).abs() * if lo > hi { -1 } else { 1 };
+    let values = (0..=steps)
+        .map(|i| {
+            let index = if stride < 0 { steps - i } else { i };
+            let value = i128::from(lo) + i128::from(index) * delta;
+            Field::literal(format!("{value:0width$}").into_bytes())
+        })
+        .collect();
+    Ok(Some(values))
+}
+
+fn visible_byte(byte: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    if byte >= 128 {
+        out.extend(b"\\M-");
+    }
+    match byte & 127 {
+        0..32 => out.extend([b'^', (byte & 127) + b'@']),
+        127 => out.extend(b"^?"),
+        c => out.push(c),
+    }
+    out
 }
 fn name_len(s: &str) -> usize {
     if s.starts_with(['?', '#', '@', '*', '!', '$', '-']) {
@@ -394,7 +464,7 @@ impl Shell<'_> {
         result
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
-        let fields = self.word_fields(raw, fds, mode, 0)?;
+        let (fields, _) = self.word_fields(raw, fds, mode, 0)?;
         if matches!(mode, Mode::Pattern | Mode::Prompt) {
             return Ok(fields);
         }
@@ -410,7 +480,7 @@ impl Shell<'_> {
         fds: &Descriptors,
         mode: Mode,
         depth: usize,
-    ) -> Result<Vec<Field>> {
+    ) -> Result<(Vec<Field>, usize)> {
         if depth >= 64 {
             return Err(Fault::error("array expansion nested too deeply"));
         }
@@ -431,6 +501,9 @@ impl Shell<'_> {
                         && (prefix.contains(['*', '?', '[']) || self.cwd.join(prefix).is_dir())
             });
         let mut fields = vec![Field::default()];
+        // An ordinary array splits the word. Only fields before that split
+        // participate in a Cartesian product with an array to their left.
+        let mut first_split = None;
         let mut quote = (mode == Mode::Prompt).then_some('"');
         let mut i = 0;
         while i < raw.len() {
@@ -565,10 +638,13 @@ impl Shell<'_> {
                     (&tail[..n], n)
                 };
                 i += n;
-                let expr = if let Some(name) = expr.strip_prefix('^') {
+                let expr = if let Some(name) = expr.strip_prefix("^^") {
+                    name
+                } else if let Some(name) = expr.strip_prefix('^') {
                     cross = mode == Mode::Argument;
                     name
                 } else {
+                    cross = mode == Mode::Argument && self.options.contains("rcexpandparam");
                     expr
                 };
                 let expr = if let Some(name) = expr.strip_prefix('~') {
@@ -591,7 +667,9 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
-                self.parameter(expr, quoted, fds)?.fields()
+                let value = self.parameter(expr, quoted, fds)?;
+                cross &= matches!(value, Data::Array(_) | Data::Association(_));
+                value.fields()
             } else {
                 if quote.is_none()
                     && (matches!(c, '<' | '>') || c == '=' && i == 1)
@@ -605,7 +683,10 @@ impl Shell<'_> {
                         || matches!(mode, Mode::Pattern | Mode::Argument)
                             && c.is_ascii()
                             && pattern::META.contains(&(c as u8))
-                        || !single && "{,}.".contains(c) && !self.options.contains("ignorebraces"))
+                        || !single
+                            && ("{,}.".contains(c)
+                                || c == '-' && self.options.contains("braceccl"))
+                            && !self.options.contains("ignorebraces"))
                 {
                     field.syntax.push(field.bytes.len());
                 }
@@ -624,8 +705,14 @@ impl Shell<'_> {
                 } else {
                     &raw[i..]
                 };
-                let tails = self.word_fields(tail, fds, mode, depth + 1)?;
-                if values.len().saturating_mul(tails.len()) > 100_000 {
+                let (mut tails, attached) = self.word_fields(tail, fds, mode, depth + 1)?;
+                let rest = tails.split_off(attached);
+                if values
+                    .len()
+                    .saturating_mul(tails.len())
+                    .saturating_add(rest.len())
+                    > 100_000
+                {
                     return Err(Fault::error("array expansion too large"));
                 }
                 for value in values {
@@ -647,7 +734,9 @@ impl Shell<'_> {
                         fields.push(combined);
                     }
                 }
-                return Ok(fields);
+                let split = first_split.unwrap_or(fields.len()).min(fields.len());
+                fields.extend(rest);
+                return Ok((fields, split));
             }
             if let Some((first, rest)) = values.split_first() {
                 if glob_subst {
@@ -661,6 +750,9 @@ impl Shell<'_> {
                 }
                 field.bytes.extend(first);
                 field.keep |= quoted;
+                if !rest.is_empty() {
+                    first_split.get_or_insert(fields.len());
+                }
                 for v in rest {
                     fields.push(Field {
                         bytes: v.clone(),
@@ -678,7 +770,8 @@ impl Shell<'_> {
                 }
             }
         }
-        Ok(fields)
+        let split = first_split.unwrap_or(fields.len());
+        Ok((fields, split))
     }
 }
 

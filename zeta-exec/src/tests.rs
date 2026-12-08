@@ -41,6 +41,15 @@ fn named_directory_table_lists_matches_and_expands_tildes() {
 }
 
 #[test]
+fn cartesian_arrays_stop_at_an_ordinary_split_and_ranges_align_to_the_start() {
+    expect(
+        "a=(a b); b=(x y); print ${^a}{1,2}$b; setopt rcexpandparam; print ${a}-${^^b}; print {08..1..-3}; setopt braceccl; print {db-da}",
+        0,
+        "a1x a2x b1x b2x y\na-x b-x y\n02 05 08\na b c d\n",
+    );
+}
+
+#[test]
 fn dot_searches_path_and_source_prefers_the_working_directory() {
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("lib")).unwrap();

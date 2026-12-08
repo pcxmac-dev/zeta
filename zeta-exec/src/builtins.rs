@@ -1461,6 +1461,7 @@ impl Shell<'_> {
                 | "multibyte"
                 | "multifuncdef"
                 | "rcexpandparam"
+                | "braceccl"
                 | "rcquotes"
                 | "posixstrings"
                 | "cbases"
