@@ -120,6 +120,57 @@ fn funcnest_ends_noninteractive_input_after_the_diagnostic() {
 }
 
 #[test]
+fn funcnest_abandons_the_sourced_file_and_returns_126() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("plugin"),
+        "f() { f; print lost; }; f; print lost",
+    )
+    .unwrap();
+    for (caller, expected) in [
+        ("FUNCNEST=3; source plugin; print after:$?", "after:126\n"),
+        ("source plugin; print deep:$?", "deep:126\n"),
+        (
+            "FUNCNEST=3; source plugin || print failed:$?; print after",
+            "failed:126\nafter\n",
+        ),
+        (
+            "FUNCNEST=3; load() { source plugin; print caller:$?; }; load; print after",
+            "caller:126\nafter\n",
+        ),
+    ] {
+        let (status, out, err) = eval_at(caller, dir.path());
+        assert_eq!(
+            (status.last, out.as_str()),
+            (0, expected),
+            "{caller}: {err}"
+        );
+        assert_eq!(
+            err.matches("maximum nested function level reached").count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn funcnest_abandons_the_trap_and_resumes_the_interrupted_command() {
+    for handler in ["trap 'f; print lost' USR1", "TRAPUSR1() { f; print lost; }"] {
+        let (status, out, err) = eval(&format!(
+            "FUNCNEST=3; f() {{ f; print lost; }}; {handler}; kill -USR1 $$; print after:$?"
+        ));
+        assert_eq!(
+            (status.last, out.as_str()),
+            (0, "after:0\n"),
+            "{handler}: {err}"
+        );
+        assert_eq!(
+            err.matches("maximum nested function level reached").count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn glob_assign_recreates_only_parameters_assigned_a_pattern() {
     let dir = tempdir().unwrap();
     for name in ["item1", "item2"] {

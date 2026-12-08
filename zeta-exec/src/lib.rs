@@ -61,6 +61,7 @@ enum Jump {
     Exit,
     DeferredExit(i32),
     ExpansionExit,
+    Funcnest,
     EndEval,
     EndInput,
     Return,
@@ -71,7 +72,10 @@ enum Jump {
 }
 impl Jump {
     fn is_expansion_error(self) -> bool {
-        matches!(self, Self::ExpansionExit | Self::EndEval | Self::EndInput)
+        matches!(
+            self,
+            Self::ExpansionExit | Self::Funcnest | Self::EndEval | Self::EndInput
+        )
     }
 }
 enum Stage {
@@ -777,6 +781,10 @@ impl<'a> Shell<'a> {
         self.eval_context.pop();
         self.callstack.pop();
         self.argzero = saved;
+        if self.jump == Some(Jump::Funcnest) {
+            self.jump = None;
+            return Ok(126);
+        }
         result
     }
     fn evaluate(
@@ -1297,6 +1305,7 @@ impl<'a> Shell<'a> {
                         | Jump::ErrReturn { .. }
                         | Jump::EndEval
                         | Jump::ExpansionExit
+                        | Jump::Funcnest
                         | Jump::EndInput
                         | Jump::Unsupported
                 )
@@ -1801,6 +1810,15 @@ impl<'a> Shell<'a> {
         if self.calls >= limit.unwrap_or(500).min(500) {
             if self.math_calls != 0 {
                 self.last_math = arithmetic::Number::Int(0);
+            } else if self
+                .eval_context
+                .iter()
+                .rev()
+                .find(|context| matches!(context.as_str(), "file" | "trap" | "eval"))
+                .is_some_and(|context| context != "eval")
+            {
+                // A sourced file or trap consumes its own execution error.
+                self.jump = Some(Jump::Funcnest);
             } else {
                 self.abort_expansion();
             }

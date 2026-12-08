@@ -38,6 +38,34 @@ fn script_parse_only_and_execution_use_the_same_source() {
 }
 
 #[test]
+fn funcnest_stops_command_script_stdin_and_sh_emulation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("recursion");
+    let code = "FUNCNEST=2; f() { f; echo lost; }; f\necho lost\n";
+    fs::write(&path, code).unwrap();
+    let sh = format!("emulate sh; {code}");
+    for output in [
+        Command::new(SHELL).args(["-f", "-c", code]).output(),
+        Command::new(SHELL).arg("-f").arg(&path).output(),
+        Command::new(SHELL)
+            .arg("-f")
+            .stdin(fs::File::open(&path).unwrap())
+            .output(),
+        Command::new(SHELL).args(["-f", "-c", &sh]).output(),
+    ] {
+        let out = output.unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr)
+                .matches("maximum nested function level reached")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn native_children_preserve_argv_and_descriptor_numbers() {
     let tmp = tempdir().unwrap();
     let exe = quote(SHELL);

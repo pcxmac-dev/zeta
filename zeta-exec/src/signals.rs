@@ -222,7 +222,9 @@ impl Shell<'_> {
         self.eval_context.pop();
         self.in_trap = false;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
-        if self.jump.is_none() || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error) {
+        if matches!(self.jump, None | Some(Jump::Funcnest))
+            || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error)
+        {
             self.last = status;
             self.pipeline = pipeline;
             self.jump = jump;
