@@ -123,6 +123,24 @@ fn single_word_expansion_preserves_explicit_split_delimiters() {
 }
 
 #[test]
+fn copying_a_function_keeps_its_definition_and_uses_the_new_call_name() {
+    expect(
+        r#"original() { print "$0 $1"; }
+              copy() { print old; }
+              functions -c original copy
+              original() { print changed; }
+              copy test; original
+              functions -c copy TRAPUSR1
+              kill -USR1 $$"#,
+        0,
+        "copy test\nchanged\nTRAPUSR1 10\n",
+    );
+    let (status, _, err) = eval("functions -c missing target");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("no such function: missing"));
+}
+
+#[test]
 fn parameter_word_length_uses_ifs_or_the_explicit_separator() {
     expect(
         r#"a=x:y:z; print ${(w)#a}

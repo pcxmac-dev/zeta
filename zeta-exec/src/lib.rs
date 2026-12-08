@@ -1194,13 +1194,6 @@ impl<'a> Shell<'a> {
                     return status;
                 }
                 for key in self.expand_words(names, fds)? {
-                    if let Some(sig) = key
-                        .strip_prefix(b"TRAP")
-                        .and_then(|s| std::str::from_utf8(s).ok())
-                    {
-                        self.install_trap(sig)?;
-                        self.traps.remove(sig);
-                    }
                     let saved = Definition {
                         location: location.clone(),
                         no_alias: self.no_alias,
@@ -1208,8 +1201,7 @@ impl<'a> Shell<'a> {
                         definition: word::bytes(definition, self.encoding).into(),
                         documents: self.script.documents[documents.clone()].to_vec(),
                     };
-                    self.functions
-                        .insert(key, functions::Function::Defined(saved));
+                    self.define_function(key, functions::Function::Defined(saved))?;
                 }
                 Ok(0)
             }

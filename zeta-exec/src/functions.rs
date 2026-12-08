@@ -184,6 +184,17 @@ pub(super) fn function_indent(width: &[u8]) -> Result<String> {
 }
 
 impl Shell<'_> {
+    pub(super) fn define_function(&mut self, name: Vec<u8>, function: Function) -> Result<()> {
+        if let Some(sig) = name
+            .strip_prefix(b"TRAP")
+            .and_then(|s| std::str::from_utf8(s).ok())
+        {
+            self.install_trap(sig)?;
+            self.traps.remove(sig);
+        }
+        self.functions.insert(name, function);
+        Ok(())
+    }
     fn function_file(&mut self, name: &[u8]) -> Result<(PathBuf, std::fs::File)> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);
@@ -358,6 +369,14 @@ impl Shell<'_> {
             }
             plus |= arg.starts_with(b"+");
             flags.push_str(&String::from_utf8_lossy(&arg[1..]));
+        }
+        if command == "functions" && flags == "c" && !plus {
+            let [source, destination] = args else {
+                return Err(Fault::error("-c: requires two arguments"));
+            };
+            let function = self.load_function(source)?;
+            self.define_function(destination.clone(), function)?;
+            return Ok(0);
         }
         if flags.chars().any(|c| !"UzkXwrRu".contains(c)) {
             return Err(Fault::error("invalid function option"));
