@@ -231,7 +231,9 @@ impl<'a> Lexer<'a> {
             let s = self.rest();
             if s.starts_with("=(")
                 && matches!(context, Context::Command | Context::Assignment)
-                && assignment(&self.source[start..self.pos + 1])
+                && self
+                    .options
+                    .assignment(&self.source[start..self.pos + 1])
                     .is_some_and(|(_, _, rhs)| rhs.is_empty())
             {
                 self.pos += 2;
@@ -281,7 +283,10 @@ impl<'a> Lexer<'a> {
             && self.pos > start + 1
             && !self.options.ignore_braces
             && !(matches!(context, Context::Command | Context::Assignment)
-                && assignment(&self.source[start..self.pos]).is_some())
+                && self
+                    .options
+                    .assignment(&self.source[start..self.pos])
+                    .is_some())
         {
             self.pos -= 1;
         }

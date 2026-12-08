@@ -380,16 +380,19 @@ fn visible_byte(byte: u8) -> Vec<u8> {
     }
     out
 }
-fn name_len(s: &str) -> usize {
-    if s.starts_with(['?', '#', '@', '*', '!', '$', '-']) {
-        1
-    } else if s.starts_with(|c: char| c.is_ascii_digit()) {
-        s.bytes().take_while(u8::is_ascii_digit).count()
-    } else {
-        s.char_indices()
-            .take_while(|(_, c)| *c == '_' || c.is_alphanumeric())
-            .last()
-            .map_or(0, |(i, c)| i + c.len_utf8())
+impl Shell<'_> {
+    fn name_len(&self, s: &str) -> usize {
+        let posix = self.options.contains("posixidentifiers");
+        if s.starts_with(['?', '#', '@', '*', '!', '$', '-']) {
+            1
+        } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+            s.bytes().take_while(u8::is_ascii_digit).count()
+        } else {
+            s.char_indices()
+                .take_while(|(_, c)| *c == '_' || c.is_alphanumeric() && (!posix || c.is_ascii()))
+                .last()
+                .map_or(0, |(i, c)| i + c.len_utf8())
+        }
     }
 }
 pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
@@ -717,7 +720,7 @@ impl Shell<'_> {
             } else if c == '$'
                 && (tail.starts_with('{')
                     || tail.starts_with(['~', '^'])
-                    || name_len(tail) > 0
+                    || self.name_len(tail) > 0
                     || tail.starts_with('+'))
             {
                 let braced = tail.starts_with('{');
@@ -731,9 +734,9 @@ impl Shell<'_> {
                         .count()
                         + usize::from(
                             (tail.starts_with('#') || tail.starts_with('+'))
-                                && name_len(&tail[1..]) > 0,
+                                && self.name_len(&tail[1..]) > 0,
                         );
-                    let mut n = prefix + name_len(&tail[prefix..]);
+                    let mut n = prefix + self.name_len(&tail[prefix..]);
                     if !self.options.contains("ksharrays") && tail[n..].starts_with('[') {
                         n += balanced(&tail[n..], '[', ']')?;
                     }
@@ -926,7 +929,7 @@ impl Shell<'_> {
             }
             let quoted = tail.starts_with(['\'', '"', '\\']) || tail.starts_with("$'");
             if let Some(after) = tail.strip_prefix('$') {
-                let name = name_len(after);
+                let name = self.name_len(after);
                 if name > 0 && after[name..].starts_with('[') {
                     end += 1 + name + balanced(&after[name..], '[', ']')?;
                     continue;
@@ -1192,7 +1195,7 @@ impl Shell<'_> {
         let n = if expr[..end].contains('.') && params::identifier(&expr[..end]) {
             end
         } else {
-            name_len(expr)
+            self.name_len(expr)
         };
         let quoted_nested = expr.starts_with("\"${") || expr.starts_with("\"$(");
         if quoted_nested {

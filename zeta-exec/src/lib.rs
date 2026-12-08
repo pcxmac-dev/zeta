@@ -258,6 +258,7 @@ impl Runtime {
         zeta_parse::Options {
             ksh_glob: self.options.contains("kshglob"),
             rc_quotes: self.options.contains("rcquotes"),
+            posix_identifiers: self.options.contains("posixidentifiers"),
             csh_junkie_loops: self.options.contains("cshjunkieloops"),
             csh_junkie_quotes: self.options.contains("cshjunkiequotes"),
             ignore_braces: self.options.contains("ignorebraces"),

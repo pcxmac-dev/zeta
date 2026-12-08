@@ -81,6 +81,22 @@ fn glob_assign_recreates_only_parameters_assigned_a_pattern() {
 }
 
 #[test]
+fn posix_identifiers_affect_eval_assignments_expansions_and_pattern_classes() {
+    expect(
+        "command_not_found_handler() { print -r -- \"$1\"; }; café=before; caf=prefix; setopt posix_identifiers; eval 'café=after'; print $café; [[ é = [[:IDENT:]] ]] || print ascii; eval 'a[1]=é'; print $a; unsetopt posix_identifiers; eval 'café=after'; [[ é = [[:IDENT:]] ]] && print $café",
+        0,
+        "café=after\nprefixé\nascii\né\nafter\n",
+    );
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("é"), "").unwrap();
+    let (_, out, err) = eval_at(
+        "print [[:IDENT:]]; setopt posix_identifiers nullglob; print [[:IDENT:]]",
+        dir.path(),
+    );
+    assert_eq!((out.as_str(), err.as_str()), ("é\n\n", ""));
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

@@ -19,6 +19,7 @@ pub(super) struct Flags {
     whole_match: bool,
     approximate: usize,
     pub(super) ksh: bool,
+    pub(super) posix_identifiers: bool,
 }
 impl Flags {
     pub fn search(sensitive: bool) -> Self {
@@ -311,7 +312,8 @@ fn class_contains(name: &str, c: char) -> bool {
     }
 }
 impl Atom {
-    fn accepts(&self, c: char, case: Case) -> bool {
+    fn accepts(&self, c: char, flags: Flags) -> bool {
+        let case = flags.case;
         let lower = |c: char| c.to_lowercase().next().unwrap();
         let in_range = |a: char, b: char| {
             (a..=b).contains(&c)
@@ -328,6 +330,10 @@ impl Atom {
                         Member::Range(a, b) => {
                             (*a..=*b).contains(&c)
                                 || matches!(case, Case::Filesystem) && in_range(*a, *b)
+                        }
+                        Member::Class(name) if name == "IDENT" => {
+                            c == '_'
+                                || c.is_alphanumeric() && (!flags.posix_identifiers || c.is_ascii())
                         }
                         Member::Class(name) => class_contains(name, c),
                     })
@@ -387,7 +393,7 @@ impl Node {
             Self::Atom(atom, _) if initial_dot && !matches!(atom, Atom::Literal('.')) => vec![],
             Self::Atom(atom, flags) => {
                 let pos = s.pos;
-                let accepts = |i| input.get(i).is_some_and(|&c| atom.accepts(c, flags.case));
+                let accepts = |i| input.get(i).is_some_and(|&c| atom.accepts(c, *flags));
                 if s.pending {
                     return if matches!(atom, Atom::Literal(_)) && accepts(pos - 1) {
                         vec![State {
@@ -690,6 +696,7 @@ impl Shell<'_> {
             self.options.contains("extendedglob"),
             Flags {
                 ksh: self.options.contains("kshglob"),
+                posix_identifiers: self.options.contains("posixidentifiers"),
                 ..Default::default()
             },
         )

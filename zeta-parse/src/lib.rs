@@ -7,7 +7,7 @@ use ast::*;
 use zeta_lex::{
     Context,
     Context::{Argument, Assignment, Command, Delimiter},
-    Kind, Lexer, Token, assignment,
+    Kind, Lexer, Token,
     heredoc::HereDoc,
 };
 pub use zeta_lex::{
@@ -660,7 +660,11 @@ impl<'a> Parser<'a> {
             }
             if t.kind == Kind::Array {
                 self.pop(c)?;
-                let (name, append, _) = assignment(&t.raw[..t.raw.len() - 1]).unwrap();
+                let (name, append, _) = self
+                    .lex
+                    .options
+                    .assignment(&t.raw[..t.raw.len() - 1])
+                    .unwrap();
                 let words = self.words(true)?;
                 self.expect(Argument, ")")?;
                 parts.push(Part::Assignment {
@@ -710,7 +714,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if (head || declaration)
-                && let Some((name, append, value)) = assignment(t.raw)
+                && let Some((name, append, value)) = self.lex.options.assignment(t.raw)
             {
                 parts.push(Part::Assignment {
                     name,

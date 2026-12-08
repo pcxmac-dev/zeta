@@ -485,6 +485,7 @@ impl Shell<'_> {
         let mut source = sections[0];
         let mut flags = Flags::filename();
         flags.ksh = self.options.contains("kshglob");
+        flags.posix_identifiers = self.options.contains("posixidentifiers");
         // Flags before an absolute path apply from its root.
         if ext
             && source.starts_with(b"(#")

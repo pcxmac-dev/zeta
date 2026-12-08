@@ -13,6 +13,7 @@ pub struct Options {
     pub csh_junkie_quotes: bool,
     pub csh_junkie_loops: bool,
     pub rc_quotes: bool,
+    pub posix_identifiers: bool,
     pub short_loops: bool,
     pub short_repeat: bool,
     pub multi_func_def: bool,
@@ -30,6 +31,7 @@ impl Default for Options {
             csh_junkie_quotes: false,
             csh_junkie_loops: false,
             rc_quotes: false,
+            posix_identifiers: false,
             short_loops: true,
             short_repeat: false,
             multi_func_def: true,
@@ -215,14 +217,23 @@ pub fn identifier(s: &str) -> bool {
     name_end(s) == Some(s.len())
 }
 
+impl Options {
+    pub fn assignment(self, s: &str) -> Option<(&str, bool, &str)> {
+        let end = name_end(s)?;
+        if self.posix_identifiers && !s[..end].split('[').next()?.is_ascii() {
+            return None;
+        }
+        let append = s[end..].starts_with('+');
+        Some((
+            &s[..end],
+            append,
+            s[end + usize::from(append)..].strip_prefix('=')?,
+        ))
+    }
+}
+
 pub fn assignment(s: &str) -> Option<(&str, bool, &str)> {
-    let end = name_end(s)?;
-    let append = s[end..].starts_with('+');
-    Some((
-        &s[..end],
-        append,
-        s[end + usize::from(append)..].strip_prefix('=')?,
-    ))
+    Options::default().assignment(s)
 }
 
 const REDIRS: &[&str] = &[
