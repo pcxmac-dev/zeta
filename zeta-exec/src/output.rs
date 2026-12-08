@@ -193,6 +193,8 @@ impl Shell<'_> {
         let mut reverse = false;
         let mut insensitive = false;
         let mut nul = false;
+        let mut columns = None;
+        let mut across = false;
         let mut abbreviate = false;
         let mut pattern = None;
         let mut destination = None;
@@ -215,7 +217,7 @@ impl Shell<'_> {
             args = a;
         } else {
             while let Some((arg, tail)) = args.split_first() {
-                if matches!(arg.as_slice(), b"-" | b"--") {
+                if arg.starts_with(b"-") && arg.iter().all(|&c| c == b'-') {
                     args = tail;
                     break;
                 }
@@ -232,6 +234,19 @@ impl Shell<'_> {
                         b'R' => mode.push(b'r'),
                         b'p' => coprocess = Some(self.coprocess_fd(true)?),
                         b'N' => nul = true,
+                        b'a' => across = true,
+                        b'C' => {
+                            let mut count = &flags[i + 1..];
+                            if count.is_empty() {
+                                let (v, t) = args
+                                    .split_first()
+                                    .ok_or_else(|| Fault::error("argument expected: -C"))?;
+                                count = v;
+                                args = t;
+                            }
+                            columns = Some(count);
+                            break;
+                        }
                         b's' => history = true,
                         b'z' => editor_stack = true,
                         b'o' => sort = true,
@@ -339,6 +354,58 @@ impl Shell<'_> {
                 return Err(e);
             }
             bytes
+        } else if let Some(count) = columns {
+            let count = String::from_utf8_lossy(count);
+            let cols = count
+                .parse::<i32>()
+                .map_err(|_| Fault::error(format!("number expected after -C: {count}")))?;
+            if cols <= 0 {
+                return Err(Fault::error(format!("invalid number of columns: {count}")));
+            }
+            for value in &mut values {
+                if !mode.contains(&b'r') {
+                    let mut decoded = vec![];
+                    escapes(value, &mut decoded, false);
+                    *value = decoded;
+                }
+            }
+            let widths: Vec<_> = values
+                .iter()
+                .map(|v| unicode_width::UnicodeWidthStr::width(String::from_utf8_lossy(v).as_ref()))
+                .collect();
+            let cols = cols as usize;
+            let rows = values.len().div_ceil(cols);
+            let width = widths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    if across {
+                        i % cols + 1 < cols
+                    } else {
+                        i / rows + 1 < cols
+                    }
+                })
+                .map(|(_, w)| *w)
+                .max()
+                .unwrap_or(0)
+                + 2;
+            let mut out = Vec::new();
+            for row in 0..rows {
+                for col in 0..cols {
+                    let i = if across {
+                        row * cols + col
+                    } else {
+                        col * rows + row
+                    };
+                    let Some(v) = values.get(i) else { break };
+                    out.extend(v);
+                    if col + 1 < cols && (across || i + rows < values.len()) {
+                        out.extend(std::iter::repeat_n(b' ', width - widths[i]));
+                    }
+                }
+                out.push(if nul { 0 } else { b'\n' });
+            }
+            out
         } else if nul {
             let mut out = vec![];
             for arg in &values {

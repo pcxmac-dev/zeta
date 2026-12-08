@@ -21,6 +21,15 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 }
 
 #[test]
+fn print_consumes_dash_terminator_and_format_overrides_columns() {
+    expect(
+        r#"print ---; print --- -n; print -f '<%s>\n' -C2 a b; print -C 2 a bb c d"#,
+        0,
+        "\n-n\n<a>\n<b>\na   c\nbb  d\n",
+    );
+}
+
+#[test]
 fn scalar_append_replaces_an_ordinary_association() {
     expect(
         "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",
