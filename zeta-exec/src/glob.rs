@@ -345,7 +345,7 @@ fn modify(
         let m = match modifier {
             Modifier::Path(m) => m,
             Modifier::Substitute(sub) => {
-                sub.apply(shell, &mut name, fds, true)?;
+                sub.apply(shell, std::slice::from_mut(&mut name), fds, true)?;
                 continue;
             }
         };

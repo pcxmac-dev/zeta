@@ -54,35 +54,85 @@ impl Substitution {
     pub fn apply(
         &self,
         shell: &mut Shell<'_>,
-        input: &mut Vec<u8>,
+        fields: &mut [Vec<u8>],
         fds: &Descriptors,
         filename: bool,
     ) -> Result<()> {
+        let reuse = self.from.is_empty();
+        let source = if reuse {
+            shell
+                .history
+                .substitution
+                .as_ref()
+                .map(|(lhs, _)| lhs.as_slice())
+                .ok_or_else(|| Fault::error("no previous substitution"))?
+        } else {
+            self.from.as_bytes()
+        };
         let pattern = shell.options.contains("histsubstpattern");
-        let start = pattern && self.from.starts_with('#');
-        let from = if start { &self.from[1..] } else { &self.from };
-        let end = pattern && from.starts_with('%');
-        let from = if end { &from[1..] } else { from };
-        let literal = if filename {
-            word::bytes(from, shell.encoding)
-        } else {
-            shell.scalar(from, fds)?
-        };
-        let pat = if pattern {
-            Some(shell.compile_pattern(&literal)?)
-        } else {
-            None
-        };
-        let replacement = if pattern {
-            None
+        let start = pattern && source.starts_with(b"#");
+        let end = pattern && source[usize::from(start)..].starts_with(b"%");
+        let prefix = usize::from(start) + usize::from(end);
+        let mut lhs = source[..prefix].to_vec();
+        let literal = if reuse {
+            source[prefix..].to_vec()
         } else if filename {
-            Some(word::bytes(&self.to, shell.encoding))
+            word::bytes(&self.from[prefix..], shell.encoding)
         } else {
-            Some(shell.scalar(&self.to, fds)?)
+            shell.scalar(&self.from[prefix..], fds)?
+        };
+        lhs.extend_from_slice(&literal);
+        shell.history.substitution = Some((lhs, word::bytes(&self.to, shell.encoding)));
+        let pat = pattern
+            .then(|| shell.compile_pattern(&literal))
+            .transpose()?;
+        for field in fields {
+            self.replace(
+                shell,
+                field,
+                fds,
+                filename,
+                &literal,
+                pat.as_ref().map(|p| (p, start, end)),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        shell: &mut Shell<'_>,
+        input: &mut Vec<u8>,
+        fds: &Descriptors,
+        filename: bool,
+        literal: &[u8],
+        pattern: Option<(&pattern::Pattern, bool, bool)>,
+    ) -> Result<()> {
+        let matched = if literal.is_empty() {
+            input.as_slice()
+        } else {
+            literal
+        };
+        let replacement = if pattern.is_some() {
+            Vec::new()
+        } else if filename {
+            let raw = word::bytes(&self.to, shell.encoding);
+            let mut bytes = raw.into_iter();
+            let mut out = Vec::new();
+            while let Some(b) = bytes.next() {
+                match b {
+                    b'&' => out.extend_from_slice(matched),
+                    b'\\' => out.push(bytes.next().unwrap_or(b)),
+                    _ => out.push(b),
+                }
+            }
+            out
+        } else {
+            shell.scalar_in_mode(&self.to, fds, expansion::Mode::ModifierReplacement(matched))?
         };
         loop {
             let mut out = Vec::new();
-            if let Some(pat) = &pat {
+            if let Some((pat, start, end)) = pattern {
                 let subject = pattern::Subject::new(input);
                 let mut copied = 0;
                 let mut i = 0;
@@ -111,21 +161,14 @@ impl Substitution {
                 let needle = if literal.is_empty() {
                     input.as_slice()
                 } else {
-                    &literal
+                    literal
                 };
                 let mut rest = input.as_slice();
                 while !needle.is_empty()
                     && let Some(i) = rest.windows(needle.len()).position(|v| v == needle)
                 {
                     out.extend_from_slice(&rest[..i]);
-                    let mut chars = replacement.as_deref().unwrap_or_default().iter().copied();
-                    while let Some(c) = chars.next() {
-                        match c {
-                            b'&' => out.extend_from_slice(needle),
-                            b'\\' => out.push(chars.next().unwrap_or(c)),
-                            _ => out.push(c),
-                        }
-                    }
+                    out.extend_from_slice(&replacement);
                     rest = &rest[i + needle.len()..];
                     if !self.global {
                         break;

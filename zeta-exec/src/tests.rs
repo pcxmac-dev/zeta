@@ -75,6 +75,44 @@ fn filename_and_parameter_substitutions_share_anchors_captures_and_repetition() 
 }
 
 #[test]
+fn substitution_ampersands_are_resolved_before_parameter_expansion() {
+    expect(
+        r#"x=abc; print ${x:s/b/\&/}; print "${x:s/b/\&\&/}"
+        print -r -- ${x:s/b/\\&\&/}
+        amp='&'; print -r -- "${x:s/b/${amp}&/}"
+        : >abc; print -r -- a*(:s/b/'\&&'/)"#,
+        0,
+        "a&c\na&&c\na\\b&c\na&bc\na&bc\n",
+    );
+}
+
+#[test]
+fn empty_substitution_lhs_reuses_the_last_parameter_or_filename_lhs() {
+    expect(
+        r#"x=abc; : >abc
+        print ${x:s/b/X/}; print a*(:s//Y/)
+        print a*(:s/c/Z/); print "${x:s//Q/}"
+        a=(); : ${a:s/a/z/}; print ${x:s//R/}
+        x=a/b; print ${x:s/\//-/}; : >sub/abc; print sub/a*(:s//_/)"#,
+        0,
+        "aXc\naYc\nabZ\nabQ\nRbc\na-b\nsub_abc\n",
+    );
+}
+
+#[test]
+fn empty_substitution_lhs_requires_a_previous_modifier() {
+    for script in [
+        "x=abc; print ${x:s//Y/}; print after",
+        ": >abc; print a*(:s//Y/); print after",
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!(status.last, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, "zsh:1: no previous substitution\n");
+    }
+}
+
+#[test]
 fn negated_full_directory_and_byte_size_qualifiers() {
     expect(
         r#": >empty; print -rn x >one

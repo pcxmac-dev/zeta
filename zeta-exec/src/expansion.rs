@@ -228,11 +228,12 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(super) enum Mode<'a> {
     Argument,
     Prompt,
     HereDoc,
     Scalar,
+    ModifierReplacement(&'a [u8]),
     ParameterOperand,
     SplitOperand,
     GlobAssignment,
@@ -753,8 +754,16 @@ impl Shell<'_> {
         Ok(out)
     }
     pub fn scalar(&mut self, word: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        self.scalar_in_mode(word, fds, Mode::Scalar)
+    }
+    pub(super) fn scalar_in_mode(
+        &mut self,
+        word: &str,
+        fds: &Descriptors,
+        mode: Mode<'_>,
+    ) -> Result<Vec<u8>> {
         Ok(self
-            .fields(word, fds, Mode::Scalar)?
+            .fields(word, fds, mode)?
             .into_iter()
             .map(|f| f.bytes)
             .collect::<Vec<_>>()
@@ -901,6 +910,19 @@ impl Shell<'_> {
             i += c.len_utf8();
             let tail = &raw[i..];
             let field = fields.last_mut().unwrap();
+            // Only ampersands in the modifier source stand for the match.
+            // Bytes produced by an expansion or inserted here stay literal.
+            if let Mode::ModifierReplacement(matched) = mode {
+                if c == '&' {
+                    field.bytes.extend_from_slice(matched);
+                    continue;
+                }
+                if c == '\\' && tail.starts_with(['&', '\\']) {
+                    field.bytes.push(tail.as_bytes()[0]);
+                    i += 1;
+                    continue;
+                }
+            }
             if !literal_quotes && quote == Some(c) {
                 if c == '\'' && tail.starts_with('\'') && self.parse_options.rc_quotes {
                     field.bytes.push(b'\'');
@@ -1840,9 +1862,7 @@ impl Shell<'_> {
             let mut fields = data.fields();
             while let Some(raw) = modifiers.strip_prefix(':') {
                 let (sub, tail) = modifiers::Substitution::parse(raw)?;
-                for value in &mut fields {
-                    sub.apply(self, value, fds, false)?;
-                }
+                sub.apply(self, &mut fields, fds, false)?;
                 modifiers = tail;
             }
             if !modifiers.is_empty() {
