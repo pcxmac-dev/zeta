@@ -6,7 +6,7 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SE_FILE_OBJECT,
+            ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
         },
         *,
     },
@@ -194,11 +194,12 @@ pub(crate) fn check_history_replacement(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn fixture_directory(path: &Path, inherited_access: &str) {
+    fixture_directory_acl(path, &format!("(A;OICI;{inherited_access};;;WD)"));
+}
+#[cfg(test)]
+pub(crate) fn fixture_directory_acl(path: &Path, grants: &str) {
     let sid = current_sid_string().unwrap();
-    let sd = Descriptor::from_sddl(&format!(
-        "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;{inherited_access};;;WD)"
-    ))
-    .unwrap();
+    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid}){grants}")).unwrap();
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
@@ -217,6 +218,14 @@ pub(crate) fn file_access(
     _: &std::fs::Metadata,
     follow: bool,
 ) -> io::Result<(u32, u32, u32)> {
+    path_access(path, follow, false)
+}
+
+pub(crate) fn ancestor_access(path: &Path) -> io::Result<(u32, u32, u32)> {
+    path_access(path, false, true)
+}
+
+fn path_access(path: &Path, follow: bool, ancestor: bool) -> io::Result<(u32, u32, u32)> {
     let flags = FILE_FLAG_BACKUP_SEMANTICS
         | if follow {
             0
@@ -227,10 +236,26 @@ pub(crate) fn file_access(
         .access_mode(READ_CONTROL)
         .custom_flags(flags)
         .open(path)?;
-    handle_access(&file)
+    access(&file, ancestor)
 }
 pub(crate) fn handle_access(file: &File) -> io::Result<(u32, u32, u32)> {
+    access(file, false)
+}
+fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
     let token = user_token()?;
+    // FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY share their bits with file
+    // write and append. Creating siblings cannot replace an existing child.
+    let mut writes = FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | windows_sys::Win32::Foundation::GENERIC_WRITE
+        | windows_sys::Win32::Foundation::GENERIC_ALL;
+    if !ancestor {
+        writes |= FILE_WRITE_DATA | FILE_APPEND_DATA;
+    }
     // GetSecurityInfo owns the descriptor and all owner, group and ACE pointers
     // below. GetTokenInformation's self-referential buffer stays at its address.
     unsafe {
@@ -254,12 +279,23 @@ pub(crate) fn handle_access(file: &File) -> io::Result<(u32, u32, u32)> {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
         let _guard = Descriptor(descriptor);
+        // The Windows Modules Installer owns the system drive on stock Windows.
+        let mut installer = ptr::null_mut();
+        if ConvertStringSidToSidW(
+            windows_sys::w!("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"),
+            &mut installer,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let installer = Descriptor(installer);
         let current = (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let id = |sid: PSID| {
             if sid.is_null() {
                 2
             } else if IsWellKnownSid(sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || EqualSid(sid, installer.0) != 0
             {
                 0
             } else if EqualSid(sid, current) != 0 {
@@ -279,20 +315,14 @@ pub(crate) fn handle_access(file: &File) -> io::Result<(u32, u32, u32)> {
                 if GetAce(acl, u32::from(index), &mut raw) == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                match (*raw.cast::<ACE_HEADER>()).AceType {
+                let header = &*raw.cast::<ACE_HEADER>();
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                    continue;
+                }
+                match header.AceType {
                     0 => {
                         let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
                         let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
-                        let writes = FILE_WRITE_DATA
-                            | FILE_APPEND_DATA
-                            | FILE_WRITE_EA
-                            | FILE_WRITE_ATTRIBUTES
-                            | FILE_DELETE_CHILD
-                            | DELETE
-                            | WRITE_DAC
-                            | WRITE_OWNER
-                            | 0x40000000
-                            | 0x10000000;
                         if ace.Mask & writes != 0
                             && id(sid) == 2
                             && IsWellKnownSid(sid, WinCreatorOwnerSid) == 0

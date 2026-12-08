@@ -1,9 +1,11 @@
 use super::*;
 mod permissions;
-#[cfg(test)]
-pub(crate) use permissions::fixture_directory;
+pub(crate) use permissions::{
+    ancestor_access, file_access, handle_access, identity, identity_name,
+};
 pub(crate) use permissions::{check_history_replacement, create_private_history, private_history};
-pub(crate) use permissions::{file_access, handle_access, identity, identity_name};
+#[cfg(test)]
+pub(crate) use permissions::{fixture_directory, fixture_directory_acl};
 use std::{
     mem::{size_of, size_of_val},
     os::windows::{

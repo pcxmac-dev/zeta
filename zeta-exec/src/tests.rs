@@ -11,17 +11,14 @@ fn eval(source: &str) -> (Status, String, String) {
     eval_at(source, dir.path())
 }
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
+    eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
+}
+fn eval_in(source: &str, state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let script = zeta_parse::parse(source).unwrap();
-    let status = run(
-        &script,
-        source,
-        "zsh",
-        new_runtime("zsh", cwd.to_owned(), &[]),
-        &fds,
-    );
+    let status = run(&script, source, "zsh", state, &fds);
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();
@@ -108,14 +105,32 @@ fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
 }
 
 #[test]
-fn selected_library_loads_standard_functions_and_obeys_replacement() {
-    let root = platform::physical_path(&xtask::test_dir()).unwrap();
-    let root = word::directory_bytes(root.parent().unwrap());
-    let root = String::from_utf8(expansion::quote_bytes(&root)).unwrap();
+fn autoload_rechecks_an_automatic_fpath_entry() {
+    let dir = tempdir().unwrap();
+    let lib = dir.path().join("functions");
+    #[cfg(windows)]
+    platform::fixture_directory(&lib, "FW");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir(&lib).unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    fs::write(lib.join("hello"), "print loaded").unwrap();
+    let script = "fpath=(functions); autoload -Uz hello; hello";
+    let mut state = new_runtime("zsh", dir.path().to_owned(), &[]);
+    assert_eq!(eval_in(script, state.clone()).1, "loaded\n");
+    state.automatic_fpath = Arc::new(HashSet::from([lib]));
+    let (status, out, err) = eval_in(script, state);
+    assert_ne!(status.last, 0);
+    assert!(out.is_empty());
+    assert!(err.contains("function definition file not found"), "{err}");
+}
+
+#[test]
+fn default_library_loads_standard_functions_and_obeys_replacement() {
     expect(
-        &format!(
-            "fpath=({root}/Functions/Misc {root}/Functions/VCS_Info {root}/Functions/VCS_Info/Backends {root}/Completion); autoload -Uz is-at-least compinit add-zsh-hook vcs_info; autoload +X is-at-least compinit add-zsh-hook vcs_info && is-at-least 5.9 && ! is-at-least 6 && zstyle ':vcs_info:*' enable none && vcs_info && (( $+functions[VCS_INFO_detect_git] )) && add-zsh-hook precmd example && print $precmd_functions"
-        ),
+        "autoload -Uz is-at-least compinit add-zsh-hook vcs_info; autoload +X is-at-least compinit add-zsh-hook vcs_info && is-at-least 5.9 && ! is-at-least 6 && zstyle ':vcs_info:*' enable none && vcs_info && (( $+functions[VCS_INFO_detect_git] )) && add-zsh-hook precmd example && print $precmd_functions",
         0,
         "example\n",
     );

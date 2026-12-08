@@ -30,11 +30,22 @@ fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 fn trusted_dir(path: &Path) -> bool {
+    directory_trust(path, false)
+}
+fn directory_trust(path: &Path, ancestor: bool) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_dir()
-            && !linked(&meta)
-            && super::platform::file_access(path, &meta, false)
-                .is_ok_and(|(owner, _, mode)| trusted(owner, mode))
+        if !meta.is_dir() || linked(&meta) {
+            return false;
+        }
+        #[cfg(windows)]
+        if ancestor {
+            return super::platform::ancestor_access(path)
+                .is_ok_and(|(owner, _, mode)| trusted(owner, mode));
+        }
+        #[cfg(unix)]
+        let _ = ancestor;
+        super::platform::file_access(path, &meta, false)
+            .is_ok_and(|(owner, _, mode)| trusted(owner, mode))
     })
 }
 fn trusted_ancestors(dir: &Path) -> bool {
@@ -42,7 +53,8 @@ fn trusted_ancestors(dir: &Path) -> bool {
         && !dir
             .components()
             .any(|p| p == std::path::Component::ParentDir)
-        && dir.ancestors().all(trusted_dir)
+        && trusted_dir(dir)
+        && dir.ancestors().skip(1).all(|p| directory_trust(p, true))
 }
 fn checked_file(path: &Path) -> io::Result<File> {
     let mut options = File::options();
@@ -185,6 +197,23 @@ fn join(paths: &[PathBuf]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn ancestor_allows_new_siblings_but_protects_existing_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drive = tmp.path().join("drive");
+        crate::platform::fixture_directory_acl(&drive, "(A;;0x4;;;AU)(A;OICIIO;0x1301bf;;;AU)");
+        assert!(directory_trust(&drive, true));
+        assert!(!trusted_dir(&drive));
+        let inherited = drive.join("inherited");
+        fs::create_dir(&inherited).unwrap();
+        assert!(!directory_trust(&inherited, true));
+        for right in ["0x40", "SD", "WD", "WO"] {
+            let dir = tmp.path().join(right);
+            crate::platform::fixture_directory_acl(&dir, &format!("(A;;{right};;;AU)"));
+            assert!(!directory_trust(&dir, true), "{right}");
+        }
+    }
     #[test]
     fn installed_split_or_flat_library_with_site_precedence() {
         let tmp = tempfile::tempdir().unwrap();
@@ -214,6 +243,17 @@ mod tests {
             fs::set_permissions(&site, fs::Permissions::from_mode(0o777)).unwrap();
         }
         fs::write(site.join("hello"), "print site").unwrap();
+        // A writable subtree inside the versioned library is excluded too.
+        let nested = misc.join("extra");
+        #[cfg(windows)]
+        crate::platform::fixture_directory(&nested, "FW");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir(&nested).unwrap();
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        fs::create_dir(nested.join("child")).unwrap();
         fs::write(misc.join("hello"), "print trusted").unwrap();
         let dirs = installed(&share);
         assert_eq!(dirs, [root, misc.clone()]);

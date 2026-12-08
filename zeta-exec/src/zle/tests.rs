@@ -441,9 +441,7 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
         s.shell.cwd = forks.into();
         eval(
             &mut s,
-            &format!(
-                "fpath=(zsh/Functions/Misc); setopt zle; zmodload zsh/zle; source {plugin}/{plugin}.plugin.zsh"
-            ),
+            &format!("setopt zle; zmodload zsh/zle; source {plugin}/{plugin}.plugin.zsh"),
         );
         eval(&mut s, checks);
         if plugin == "zsh-autosuggestions" {
