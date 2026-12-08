@@ -350,13 +350,37 @@ pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf
     {
         vec![cwd.to_owned()]
     } else {
-        env::split_paths(environment.get("PATH").unwrap_or_default())
+        environment
+            .get("PATH")
+            .into_iter()
+            .flat_map(env::split_paths)
             .map(|dir| cwd.join(dir))
             .collect()
     };
     dirs.into_iter()
         .flat_map(|dir| os::candidates(dir.join(path), environment))
         .collect()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_bare_commands_require_a_search_path() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = work.path();
+    let name = OsStr::new("tool");
+    let mut env = Environment::default();
+    assert!(paths(name, cwd, &env).is_empty());
+    assert!(paths(OsStr::new("./tool"), cwd, &env).contains(&cwd.join("tool.EXE")));
+    let bin = cwd.join("bin");
+    env.set("PATH", bin.as_os_str());
+    assert!(
+        paths(name, cwd, &env)
+            .iter()
+            .all(|p| p.parent() == Some(bin.as_path()))
+    );
+    assert!(paths(name, cwd, &env).contains(&bin.join("tool.EXE")));
+    env.set("PATH", OsStr::new("."));
+    assert!(paths(name, cwd, &env).contains(&cwd.join("tool.EXE")));
 }
 
 pub fn executable(path: &Path, _environment: &Environment) -> bool {

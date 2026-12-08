@@ -124,7 +124,12 @@ impl Shell<'_> {
             .split(';')
             .map(|ext| ext.trim_start_matches('.'))
             .collect::<Vec<_>>();
-        for dir in env::split_paths(self.environment.get("PATH").unwrap_or_default()) {
+        for dir in self
+            .environment
+            .get("PATH")
+            .into_iter()
+            .flat_map(env::split_paths)
+        {
             #[cfg(windows)]
             let mut stems = BTreeMap::new();
             let Ok(entries) = self.cwd.join(&dir).read_dir() else {
