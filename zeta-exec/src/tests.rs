@@ -235,6 +235,38 @@ fn both_output_streams_follow_forced_and_append_redirections() {
 }
 
 #[test]
+fn shlvl_import_increments_a_numeric_prefix_without_evaluating_it() {
+    let mut env = platform::Environment::inherited();
+    for (input, expected) in [
+        ("1+RANDOM", 2),
+        ("0x10", 17),
+        (" -0b1_0", -1),
+        ("010", 9),
+        ("RANDOM", 1),
+    ] {
+        env.set("SHLVL", input.as_ref());
+        let state =
+            runtime_from_environment("zsh", std::env::current_dir().unwrap(), &[], env.clone());
+        assert_eq!(
+            state.environment.get("SHLVL").unwrap(),
+            std::ffi::OsStr::new(&expected.to_string())
+        );
+        let (_, out, err) = eval_in("typeset -p SHLVL", state);
+        assert_eq!(
+            (out, err),
+            (format!("export -i SHLVL={expected}\n"), String::new())
+        );
+    }
+}
+
+#[test]
+fn arithmetic_reserves_inf_but_allows_a_variable_named_infinity() {
+    expect("Infinity=5; print $(( Infinity )) $(( iNF ))", 0, "5 Inf\n");
+    let (status, _, err) = eval("print $(( Inf[0] ))");
+    assert_eq!((status.last, err.as_str()), (1, "zsh:1: bad base syntax\n"));
+}
+
+#[test]
 fn eval_lineno_uses_call_site_for_every_line_when_unset() {
     expect(
         "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",

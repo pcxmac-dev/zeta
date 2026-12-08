@@ -38,6 +38,45 @@ impl Data {
     }
 }
 
+pub(super) fn imported_integer(bytes: &[u8]) -> i64 {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let bytes = &bytes[start..];
+    let (negative, digits) = match bytes {
+        [sign @ (b'+' | b'-'), rest @ ..] => (*sign == b'-', rest),
+        _ => (false, bytes),
+    };
+    let (base, digits) = match digits {
+        [b'0', b'x' | b'X', rest @ ..] => (16, rest),
+        [b'0', b'b' | b'B', rest @ ..] => (2, rest),
+        [b'0', rest @ ..] => (8, rest),
+        _ => (10, digits),
+    };
+    let mut n = 0u64;
+    for &b in digits {
+        if b == b'_' {
+            continue;
+        }
+        let Some(digit) = char::from(b).to_digit(base) else {
+            break;
+        };
+        let Some(next) = n
+            .checked_mul(u64::from(base))
+            .and_then(|n| n.checked_add(u64::from(digit)))
+        else {
+            break;
+        };
+        n = next;
+    }
+    if negative {
+        n.wrapping_neg() as i64
+    } else {
+        n as i64
+    }
+}
+
 pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
     match std::str::from_utf8(s) {
         Ok(text) => text.chars().map(|c| c.to_string().into_bytes()).collect(),

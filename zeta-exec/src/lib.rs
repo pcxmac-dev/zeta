@@ -457,7 +457,15 @@ fn run(
 }
 
 fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
-    let mut environment = platform::Environment::inherited();
+    runtime_from_environment(name, cwd, args, platform::Environment::inherited())
+}
+
+fn runtime_from_environment(
+    name: &str,
+    cwd: PathBuf,
+    args: &[std::ffi::OsString],
+    mut environment: platform::Environment,
+) -> Runtime {
     #[cfg(windows)]
     if environment.get("HOME").is_none()
         && !env::args_os().next().is_some_and(|arg| {
@@ -530,6 +538,26 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             );
         }
     }
+    // Integer imports consume a numeric prefix without evaluating shell arithmetic.
+    let level = params::imported_integer(
+        environment
+            .get("SHLVL")
+            .unwrap_or_default()
+            .as_encoded_bytes(),
+    ) as i32;
+    let level = level.wrapping_add(1);
+    let text = level.to_string();
+    environment.set("SHLVL", text.as_ref());
+    variables.insert(
+        "SHLVL".into(),
+        Parameter {
+            data: Data::Scalar(text.into_bytes()),
+            number: params::Numeric::Integer(10),
+            numeric_value: Some(arithmetic::Number::Int(i64::from(level))),
+            exported: true,
+            ..Default::default()
+        },
+    );
     let mut automatic_fpath = HashSet::new();
     if environment.get("FPATH").is_none() {
         let value = env::var_os("ZETA_FPATH").unwrap_or_else(|| {

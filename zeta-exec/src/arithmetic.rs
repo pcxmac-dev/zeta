@@ -463,13 +463,15 @@ impl<'a> Parser<'a, '_, '_> {
                     bad(&format!("operand expected at `{text}'"))
                 });
             }
+            let infinity = text[..end].eq_ignore_ascii_case("inf");
+            if infinity && text[end..].starts_with('[') {
+                return Err(Fault::error("bad base syntax"));
+            }
             if variable && text[end..].starts_with('[') {
                 end += crate::expansion::balanced(&text[end..], '[', ']')?;
             }
             self.rest = &text[end..];
-            if text[..end].eq_ignore_ascii_case("inf")
-                || text[..end].eq_ignore_ascii_case("infinity")
-            {
+            if infinity {
                 Operand::Number(Float(f64::INFINITY))
             } else if text[..end].eq_ignore_ascii_case("nan") {
                 Operand::Number(Float(f64::NAN))
