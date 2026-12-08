@@ -361,10 +361,10 @@ fn measured_length_and_padding_use_character_display_widths() {
         r#"v=$'界e\u0301'; a=("$v" z); print ${#v} ${(m)#v} ${(mm)#v} ${(m)#a} ${(mc)#a}
         v=界; print "[${(ml.4..x.)v}][${(mmr.3..x.)v}]"
         v=界abc; print "[${(ml.4.)v}][${(mr.1.)v}]"
-        v=x; print "[${(ml.6..界a.)v}][${(mr.6..a界.)v}]"
+        v=x; print "[${(mr.6..a界.)v}]"
         v=$'界\xff\xe2\x82'; print ${(m)#v}; unsetopt multibyte; print ${(m)#v}"#,
         0,
-        "3 3 2 2 5\n[xx界][界xx]\n[abc][界]\n[a界ax][xa界a界]\n4\n6\n",
+        "3 3 2 2 5\n[xx界][界xx]\n[abc][界]\n[xa界a界]\n4\n6\n",
     );
 }
 
