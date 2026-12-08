@@ -213,6 +213,8 @@ struct Runtime {
     calls: usize,
     // A function entered since the last subshell boundary defers explicit exit.
     defer_exit: bool,
+    // Status of a deferred exit while its always cleanup is running.
+    pending_exit_status: Option<i32>,
     in_eval: bool,
     eval_context: Vec<String>,
     subshell_level: u32,
@@ -539,6 +541,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         depth: 0,
         calls: 0,
         defer_exit: false,
+        pending_exit_status: None,
         in_eval: false,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
@@ -552,6 +555,7 @@ impl<'a> Shell<'a> {
         let mut child = self.clone();
         child.subshell_level += 1;
         child.defer_exit = false;
+        child.pending_exit_status = None;
         child.host = None;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;
@@ -855,6 +859,7 @@ impl<'a> Shell<'a> {
                         self.error_handled = true;
                         if self.jump.is_none() {
                             if allow_exit && self.options.contains("errexit") {
+                                self.last = self.pending_exit_status.unwrap_or(self.last);
                                 self.jump = Some(Jump::Exit);
                             } else if self.options.contains("errreturn") {
                                 self.jump = Some(if !self.scopes.is_empty() {
@@ -1290,7 +1295,12 @@ impl<'a> Shell<'a> {
                     return Ok(code);
                 }
                 let jump = self.jump.take();
+                let outer_pending = self.pending_exit_status;
+                if let Some(Jump::DeferredExit(status)) = jump {
+                    self.pending_exit_status = Some(status);
+                }
                 let cleanup_status = self.list(cleanup, fds);
+                self.pending_exit_status = outer_pending;
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }
