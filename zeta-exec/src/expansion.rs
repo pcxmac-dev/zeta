@@ -939,8 +939,16 @@ impl Shell<'_> {
         let scope = self.scopes.pop().unwrap();
         self.restore(scope);
         self.substitution_status = Some(status?);
-        if self.jump == Some(Jump::Return) {
-            self.jump = None;
+        match self.jump {
+            Some(Jump::ErrReturn) => {
+                // End this substitution. The enclosing command decides
+                // whether its own status is the returned failure (assignment)
+                // or comes from executing its command word.
+                self.jump = None;
+                self.error_handled = false;
+            }
+            Some(Jump::Return) => self.jump = None,
+            _ => {}
         }
         if let Some(name) = parameter {
             return self.parameter(name, quoted, mode, fds);

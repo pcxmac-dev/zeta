@@ -63,6 +63,23 @@ fn declarations_identify_bindings_outside_the_current_scope() {
 }
 
 #[test]
+fn errreturn_leaves_current_shell_substitutions_and_their_callers() {
+    for subst in ["${ false; print inner }", "${| false; REPLY=inner }"] {
+        expect(&format!("setopt errreturn; y={subst}; print after"), 1, "");
+        expect(
+            &format!("f() {{ setopt errreturn; y={subst}; print inner; }}; f; print after"),
+            1,
+            "",
+        );
+    }
+    expect(
+        "setopt errreturn; print ${| REPLY=before; false; REPLY=after } $?; print after",
+        0,
+        "before 1\nafter\n",
+    );
+}
+
+#[test]
 fn current_shell_substitutions_restore_local_bindings_and_share_the_callers_argv() {
     expect(
         r#"set -- first second

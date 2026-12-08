@@ -506,6 +506,9 @@ impl Shell<'_> {
         if cmd.words.is_empty() && !cmd.nullcmd {
             return Ok(Stage::Finished(self.substitution_status.unwrap_or(0)));
         }
+        // A command with a name supplies its own status. Only a bare
+        // assignment inherits the status of a substitution in its operands.
+        self.substitution_status = None;
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
             && DECLARATIONS.contains(&name)
         {
@@ -1044,7 +1047,7 @@ impl Shell<'_> {
                 if let Some(old) = old {
                     self.positional = old;
                 }
-                if self.jump == Some(Jump::Return) {
+                if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn)) {
                     self.jump = None;
                 }
                 result

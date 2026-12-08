@@ -58,6 +58,7 @@ enum Jump {
     Exit,
     EndEval,
     Return,
+    ErrReturn,
     Break(usize),
     Continue(usize),
     Unsupported,
@@ -821,7 +822,7 @@ impl<'a> Shell<'a> {
                                 self.jump = Some(Jump::Exit);
                             } else if self.options.contains("errreturn") {
                                 self.jump = Some(if !self.scopes.is_empty() {
-                                    Jump::Return
+                                    Jump::ErrReturn
                                 } else {
                                     Jump::Exit
                                 });
@@ -977,7 +978,7 @@ impl<'a> Shell<'a> {
             };
             if matches!(
                 self.jump,
-                Some(Jump::Exit | Jump::EndEval | Jump::Unsupported)
+                Some(Jump::Exit | Jump::ErrReturn | Jump::EndEval | Jump::Unsupported)
             ) {
                 return Ok(Stage::Finished(self.last));
             }
@@ -1364,7 +1365,12 @@ impl<'a> Shell<'a> {
             self.functions
                 .extend(outer_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
         }
-        if self.jump == Some(Jump::Return) {
+        if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn)) {
+            // The caller evaluates the function's nonzero status in its own
+            // ERR_RETURN context after local options have been restored.
+            if self.jump == Some(Jump::ErrReturn) && self.substitution_status.is_some() {
+                self.error_handled = false;
+            }
             self.jump = None;
         }
         status
