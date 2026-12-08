@@ -201,6 +201,11 @@ fn function_trace_attributes_scope_output_and_follow_copies() {
         "inside\ninside\ninside\ninside\nh () {\n\t# traced\n\tg\n}\n"
     );
     assert_eq!(err, "+f> g\n+g> print inside\n+h> g\n");
+    let (status, out, err) =
+        eval("PS4='+%N> '; function -T f { print named }; f; function -T { print anon }");
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "named\nanon\n");
+    assert_eq!(err, "+f> print named\n+(anon)> print anon\n");
 }
 
 #[test]
