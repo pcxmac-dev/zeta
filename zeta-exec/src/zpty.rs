@@ -149,6 +149,8 @@ impl Drop for Session {
             let mut console = self.console.take();
             let output = self.output.clone();
             if child.is_some() || console.is_some() {
+                // Drop has no caller to retry a timeout. Keep reading until EOF so
+                // a worker flushing during shutdown cannot block on a full pipe.
                 thread::spawn(move || drain_close(&mut child, &mut console, &output, None));
             }
         }
@@ -248,15 +250,22 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
 }
 
 #[cfg(all(test, windows))]
-#[test]
-fn graceful_removal_drains_the_flush_and_retains_a_slow_job() {
+mod close_tests {
+    use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    #[derive(Debug, PartialEq)]
+    enum WorkerEvent {
+        Signal(i32),
+        Released { drained: bool },
+    }
     struct Worker {
         input: File,
         shutdown: File,
         output: Mutex<Option<File>>,
         acknowledge: Arc<AtomicBool>,
         reader: Arc<File>,
+        events: mpsc::Sender<WorkerEvent>,
     }
     impl JobBackend for Worker {
         fn pid(&self) -> u32 {
@@ -278,31 +287,34 @@ fn graceful_removal_drains_the_flush_and_retains_a_slow_job() {
             Ok(Some(JobState::Done(0)))
         }
         fn signal(&self, sig: i32) -> io::Result<()> {
-            panic!("unexpected signal {sig}")
+            self.events.send(WorkerEvent::Signal(sig)).unwrap();
+            Ok(())
         }
     }
     impl Drop for Worker {
         fn drop(&mut self) {
-            assert!(matches!(
-                platform::read_event(&self.reader, Duration::ZERO).unwrap(),
-                Some(platform::ReadEvent::Hangup)
-            ));
+            let drained = matches!(
+                platform::read_event(&self.reader, Duration::ZERO),
+                Ok(Some(platform::ReadEvent::Hangup))
+            );
+            let _ = self.events.send(WorkerEvent::Released { drained });
         }
     }
-    for delayed in [false, true] {
+    fn session(acknowledge: Arc<AtomicBool>) -> (Session, mpsc::Receiver<WorkerEvent>) {
         let (input, write) = platform::pipe().unwrap();
         let (shutdown, stop) = platform::pipe().unwrap();
         let (read, output) = platform::pipe().unwrap();
         let read = Arc::new(read);
-        let acknowledge = Arc::new(AtomicBool::new(!delayed));
+        let (events, observed) = mpsc::channel();
         let worker = Worker {
             input,
             shutdown,
             output: Mutex::new(Some(output)),
-            acknowledge: acknowledge.clone(),
+            acknowledge,
             reader: read.clone(),
+            events,
         };
-        let mut session = Session {
+        let session = Session {
             input: Some(write),
             stop_writer: Some(stop),
             child: Some(Box::new(worker)),
@@ -314,16 +326,39 @@ fn graceful_removal_drains_the_flush_and_retains_a_slow_job() {
             nonblocking: false,
             partial: vec![],
         };
-        if delayed {
+        (session, observed)
+    }
+
+    #[test]
+    fn drop_drains_the_worker_without_signaling_it() {
+        let (session, observed) = session(Arc::new(AtomicBool::new(true)));
+        drop(session);
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(2)),
+            Ok(WorkerEvent::Released { drained: true })
+        );
+    }
+
+    #[test]
+    fn graceful_removal_drains_the_flush_and_retains_a_slow_job() {
+        for delayed in [false, true] {
+            let acknowledge = Arc::new(AtomicBool::new(!delayed));
+            let (mut session, observed) = session(acknowledge.clone());
+            if delayed {
+                assert_eq!(
+                    session.close(false, Duration::ZERO).unwrap_err().kind(),
+                    io::ErrorKind::TimedOut
+                );
+                assert_eq!(session.child.as_ref().unwrap().pid(), 42);
+                acknowledge.store(true, Ordering::Relaxed);
+            }
+            session.close(false, Duration::from_secs(1)).unwrap();
+            assert!(session.child.is_none());
             assert_eq!(
-                session.close(false, Duration::ZERO).unwrap_err().kind(),
-                io::ErrorKind::TimedOut
+                observed.try_recv(),
+                Ok(WorkerEvent::Released { drained: true })
             );
-            assert_eq!(session.child.as_ref().unwrap().pid(), 42);
-            acknowledge.store(true, Ordering::Relaxed);
         }
-        session.close(false, Duration::from_secs(1)).unwrap();
-        assert!(session.child.is_none());
     }
 }
 impl Shell<'_> {
