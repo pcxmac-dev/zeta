@@ -56,6 +56,7 @@ fn dependency(name: &str) -> Option<&'static str> {
 pub(super) struct Modules {
     loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
     autoload: Arc<BTreeMap<String, String>>,
+    shadowed_autoloads: Arc<BTreeSet<String>>,
 }
 impl Default for Modules {
     fn default() -> Self {
@@ -70,6 +71,7 @@ impl Default for Modules {
         Self {
             loaded: Arc::new(BTreeMap::from([("zsh/main".into(), BTreeSet::new())])),
             autoload: Arc::new(auto),
+            shadowed_autoloads: Arc::default(),
         }
     }
 }
@@ -94,15 +96,15 @@ impl Modules {
     pub fn available(&self, kind: char, name: &str) -> bool {
         let f = format!("{kind}:{name}");
         self.loaded.values().any(|s| s.contains(&f))
-            || self
-                .autoload
-                .get(&f)
-                .is_some_and(|m| !self.loaded.contains_key(m))
+            || self.autoload.get(&f).is_some_and(|m| {
+                !self.loaded.contains_key(m) && !self.shadowed_autoloads.contains(&f)
+            })
     }
     pub fn resolve(&mut self, kind: char, name: &str) -> bool {
         let f = format!("{kind}:{name}");
         if let Some(m) = self.autoload.get(&f).cloned()
             && !self.loaded.contains_key(&m)
+            && !self.shadowed_autoloads.contains(&f)
         {
             self.load(&m, true);
         }
@@ -171,6 +173,7 @@ impl Shell<'_> {
             if rest.is_empty() {
                 for (feature, module) in self.modules.autoload.iter() {
                     if !self.modules.loaded.contains_key(module)
+                        && !self.modules.shadowed_autoloads.contains(feature)
                         && let Some(name) = feature.strip_prefix(&format!("{kind}:"))
                     {
                         if opt('L') {
@@ -182,6 +185,7 @@ impl Shell<'_> {
                 }
                 return Ok(0);
             }
+            let shadowed = Arc::make_mut(&mut self.state.modules.shadowed_autoloads);
             let table = Arc::make_mut(&mut self.state.modules.autoload);
             if opt('u') {
                 for name in rest {
@@ -193,7 +197,9 @@ impl Shell<'_> {
                 let module = rest[0];
                 let names = if rest.len() == 1 { rest } else { &rest[1..] };
                 for name in names {
-                    table.insert(format!("{kind}:{name}"), module.into());
+                    let feature = format!("{kind}:{name}");
+                    shadowed.remove(&feature);
+                    table.insert(feature, module.into());
                 }
             }
             return Ok(0);
@@ -298,6 +304,23 @@ impl Shell<'_> {
                     && !opt('i')
                 {
                     return Err(Fault::error(format!("no such module: {module}")));
+                }
+                // An occupied parameter name prevents installation of its autoload stub.
+                // Keep the registration so a later unload can try again.
+                let state = &mut self.state;
+                let shadowed = Arc::make_mut(&mut state.modules.shadowed_autoloads);
+                for (feature, owner) in state.modules.autoload.iter() {
+                    if owner == module
+                        && let Some(name) = feature.strip_prefix("p:")
+                    {
+                        if state.variables.contains_key(name)
+                            || state.environment.get(name).is_some()
+                        {
+                            shadowed.insert(feature.clone());
+                        } else {
+                            shadowed.remove(feature);
+                        }
+                    }
                 }
                 if module == "zsh/zutil" {
                     self.styles.clear();

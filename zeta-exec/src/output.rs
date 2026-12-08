@@ -712,6 +712,11 @@ impl Shell<'_> {
                     | b'G' => {
                         let n = if arg.first().is_some_and(|&b| matches!(b, b'\'' | b'"')) {
                             crate::arithmetic::Number::Int(i64::from(*arg.get(1).unwrap_or(&0)))
+                        } else if matches!(spec, b'f' | b'F' | b'e' | b'E' | b'g' | b'G')
+                            && let Ok(constant) =
+                                String::from_utf8_lossy(arg).trim_start().parse::<f64>()
+                        {
+                            crate::arithmetic::Number::Float(constant)
                         } else {
                             self.math(&String::from_utf8_lossy(arg))
                                 .unwrap_or_else(|e| {

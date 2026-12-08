@@ -6,6 +6,15 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn unloading_a_module_respects_shadowed_autoload_parameters() {
+    expect(
+        "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
+        0,
+        "local\n0\n1\n",
+    );
+}
+
+#[test]
 fn file_substitution_preserves_bytes_scope_and_command_lifetime() {
     expect(
         r#"value=outer
@@ -128,6 +137,16 @@ fn posix_identifiers_affect_eval_assignments_expansions_and_pattern_classes() {
         dir.path(),
     );
     assert_eq!((out.as_str(), err.as_str()), ("é\n\n", ""));
+}
+
+#[test]
+fn arithmetic_reports_trailing_parentheses_after_expanding_a_parameter() {
+    let (_, out, err) = eval("n='3)'; (print $(( n ))); (print $(( $n ))); print done");
+    assert_eq!(out, "done\n");
+    assert_eq!(
+        err.matches("bad math expression: unexpected ')'").count(),
+        2
+    );
 }
 
 #[test]

@@ -679,6 +679,8 @@ impl Shell<'_> {
             if !p.rest.trim().is_empty() {
                 return Err(bad(if p.rest.starts_with(':') {
                     "':' without '?'"
+                } else if p.rest.starts_with(')') {
+                    "unexpected ')'"
                 } else {
                     "unexpected token"
                 }));
