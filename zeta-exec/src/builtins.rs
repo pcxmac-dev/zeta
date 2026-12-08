@@ -786,8 +786,9 @@ impl Shell<'_> {
                 self.set_reference(name, data, p, fds)?;
                 continue;
             }
-            if remove.contains('n') {
-                p.reference_depth = None;
+            if remove.contains('n') && p.reference_depth.take().is_some() {
+                // The reference stores its target's name even when the target is unset.
+                declare_unset = false;
             }
             if let Some((scalar, array, sep)) = &tie {
                 if name == array {

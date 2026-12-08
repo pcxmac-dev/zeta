@@ -139,6 +139,17 @@ fn typed_assignment_expands_the_stored_value_and_selected_range() {
 }
 
 #[test]
+fn removing_nameref_keeps_the_target_name_even_if_the_target_is_unset() {
+    for options in ["unsetopt typesettounset", "setopt typesettounset"] {
+        expect(
+            &format!("{options}; typeset -n ptr=missing; typeset +n ptr; typeset -p ptr; print ${{+missing}}"),
+            0,
+            "typeset ptr=missing\n0\n",
+        );
+    }
+}
+
+#[test]
 fn cumulative_declarations_preserve_raw_and_unset_values() {
     expect(
         r#"f() { setopt localoptions typesettounset; typeset -R4 x; typeset -ux x; typeset -p x; print ${+x}
