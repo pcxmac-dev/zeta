@@ -460,7 +460,11 @@ fn spawn_child(
             }
             let message = format!("{}: {}\n", path.to_string_lossy(), error);
             libc::write(2, message.as_ptr().cast(), message.len());
-            libc::_exit(126);
+            libc::_exit(if error.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
         }
     }
     #[cfg(target_os = "linux")]

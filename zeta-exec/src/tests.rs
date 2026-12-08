@@ -154,6 +154,33 @@ fn slashless_shebang_retries_with_the_interpreter_from_path() {
 
 #[cfg(unix)]
 #[test]
+fn launch_enoent_for_an_existing_executable_is_command_not_found() {
+    // A missing child cwd makes launch fail with ENOENT after /bin/sh has
+    // passed lookup, just as a missing ELF loader would.
+    let dir = tempdir().unwrap();
+    let missing_cwd = dir.path().join("missing");
+    assert!(std::path::Path::new("/bin/sh").is_file());
+    for (source, message) in [
+        ("/bin/sh", "no such file or directory: /bin/sh"),
+        ("PATH=/bin; sh", "command not found: sh"),
+    ] {
+        let (status, out, err) = eval_at(source, &missing_cwd);
+        assert_eq!(status.last, 127, "{source}: {err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(message), "{err}");
+    }
+    let (status, out, err) = eval_at(
+        "PATH=/bin; command_not_found_handler() { print HANDLER $1; return 9; }; sh",
+        &missing_cwd,
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (9, "HANDLER sh\n", "")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn missing_shebang_interpreter_reports_126_without_running_the_handler() {
     let dir = tempdir().unwrap();
     for (header, name) in [

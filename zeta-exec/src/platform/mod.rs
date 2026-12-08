@@ -511,9 +511,6 @@ pub(crate) fn spawn(
         ) {
             Ok(child) => return Ok(child),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
-            // Lookup succeeded. A missing dependency at launch is an execution
-            // failure (126), even when the loader also reports ENOENT.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(io::Error::other(e)),
             Err(e) => return Err(e),
         }
     }
