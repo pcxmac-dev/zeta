@@ -595,6 +595,12 @@ impl Shell<'_> {
             .map_or_else(|| platform::file(fds, fd), Ok)
         {
             out.write_all(&bytes)?;
+        } else if !bytes.is_empty() && fds.get(&fd).is_some_and(Option::is_none) {
+            self.report_at(
+                Fault::error("write error: bad file descriptor"),
+                fds,
+                self.line,
+            );
         }
         Ok(status)
     }

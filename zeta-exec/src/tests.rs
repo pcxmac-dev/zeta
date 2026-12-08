@@ -6,6 +6,34 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn eval_lineno_uses_call_site_for_every_line_when_unset() {
+    expect(
+        "eval 'print $LINENO'\nunsetopt eval_lineno\neval 'print $LINENO\nprint $LINENO'\nemulate zsh\neval 'print $LINENO'",
+        0,
+        "1\n3\n3\n1\n",
+    );
+    expect("emulate sh\neval 'print $LINENO'", 0, "2\n");
+}
+
+#[test]
+fn closed_standard_output_warns_and_preserves_print_status() {
+    let (status, out, err) = eval("(exec >&-\nprint message); print $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "0\n", "zsh:2: write error: bad file descriptor\n")
+    );
+}
+
+#[test]
+fn tied_declaration_arity_and_local_subscript_errors_name_the_builtin() {
+    let (_, out, err) = eval(
+        "typeset -T x y : extra\ntypeset -T only\nf() { local items[2]=a; print $?; local -a items; typeset items[2]=b; print $items[2]; }; f",
+    );
+    assert_eq!(out, "1\nb\n");
+    assert_eq!(err, "zsh:typeset:1: too many arguments for -T\nzsh:typeset:2: -T requires names of scalar and array\nf:local: items[2]: can't create local array elements\n");
+}
+
+#[test]
 fn subscript_ranges_leave_commas_inside_math_calls_and_expansions() {
     expect(
         "delta() { (( $1 - $2 )); }; functions -M delta 2 2; a=(nee bee sea); keys=(a bee); print ${a[1,delta(5,3)]} ${a[(i)${keys[2,2]}]}",

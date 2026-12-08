@@ -227,6 +227,7 @@ struct Runtime {
     // A return or exit suspended while an always block runs.
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
+    eval_line: Option<usize>,
     eval_context: Vec<String>,
     subshell_level: u32,
     loops: usize,
@@ -603,6 +604,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
             "functionargzero",
             "banghist",
             "equals",
+            "evallineno",
             "exec",
             "appendhistory",
             "multios",
@@ -642,6 +644,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         defer_exit: false,
         cleanup_status: None,
         in_eval: false,
+        eval_line: None,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
         loops: 0,
@@ -826,6 +829,9 @@ impl<'a> Shell<'a> {
         result
     }
     fn source_line(&self, word: &str) -> Option<usize> {
+        if let Some(line) = self.eval_line {
+            return Some(line);
+        }
         let offset = (word.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
         Some(
             self.first_line

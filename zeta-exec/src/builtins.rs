@@ -193,6 +193,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "forcefloat",
     "functionargzero",
     "glob",
+    "evallineno",
     "globassign",
     "globdots",
     "globsubst",
@@ -888,7 +889,14 @@ impl Shell<'_> {
         }
         let tie = if flags.contains('T') {
             if keys.len() != 2 {
-                return Err(Fault::error("typeset -T requires a scalar and an array"));
+                return Err(Fault {
+                    builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                    ..Fault::error(if keys.len() < 2 {
+                        "-T requires names of scalar and array"
+                    } else {
+                        "too many arguments for -T"
+                    })
+                });
             }
             let sep = tie_separator.unwrap_or(b':');
             Some((keys[0].0.clone(), keys[1].0.clone(), sep))
@@ -954,6 +962,12 @@ impl Shell<'_> {
                 && self.options.contains("typesettounset")
                 && self.get(name).is_none();
             if !self.scopes.is_empty() && !flags.contains('g') && kind != "export" {
+                if target != name && !self.scopes.last().unwrap().contains_key(name) {
+                    return Err(Fault {
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("{target}: can't create local array elements"))
+                    });
+                }
                 let saved = self.snapshot(name);
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     self.scopes.last_mut().unwrap().entry(name.to_owned())
@@ -1374,7 +1388,15 @@ impl Shell<'_> {
             "eval" => {
                 let outer = std::mem::replace(&mut self.in_eval, true);
                 self.eval_context.push("eval".into());
-                let result = self.evaluate(&args.join(&b' '), "(eval)", fds, None);
+                let saved_line = self.eval_line;
+                self.eval_line = (!self.options.contains("evallineno")).then_some(self.line);
+                let name = if self.eval_line.is_some() {
+                    self.name
+                } else {
+                    "(eval)"
+                };
+                let result = self.evaluate(&args.join(&b' '), name, fds, None);
+                self.eval_line = saved_line;
                 self.eval_context.pop();
                 self.in_eval = outer;
                 if self.jump == Some(Jump::EndEval) {
