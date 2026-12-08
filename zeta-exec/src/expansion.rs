@@ -142,6 +142,7 @@ pub(super) enum Mode {
     HereDoc,
     Scalar,
     ParameterOperand,
+    SplitOperand,
     GlobAssignment,
     Arithmetic,
     Pattern,
@@ -701,7 +702,11 @@ impl Shell<'_> {
         if depth >= 64 {
             return Err(Fault::error("array expansion nested too deeply"));
         }
-        let single = mode != Mode::Argument;
+        let split_ifs = (mode == Mode::SplitOperand).then(|| {
+            let ifs = self.ifs();
+            zeta_parse::decode_source(&ifs).to_string()
+        });
+        let single = !matches!(mode, Mode::Argument | Mode::SplitOperand);
         #[cfg(windows)]
         let native_path = mode == Mode::Argument
             && raw.split_once('\\').is_some_and(|(prefix, tail)| {
@@ -903,8 +908,17 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument;
                 }
                 let mut operand = None;
-                let value = self.parameter(expr, quote.is_some(), mode, fds, &mut operand)?;
-                if !force_glob && !cross && let Some(parts) = operand {
+                let nested_mode = if mode == Mode::SplitOperand {
+                    Mode::Argument
+                } else {
+                    mode
+                };
+                let value =
+                    self.parameter(expr, quote.is_some(), nested_mode, fds, &mut operand)?;
+                if !force_glob
+                    && !cross
+                    && let Some(parts) = operand
+                {
                     let mut parts = parts.into_iter();
                     if let Some(first) = parts.next() {
                         field.append(&first);
@@ -917,7 +931,12 @@ impl Shell<'_> {
                     continue;
                 }
                 cross &= matches!(value, Data::Array(_) | Data::Association(_));
-                value.fields()
+                let words = value.fields();
+                if mode == Mode::SplitOperand && quote.is_none() {
+                    words.iter().flat_map(|s| self.split_fields(s)).collect()
+                } else {
+                    words
+                }
             } else {
                 if quote.is_none()
                     && (matches!(c, '<' | '>') || c == '=' && i == 1)
@@ -931,6 +950,14 @@ impl Shell<'_> {
                     i += n + 1;
                     continue;
                 }
+                if quote.is_none() && split_ifs.as_ref().is_some_and(|s| s.contains(c)) {
+                    if !c.is_whitespace() || !field.bytes.is_empty() || field.keep {
+                        field.keep |= !c.is_whitespace();
+                        first_split.get_or_insert(fields.len());
+                        fields.push(Field::default());
+                    }
+                    continue;
+                }
                 if quote.is_none()
                     && (c == '~'
                         || c == '=' && field.bytes.is_empty() && self.options.contains("equals")
@@ -938,6 +965,7 @@ impl Shell<'_> {
                             mode,
                             Mode::Pattern
                                 | Mode::Argument
+                                | Mode::SplitOperand
                                 | Mode::ParameterOperand
                                 | Mode::GlobAssignment
                         ) && c.is_ascii()
@@ -1526,29 +1554,48 @@ impl Shell<'_> {
             let empty = !set || op.starts_with(':') && data.length() == 0;
             let kind = op.as_bytes()[op.len() - 1];
             if op == "::=" || if kind == b'+' { !empty } else { empty } {
+                let nested_mode = if split_words {
+                    Mode::SplitOperand
+                } else if mode == Mode::Argument {
+                    Mode::Argument
+                } else {
+                    Mode::ParameterOperand
+                };
                 let data_to_assign = if kind == b'=' && flags.contains('A') {
+                    split_words = false;
                     Data::Array(
-                        self.fields(&rest[op.len()..], fds, Mode::Argument)?
-                            .into_iter()
-                            .map(|f| f.bytes)
-                            .collect(),
+                        self.fields(
+                            &rest[op.len()..],
+                            fds,
+                            if nested_mode == Mode::SplitOperand {
+                                nested_mode
+                            } else {
+                                Mode::Argument
+                            },
+                        )?
+                        .into_iter()
+                        .map(|f| f.bytes)
+                        .collect(),
                     )
                 } else if matches!(kind, b'+' | b'-')
                     && !length
                     && flags.is_empty()
                     && getkeys.is_none()
-                    && !split_words
                     && join.is_none()
                     && split.is_none()
                     && !explicitly_quoted
                 {
                     // The selected word keeps its own quoting, even when the outer
                     // expansion enables GLOB_SUBST. An explicit ~ can override it.
-                    let nested_mode = if mode == Mode::Argument { Mode::Argument } else { Mode::ParameterOperand };
+                    split_words = false;
                     let parts = self.fields(&rest[op.len()..], fds, nested_mode)?;
                     let mut words: Vec<_> = parts.iter().map(|f| f.bytes.clone()).collect();
                     *operand_fields = Some(parts);
-                    if words.len() <= 1 { Data::Scalar(words.pop().unwrap_or_default()) } else { Data::Array(words) }
+                    if words.len() <= 1 {
+                        Data::Scalar(words.pop().unwrap_or_default())
+                    } else {
+                        Data::Array(words)
+                    }
                 } else {
                     Data::Scalar(self.scalar(&rest[op.len()..], fds)?)
                 };

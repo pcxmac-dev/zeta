@@ -157,6 +157,18 @@ fn same_named_local_references_follow_the_saved_outer_binding() {
 }
 
 #[test]
+fn forced_splitting_in_parameter_operands_respects_inner_quotes() {
+    expect(
+        r#"a='one two'; set -- 'left right' '' tail
+        print -l ${=1+"$@"}
+        print -l ${(A)=v=prefix $a "$a" suffix}; typeset -p v
+        IFS=.-; unset missing; print -l ${=missing:-a.b-"c.d"}"#,
+        0,
+        "left right\n\ntail\nprefix\none\ntwo\none two\nsuffix\ntypeset -a v=( prefix one two 'one two' suffix )\na\nb\nc.d\n",
+    );
+}
+
+#[test]
 fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
