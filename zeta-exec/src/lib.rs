@@ -160,7 +160,7 @@ struct Runtime {
     host: Option<signals::Host>,
     traps: BTreeMap<String, Vec<u8>>,
     in_trap: bool,
-    suppress_error: bool,
+    suppress_error: ErrorSuppression,
     error_handled: bool,
     jobs: jobs::Table,
     substitutions: jobs::Table,
@@ -214,6 +214,13 @@ struct Runtime {
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorSuppression {
+    None,
+    Exit,
+    ExitAndReturn,
 }
 
 impl std::ops::Deref for Shell<'_> {
@@ -440,7 +447,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         host: None,
         traps: Default::default(),
         in_trap: false,
-        suppress_error: false,
+        suppress_error: ErrorSuppression::None,
         error_handled: false,
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
@@ -802,7 +809,9 @@ impl<'a> Shell<'a> {
                 }
                 if op.is_none_or(|op| (self.last == 0) == (*op == Logic::And)) {
                     let suppress = self.suppress_error;
-                    self.suppress_error |= i < item.rest.len() || pipe.prefix == Some(Prefix::Not);
+                    if i < item.rest.len() || pipe.prefix == Some(Prefix::Not) {
+                        self.suppress_error = ErrorSuppression::ExitAndReturn;
+                    }
                     let before = self.options.contains("debugbeforecmd");
                     if before {
                         self.dispatch_trap("DEBUG", &effective);
@@ -814,15 +823,18 @@ impl<'a> Shell<'a> {
                     }
                     self.pending_signals(&effective);
                     if self.last != 0
-                        && !self.suppress_error
+                        && self.suppress_error != ErrorSuppression::ExitAndReturn
                         && !self.in_trap
                         && !self.error_handled
                         && self.jump.is_none()
                     {
-                        self.dispatch_trap("ZERR", &effective);
+                        let allow_exit = self.suppress_error == ErrorSuppression::None;
+                        if allow_exit {
+                            self.dispatch_trap("ZERR", &effective);
+                        }
                         self.error_handled = true;
                         if self.jump.is_none() {
-                            if self.options.contains("errexit") {
+                            if allow_exit && self.options.contains("errexit") {
                                 self.jump = Some(Jump::Exit);
                             } else if self.options.contains("errreturn") {
                                 self.jump = Some(if !self.scopes.is_empty() {
@@ -1241,7 +1253,7 @@ impl<'a> Shell<'a> {
     }
 
     fn condition_list(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
-        let saved = std::mem::replace(&mut self.suppress_error, true);
+        let saved = std::mem::replace(&mut self.suppress_error, ErrorSuppression::ExitAndReturn);
         let code = self.list(list, fds);
         self.suppress_error = saved;
         code
@@ -1301,7 +1313,12 @@ impl<'a> Shell<'a> {
         let exit = self.traps.remove("EXIT");
         let exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
         self.eval_context.push("shfunc".into());
+        let suppression = self.suppress_error;
+        if suppression == ErrorSuppression::ExitAndReturn {
+            self.suppress_error = ErrorSuppression::Exit;
+        }
         let mut status = work(self);
+        self.suppress_error = suppression;
         self.eval_context.pop();
         let local_exit = self.traps.remove("EXIT");
         let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());

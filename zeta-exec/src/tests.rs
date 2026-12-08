@@ -142,7 +142,9 @@ fn typed_assignment_expands_the_stored_value_and_selected_range() {
 fn removing_nameref_keeps_the_target_name_even_if_the_target_is_unset() {
     for options in ["unsetopt typesettounset", "setopt typesettounset"] {
         expect(
-            &format!("{options}; typeset -n ptr=missing; typeset +n ptr; typeset -p ptr; print ${{+missing}}"),
+            &format!(
+                "{options}; typeset -n ptr=missing; typeset +n ptr; typeset -p ptr; print ${{+missing}}"
+            ),
             0,
             "typeset ptr=missing\n0\n",
         );
@@ -399,6 +401,34 @@ fn declarations_identify_bindings_outside_the_current_scope() {
         "f() { local -ax e=(1 2); typeset -p e; }; f",
         0,
         "local -ax e=( 1 2 )\n",
+    );
+}
+
+#[test]
+fn errreturn_stops_a_function_called_from_a_test() {
+    for (caller, output) in [
+        ("if f; then print yes; else print no; fi", "no\nafter\n"),
+        ("while f; do print loop; break; done", "after\n"),
+        ("f && print and", "after\n"),
+        ("f || print or", "or\nafter\n"),
+        ("! f; print $?", "0\nafter\n"),
+        (
+            "g() { if f; then print yes; fi; print in-g; }; g",
+            "in-g\nafter\n",
+        ),
+    ] {
+        expect(
+            &format!(
+                "setopt errreturn errexit; trap 'print zerr' ZERR; f() {{ false; print in-f; }}; {caller}; print after"
+            ),
+            0,
+            output,
+        );
+    }
+    expect(
+        "setopt errexit; f() { false; print in-f; }; if f; then print yes; fi",
+        0,
+        "in-f\nyes\n",
     );
 }
 
