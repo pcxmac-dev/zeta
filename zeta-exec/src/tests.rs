@@ -6,6 +6,15 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn subscript_ranges_leave_commas_inside_math_calls_and_expansions() {
+    expect(
+        "delta() { (( $1 - $2 )); }; functions -M delta 2 2; a=(nee bee sea); keys=(a bee); print ${a[1,delta(5,3)]} ${a[(i)${keys[2,2]}]}",
+        0,
+        "nee bee 2\n",
+    );
+}
+
+#[test]
 fn debug_trap_can_inspect_a_logical_list_and_return_from_its_function() {
     let (status, out, err) = eval(
         "f() {\nsetopt localtraps debugbeforecmd\ntrap '[[ $ZSH_DEBUG_CMD == *halt* ]] && return 9' DEBUG\nprint first && true\nprint halt\n}; f",

@@ -129,6 +129,31 @@ pub(crate) fn identifier(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_ascii_digit()) && zeta_lex::base_identifier(name)
 }
 
+fn subscript_range(sub: &str) -> Option<(&str, &str)> {
+    if !sub.contains(',') {
+        return None;
+    }
+    let mut quote = None;
+    let mut depth = 0usize;
+    let mut chars = sub.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            chars.next();
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            match c {
+                '\'' | '"' | '\x60' => quote = Some(c),
+                '[' | '{' | '(' => depth += 1,
+                ']' | '}' | ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => return Some((&sub[..i], &sub[i + 1..])),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct SearchFlags<'a> {
     mode: &'a str,
@@ -960,9 +985,7 @@ impl Shell<'_> {
     }
 
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
-        let (first, last) = sub
-            .split_once(',')
-            .map_or((sub, None), |(a, b)| (a, Some(b)));
+        let (first, last) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
             return Err(Fault::error("invalid subscript"));
         }
@@ -1034,14 +1057,8 @@ impl Shell<'_> {
             (SearchFlags::default(), sub)
         };
         let flag = flags.mode;
-        if flag == "f"
-            || sub
-                .split_once(',')
-                .is_some_and(|(_, end)| end.starts_with("(f)"))
-        {
-            let (first, end) = sub
-                .split_once(',')
-                .map_or((sub, None), |(a, b)| (a, Some(b)));
+        if flag == "f" || subscript_range(sub).is_some_and(|(_, end)| end.starts_with("(f)")) {
+            let (first, end) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
             if let Data::Scalar(value) = &data {
                 let lines = expansion::field_ranges(value, b"\n", &[]);
                 let chars = characters(value);
@@ -1086,7 +1103,7 @@ impl Shell<'_> {
         }
         if !index_only
             && !matches!(data, Data::Association(_))
-            && let Some((left, right)) = sub.split_once(',')
+            && let Some((left, right)) = subscript_range(sub)
             && (!flag.is_empty() || right.starts_with('('))
         {
             let first = &whole[..whole.len() - sub.len() + left.len()];
@@ -1222,7 +1239,7 @@ impl Shell<'_> {
             });
         }
         let (first, last) = self.indices(&String::from_utf8_lossy(&key), fields.len())?;
-        if !sub.contains(',') {
+        if subscript_range(sub).is_none() {
             return Ok(usize::try_from(first)
                 .ok()
                 .and_then(|i| fields.get_mut(i))
