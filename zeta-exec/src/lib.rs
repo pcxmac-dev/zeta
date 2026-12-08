@@ -834,12 +834,13 @@ impl<'a> Shell<'a> {
                         self.dispatch_trap("DEBUG", &effective);
                     }
                     self.error_handled = false;
-                    self.eval_pipeline(pipe, &effective);
+                    let checked_in_body = self.eval_pipeline(pipe, &effective);
                     if !before {
                         self.dispatch_trap("DEBUG", &effective);
                     }
                     self.pending_signals(&effective);
                     if self.last != 0
+                        && !checked_in_body
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
                         && !self.in_trap
                         && !self.error_handled
@@ -874,16 +875,16 @@ impl<'a> Shell<'a> {
         self.last
     }
 
-    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) {
+    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> bool {
+        let mut checked_in_body = false;
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
             (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
             (_, []) => Ok(vec![0]),
-            (_, [cmd]) => Ok(vec![self.command(
-                cmd,
-                fds.clone(),
-                Connected::new(),
-                false,
-            )]),
+            (_, [cmd]) => {
+                let (code, checked) = self.command(cmd, fds.clone(), Connected::new(), false);
+                checked_in_body = checked;
+                Ok(vec![code])
+            }
             _ if self.monitor_foreground()
                 && self.script.documents.is_empty()
                 && pipe.commands.last().is_some_and(|cmd| self.group_tail(cmd)) =>
@@ -918,6 +919,7 @@ impl<'a> Shell<'a> {
         } else {
             last
         };
+        checked_in_body
     }
 
     fn stages(&mut self, pipe: &'a Pipeline<'a>, inherited: &Descriptors) -> Result<Vec<i32>> {
@@ -939,11 +941,12 @@ impl<'a> Shell<'a> {
                     connected.insert(1, Direction::Output);
                     let mut child = self.subshell();
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
-                        let code = child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
+                        let (code, _) =
+                            child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
                         (platform::process_status(code), child.jump)
                     })?);
                 } else {
-                    last = self.command(cmd, fds, connected, false);
+                    (last, _) = self.command(cmd, fds, connected, false);
                 }
             }
             let mut statuses = Vec::with_capacity(pipe.commands.len());
@@ -975,7 +978,7 @@ impl<'a> Shell<'a> {
         fds: Descriptors,
         connected: Connected,
         pipe_err: bool,
-    ) -> i32 {
+    ) -> (i32, bool) {
         // Resolve arguments before opening files. An unsupported expansion
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
@@ -1065,6 +1068,18 @@ impl<'a> Shell<'a> {
             }
         })();
         self.restore(temporary);
+        // A completed compound body has already applied errexit/errreturn to
+        // its lists. A setup fault or a failure in a larger pipeline is new.
+        let checked_in_body = result.is_ok()
+            && matches!(
+                cmd.form,
+                Form::Group(_)
+                    | Form::If { .. }
+                    | Form::Case { .. }
+                    | Form::For { .. }
+                    | Form::While { .. }
+                    | Form::Repeat { .. }
+            );
         let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
@@ -1074,16 +1089,22 @@ impl<'a> Shell<'a> {
                 if self.monitor_foreground() && io.has_relays() {
                     // A stopped foreground process can retain a pipe until a later fg.
                     thread::spawn(move || io.finish());
-                    return self
-                        .foreground_child(child, cmd.source, trap_fds.as_ref())
-                        .unwrap_or(1);
+                    return (
+                        self.foreground_child(child, cmd.source, trap_fds.as_ref())
+                            .unwrap_or(1),
+                        false,
+                    );
                 }
                 self.foreground_child(child, cmd.source, trap_fds.as_ref())
                     .unwrap_or(1)
             }
             Stage::Finished(code) => code,
         };
-        if io.finish().is_ok() { status } else { 1 }
+        if io.finish().is_ok() {
+            (status, checked_in_body)
+        } else {
+            (1, false)
+        }
     }
 
     fn form(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> Result<i32> {

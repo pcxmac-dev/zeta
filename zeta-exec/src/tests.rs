@@ -501,6 +501,46 @@ fn top_level_errreturn_exits_before_always_cleanup() {
 }
 
 #[test]
+fn compound_commands_do_not_recheck_a_short_circuited_list() {
+    for option in ["errexit", "errreturn"] {
+        expect(
+            &format!("setopt {option}; case x in x) false && true;; esac; print after"),
+            0,
+            "after\n",
+        );
+        for body in [
+            "{ false && true }",
+            "if true; then false && true; fi",
+            "case x in x) false && true;; esac",
+            "for v in x; do false && true; done",
+        ] {
+            expect(
+                &format!(
+                    "setopt {option}; trap 'print zerr' ZERR; f() {{ {body}; print after $? }}; f"
+                ),
+                0,
+                "after 1\n",
+            );
+        }
+        expect(
+            &format!("setopt {option}; {{ false || false }}; print unreachable"),
+            1,
+            "",
+        );
+        expect(
+            &format!("setopt {option}; f() {{ {{ false && true }} }}; f; print unreachable"),
+            1,
+            "",
+        );
+        expect(
+            &format!("setopt {option} pipefail; false | {{ true }}; print unreachable"),
+            1,
+            "",
+        );
+    }
+}
+
+#[test]
 fn errreturn_stops_a_function_called_from_a_test() {
     for (caller, output) in [
         ("if f; then print yes; else print no; fi", "no\nafter\n"),
