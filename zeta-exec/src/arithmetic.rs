@@ -573,7 +573,10 @@ impl Shell<'_> {
         }
         let handler = func.handler.clone();
         let fds = self.math_fds.clone();
-        self.call_function_as(&handler, name.as_bytes(), args, &fds)?;
+        self.math_calls += 1;
+        let result = self.call_function_as(&handler, name.as_bytes(), args, &fds);
+        self.math_calls -= 1;
+        result?;
         Ok(self.last_math)
     }
     pub fn math(&mut self, text: &str) -> Result<Number> {
@@ -584,7 +587,9 @@ impl Shell<'_> {
         if text.trim().is_empty() {
             return Ok((Int(0), 10, true));
         }
-        if self.math_depth >= 48 {
+        // Each active user function suspends one parser. Its recursion is
+        // bounded by FUNCNEST independently of recursive parameter values.
+        if self.math_depth - self.math_calls >= 48 {
             return Err(bad("recursive parameter value"));
         }
         self.math_depth += 1;

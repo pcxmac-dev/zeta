@@ -44,6 +44,38 @@ fn math_functions_receive_numeric_arguments_or_one_raw_string() {
 }
 
 #[test]
+fn recursive_math_functions_return_values_and_stop_at_funcnest() {
+    // Exercise the embedding API with the Windows executable's 1 MiB stack.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(check_math_recursion)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_math_recursion() {
+    expect(
+        "fact() { (( $1 <= 1 ? 1 : $1 * fact($1 - 1) )); }; functions -M fact 1 1; print $(( fact(15) ))",
+        0,
+        "1307674368000\n",
+    );
+    let (status, out, err) = eval(
+        "FUNCNEST=50; again() { print -r -- $1; (( again($1 + 1) )); }; functions -M again 1 1; print $(( again(1) ))",
+    );
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        (1..=50).map(|n| n.to_string()).collect::<Vec<_>>()
+    );
+    assert_ne!(status.last, 0);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.contains("maximum nested function level reached"),
+        "{err}"
+    );
+}
+
+#[test]
 fn posix_local_tagging_preserves_the_parent_and_the_nameref_placeholder() {
     let (status, out, err) = eval(
         r#"setopt posixbuiltins typesettounset; outer=value; f() { typeset -h +g -m '*'; unset -m '*'; typeset -t tag; typeset +; }; f; print $outer; typeset -n ptr; typeset -t ptr; typeset -p ptr"#,

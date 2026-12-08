@@ -209,6 +209,7 @@ struct Runtime {
     seconds: std::time::Instant,
     seconds_offset: i64,
     math_depth: usize,
+    math_calls: usize,
     math_functions: BTreeMap<String, functions::MathFunction>,
     math_fds: Descriptors,
     last_math: arithmetic::Number,
@@ -621,6 +622,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         seconds: std::time::Instant::now(),
         seconds_offset: 0,
         math_depth: 0,
+        math_calls: 0,
         math_functions: BTreeMap::new(),
         math_fds: Descriptors::new(),
         last_math: arithmetic::Number::Int(0),
@@ -876,7 +878,10 @@ impl<'a> Shell<'a> {
         self.depth += 1;
         // The parser accepts deeply nested ASTs. Grow the evaluation stack in
         // segments on demand; ordinary lists stay on the caller's thread.
-        let status = if self.depth.is_multiple_of(24) {
+        // A user math function also keeps its caller's expression parser on
+        // the stack. Start the next segment earlier for these larger frames.
+        let segment = if self.math_calls == 0 { 24 } else { 4 };
+        let status = if self.depth.is_multiple_of(segment) {
             thread::scope(|scope| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || self.list_items(list, fds))
@@ -1695,7 +1700,13 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         work: impl FnOnce(&mut Self) -> Result<i32>,
     ) -> Result<i32> {
-        if self.calls >= 500 {
+        let limit = self
+            .get("FUNCNEST")
+            .and_then(|v| std::str::from_utf8(&v.scalar()).ok()?.parse::<usize>().ok());
+        if self.calls >= limit.unwrap_or(500).min(500) {
+            if self.math_calls != 0 {
+                self.abort_expansion();
+            }
             return Err(Fault::error("maximum nested function level reached"));
         }
         self.calls += 1;
