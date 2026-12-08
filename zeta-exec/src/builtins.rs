@@ -1170,7 +1170,7 @@ impl Shell<'_> {
                 if let Some(old) = old {
                     self.positional = old;
                 }
-                if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn)) {
+                if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn { .. })) {
                     self.jump = None;
                 }
                 result

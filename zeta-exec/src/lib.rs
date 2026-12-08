@@ -61,7 +61,7 @@ enum Jump {
     Exit,
     EndEval,
     Return,
-    ErrReturn,
+    ErrReturn { trapped: bool },
     Break(usize),
     Continue(usize),
     Unsupported,
@@ -829,16 +829,14 @@ impl<'a> Shell<'a> {
                         && self.jump.is_none()
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
-                        if allow_exit {
-                            self.dispatch_trap("ZERR", &effective);
-                        }
+                        let trapped = allow_exit && self.dispatch_trap("ZERR", &effective);
                         self.error_handled = true;
                         if self.jump.is_none() {
                             if allow_exit && self.options.contains("errexit") {
                                 self.jump = Some(Jump::Exit);
                             } else if self.options.contains("errreturn") {
                                 self.jump = Some(if !self.scopes.is_empty() {
-                                    Jump::ErrReturn
+                                    Jump::ErrReturn { trapped }
                                 } else {
                                     Jump::Exit
                                 });
@@ -994,7 +992,7 @@ impl<'a> Shell<'a> {
             };
             if matches!(
                 self.jump,
-                Some(Jump::Exit | Jump::ErrReturn | Jump::EndEval | Jump::Unsupported)
+                Some(Jump::Exit | Jump::ErrReturn { .. } | Jump::EndEval | Jump::Unsupported)
             ) {
                 return Ok(Stage::Finished(self.last));
             }
@@ -1378,13 +1376,14 @@ impl<'a> Shell<'a> {
             self.functions
                 .extend(outer_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
         }
-        if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn)) {
-            // The caller evaluates the function's nonzero status in its own
-            // ERR_RETURN context after local options have been restored.
-            if self.jump == Some(Jump::ErrReturn) {
-                self.error_handled = false;
+        match self.jump {
+            Some(Jump::ErrReturn { trapped }) => {
+                // A dispatched ZERR handles this failure for the callers too.
+                self.error_handled = trapped;
+                self.jump = None;
             }
-            self.jump = None;
+            Some(Jump::Return) => self.jump = None,
+            _ => {}
         }
         status
     }

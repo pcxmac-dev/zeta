@@ -434,6 +434,15 @@ fn errreturn_stops_a_function_called_from_a_test() {
 
 #[test]
 fn errreturn_rechecks_failed_functions_in_each_caller() {
+    for (caller, output) in [("f", "zerr\nafter\n"), ("g", "zerr\nin-g\nafter\n")] {
+        expect(
+            &format!(
+                "setopt errreturn; trap 'print zerr' ZERR; f() {{ false; print in-f; }}; g() {{ f; print in-g; }}; {caller}; print after"
+            ),
+            0,
+            output,
+        );
+    }
     for caller in [
         "f",
         "g() { f; print in-g; }; g",

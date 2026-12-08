@@ -940,12 +940,12 @@ impl Shell<'_> {
         self.restore(scope);
         self.substitution_status = Some(status?);
         match self.jump {
-            Some(Jump::ErrReturn) => {
+            Some(Jump::ErrReturn { trapped }) => {
                 // End this substitution. The enclosing command decides
                 // whether its own status is the returned failure (assignment)
                 // or comes from executing its command word.
                 self.jump = None;
-                self.error_handled = false;
+                self.error_handled = trapped;
             }
             Some(Jump::Return) => self.jump = None,
             _ => {}
