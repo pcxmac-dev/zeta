@@ -1546,6 +1546,16 @@ fn glob_owner_and_permission_tests_use_file_metadata() {
 #[test]
 fn trap_scopes_preserve_status_and_suppress_test_failures() {
     expect(
+        "inner() { trap 'return 3' EXIT; return 2 }; outer() { inner; return 1 }; outer; print $?",
+        0,
+        "3\n",
+    );
+    expect(
+        "setopt errexit; f() { { return 3 } always { false }; }; f",
+        3,
+        "",
+    );
+    expect(
         "trap 'print end:$?' EXIT; f() { trap 'print local:$?' EXIT; return 7 }; f; print status:$?; false",
         1,
         "local:7\nstatus:7\nend:1\n",

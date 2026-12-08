@@ -1326,6 +1326,8 @@ impl<'a> Shell<'a> {
                 let outer_pending = self.pending_exit_status;
                 if let Some(Jump::DeferredExit(status)) = jump {
                     self.pending_exit_status = Some(status);
+                } else if jump == Some(Jump::Return) {
+                    self.pending_exit_status = Some(code);
                 }
                 let cleanup_status = self.list(cleanup, fds);
                 self.pending_exit_status = outer_pending;
@@ -1453,6 +1455,11 @@ impl<'a> Shell<'a> {
         self.positional = argv;
         self.argzero = zero;
         self.calls -= 1;
+        // A return from the body ends this frame. A return executed by
+        // its string EXIT trap is evaluated in the caller's frame.
+        if self.jump == Some(Jump::Return) {
+            self.jump = None;
+        }
         if (local_exit.is_some() || local_exit_func.is_some())
             && let Ok(code) = status
         {
@@ -1481,7 +1488,6 @@ impl<'a> Shell<'a> {
                 self.error_handled = trapped;
                 self.jump = None;
             }
-            Some(Jump::Return) => self.jump = None,
             _ => {}
         }
         status
