@@ -1798,11 +1798,17 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    pub(super) fn expand_global_aliases(
+    pub(super) fn alias_input<'s>(&self, source: &'s [u8]) -> Result<std::borrow::Cow<'s, [u8]>> {
+        if self.no_alias || !self.options.contains("aliases") || self.global_aliases.is_empty() {
+            return Ok(source.into());
+        }
+        self.expand_global_aliases(source, &mut vec![])
+    }
+    fn expand_global_aliases<'s>(
         &self,
-        source: &[u8],
+        source: &'s [u8],
         active: &mut Vec<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<std::borrow::Cow<'s, [u8]>> {
         let decoded = zeta_parse::decode_source(source);
         let mut output = Vec::new();
         let mut last = 0;
@@ -1816,13 +1822,16 @@ impl Shell<'_> {
                 }
                 output.extend_from_slice(&source[last..token.start]);
                 active.push(key.to_vec());
-                output.extend(self.expand_global_aliases(value, active)?);
+                output.extend_from_slice(&self.expand_global_aliases(value, active)?);
                 active.pop();
                 last = token.end;
             }
         }
+        if last == 0 {
+            return Ok(source.into());
+        }
         output.extend_from_slice(&source[last..]);
-        Ok(output)
+        Ok(output.into())
     }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();

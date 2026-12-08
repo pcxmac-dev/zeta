@@ -26,6 +26,21 @@ fn stream(s: &Interactive, fd: i32) -> String {
 }
 
 #[test]
+fn interactive_and_command_input_expand_startup_global_aliases() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    submit(&mut s, "alias -g G='; print filtered'");
+    submit(&mut s, "print 'G' G word");
+    assert_eq!(stream(&s, 1), "G\nfiltered word\n");
+    assert_eq!(
+        s.shell.history.entries().last().unwrap().command,
+        b"print 'G' G word"
+    );
+    let (status, out, _) = crate::tests::eval_in("print G word", (*s.shell.state).clone());
+    assert_eq!((status.last, out.as_str()), (0, "\nfiltered word\n"));
+}
+
+#[test]
 fn stdin_script_shares_its_offset_with_shell_reads() {
     let dir = tempdir().unwrap();
     let mut s = session(dir.path());

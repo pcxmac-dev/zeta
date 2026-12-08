@@ -138,21 +138,14 @@ impl Interactive {
         eof: bool,
         first_line: usize,
     ) -> io::Result<InputResult> {
-        let expanded;
-        let input =
-            if self.shell.options.contains("aliases") && !self.shell.global_aliases.is_empty() {
-                expanded = match self.shell.expand_global_aliases(bytes, &mut vec![]) {
-                    Ok(source) => source,
-                    Err(err) => {
-                        self.shell.last = self.shell.report_at(err, &self.fds, first_line);
-                        return Ok(InputResult::Exit);
-                    }
-                };
-                expanded.as_slice()
-            } else {
-                bytes
-            };
-        let source = zeta_parse::decode_source(input);
+        let input = match self.shell.alias_input(bytes) {
+            Ok(input) => input,
+            Err(err) => {
+                self.shell.last = self.shell.report_at(err, &self.fds, first_line);
+                return Ok(InputResult::Exit);
+            }
+        };
+        let source = zeta_parse::decode_source(&input);
         let options = self.shell.parser_options();
         let script = match zeta_parse::parse_with(&source, options) {
             Ok(ast) if !eof && ast.documents.iter().any(|doc| !doc.terminated) => {
@@ -347,7 +340,14 @@ impl Interactive {
         if action == Action::Recall {
             return Ok(InputResult::Recall(line));
         }
-        let source = zeta_parse::decode_source(&line);
+        let input = match sh.alias_input(&line) {
+            Ok(input) => input,
+            Err(err) => {
+                sh.last = sh.report(err, &self.fds, None);
+                return Ok(InputResult::Complete);
+            }
+        };
+        let source = zeta_parse::decode_source(&input);
         let options = zeta_parse::Options {
             interactive: true,
             interactive_comments: sh.options.contains("interactivecomments"),

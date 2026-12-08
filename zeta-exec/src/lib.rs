@@ -483,7 +483,32 @@ fn run(
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
-        shell.list(&script.list, &fds);
+        if shell.global_aliases.is_empty() {
+            shell.list(&script.list, &fds);
+        } else {
+            // Startup files and worker state can define global aliases after
+            // the caller has parsed the command. Reparse only on substitution.
+            match shell.alias_input(&word::bytes(source, encoding)) {
+                Ok(std::borrow::Cow::Owned(expanded)) => {
+                    let input = zeta_parse::decode_source(&expanded);
+                    let opts = shell.parser_options();
+                    let result = zeta_parse::parse_with(&input, opts)
+                        .map_err(|err| Fault::error(err.message))
+                        .and_then(|ast| {
+                            shell.evaluate_script(&ast, &input, name, &fds, Some(1), opts)
+                        });
+                    if let Err(err) = result {
+                        shell.last = shell.report_at(err, &fds, 1);
+                    }
+                }
+                Ok(_) => {
+                    shell.list(&script.list, &fds);
+                }
+                Err(err) => {
+                    shell.last = shell.report_at(err, &fds, 1);
+                }
+            }
+        }
         shell.update_descriptors(revision, &mut fds);
     }
     shell.dispatch_trap("EXIT", &fds);
@@ -825,18 +850,12 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         function: Option<&Definition>,
     ) -> Result<i32> {
-        let expanded;
-        let bytes = if function.is_none()
-            && !self.no_alias
-            && self.options.contains("aliases")
-            && !self.global_aliases.is_empty()
-        {
-            expanded = self.expand_global_aliases(bytes, &mut vec![])?;
-            expanded.as_slice()
+        let bytes = if function.is_none() {
+            self.alias_input(bytes)?
         } else {
-            bytes
+            bytes.into()
         };
-        let source = zeta_parse::decode_source(bytes);
+        let source = zeta_parse::decode_source(&bytes);
         let options = function.map_or_else(|| self.parser_options(), |def| def.parse_options);
         let mut script = match zeta_parse::parse_with(&source, options) {
             Ok(script) => script,
