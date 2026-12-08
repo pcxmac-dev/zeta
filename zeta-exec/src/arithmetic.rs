@@ -118,6 +118,9 @@ fn constant(text: &str, octal: bool) -> Result<Number> {
             "invalid base (must be 2 to 36 inclusive): {base}"
         )));
     }
+    if let Some((i, _)) = digits.char_indices().find(|(_, c)| !c.is_digit(base)) {
+        return Err(bad(&format!("operator expected at `{}'", &digits[i..])));
+    }
     u64::from_str_radix(digits, base)
         .map(|n| Int(n as i64))
         .map_err(|_| bad("invalid integer constant"))
@@ -248,8 +251,18 @@ impl<'a> Parser<'a, '_, '_> {
             return Err(bad("lvalue required"));
         };
         if active {
-            if !name.contains('[') && self.shell.get(name).is_none() {
+            if !name.contains('[')
+                && match self.shell.get(name) {
+                    None => true,
+                    Some(Data::Array(_)) => {
+                        !self.shell.options.contains("ksharrays")
+                            && self.shell.current(name).tied_to.is_none()
+                    }
+                    _ => false,
+                }
+            {
                 let mut p = self.shell.current(name);
+                p.data = Data::default();
                 p.number = match n {
                     Int(_) => params::Numeric::Integer(self.output_base),
                     Float(_) => params::Numeric::Scientific(10),
@@ -374,11 +387,11 @@ impl<'a> Parser<'a, '_, '_> {
                 end = i + c.len_utf8();
             }
             if end == 0 {
-                return Err(bad(if text.is_empty() {
-                    "operand expected at end of string"
+                return Err(if text.is_empty() {
+                    bad("operand expected at end of string")
                 } else {
-                    "operand expected"
-                }));
+                    bad(&format!("operand expected at `{text}'"))
+                });
             }
             if variable && text[end..].starts_with('[') {
                 end += crate::expansion::balanced(&text[end..], '[', ']')?;

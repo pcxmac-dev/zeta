@@ -46,6 +46,15 @@ fn print_consumes_dash_terminator_and_format_overrides_columns() {
 
 #[test]
 fn eval_and_saved_functions_use_csh_loop_syntax() {
+    let (status, out, err) = eval(
+        r#"setopt cshjunkiequotes; eval "print 'a
+b'"; eval "print 'c\\
+d'""#,
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "c\nd\n", "(eval):1: unmatched '\n")
+    );
     expect(
         "setopt cshjunkieloops; eval 'f() { for i in a b; print $i; end }'; unsetopt cshjunkieloops; f",
         0,
@@ -73,6 +82,16 @@ fn nested_default_operands_retain_glob_quoting() {
 
 #[test]
 fn arithmetic_character_escapes_consume_one_character() {
+    let (status, out, err) = eval("printf '%d\\n' 3a 4");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            1,
+            "0\n4\n",
+            "zsh:1: bad math expression: operator expected at `a'\n"
+        )
+    );
+    expect("a=(); (( a=3 )); print ${(t)a} $a", 0, "integer 3\n");
     expect(
         r#"x=000; print $((##A + ##\C-a + #x + $#x)); print $((##\x41+2)); let 'v=##\M-a'; print $v"#,
         0,
@@ -91,6 +110,19 @@ fn scalar_append_replaces_an_ordinary_association() {
 
 #[test]
 fn nameref_listing_omits_assignment_for_unbound_reference() {
+    expect(
+        "typeset -n ptr=; typeset -n; typeset -p ptr",
+        0,
+        "ptr=''\ntypeset -n ptr=''\n",
+    );
+    expect(
+        "unset a; a+=(x); print ${#a}; a=''; a+=(x); print ${#a}",
+        0,
+        "1\n2\n",
+    );
+    let (status, _, err) = eval("typeset -T V v; typeset +T V");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("use unset to remove tied variables"));
     expect(
         "typeset -n ptr; typeset -n; ptr=target; typeset -n",
         0,
@@ -1545,6 +1577,11 @@ fn glob_owner_and_permission_tests_use_file_metadata() {
 }
 #[test]
 fn trap_scopes_preserve_status_and_suppress_test_failures() {
+    expect(
+        "setopt errexit; f() { { exit 3 } always { (false); print continued }; }; f",
+        3,
+        "continued\n",
+    );
     expect(
         "inner() { trap 'return 3' EXIT; return 2 }; outer() { inner; return 1 }; outer; print $?",
         0,

@@ -39,7 +39,7 @@ impl Lexer<'_> {
                 if quote == '\'' && self.source[..self.pos - 1].ends_with('\\') {
                     continue;
                 }
-                break;
+                return Err(Error::new(self.pos - 1, format!("unmatched {quote}")));
             } else if quote == '"' && c == '$' {
                 self.dollar(depth, DollarContext::DoubleQuote)?;
             } else if quote == '"' && c == '`' {
@@ -161,7 +161,7 @@ impl Lexer<'_> {
                 '}' => braces -= 1,
                 '{' if nofork => braces += 1,
                 '\n' if context == DollarContext::DoubleQuote && self.options.csh_junkie_quotes => {
-                    return Err(Error::new(self.pos, "unmatched \""));
+                    return Err(Error::new(self.pos - 1, "unmatched \""));
                 }
                 '\\' => {
                     self.bump();

@@ -814,6 +814,7 @@ impl Shell<'_> {
                     (Data::Scalar(old), Data::Scalar(new)) => {
                         Data::Scalar([old.as_slice(), &new].concat())
                     }
+                    (_, new @ Data::Array(_)) if self.get(name).is_none() => new,
                     (old, new) => Data::Array([old.clone().fields(), new.fields()].concat()),
                 };
             }

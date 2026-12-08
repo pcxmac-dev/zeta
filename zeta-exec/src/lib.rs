@@ -215,13 +215,19 @@ struct Runtime {
     calls: usize,
     // A function entered since the last subshell boundary defers explicit exit.
     defer_exit: bool,
-    // Status of a deferred exit while its always cleanup is running.
-    pending_exit_status: Option<i32>,
+    // A return or exit suspended while an always block runs.
+    cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
     eval_context: Vec<String>,
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CleanupStatus {
+    Exit(i32),
+    Return(i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -578,7 +584,7 @@ fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime
         depth: 0,
         calls: 0,
         defer_exit: false,
-        pending_exit_status: None,
+        cleanup_status: None,
         in_eval: false,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
@@ -592,7 +598,11 @@ impl<'a> Shell<'a> {
         let mut child = self.clone();
         child.subshell_level += 1;
         child.defer_exit = false;
-        child.pending_exit_status = None;
+        // entersubsh resets exit_val to zero but inherits exit_pending.
+        child.cleanup_status = match self.cleanup_status {
+            Some(CleanupStatus::Exit(_)) => Some(CleanupStatus::Exit(0)),
+            _ => None,
+        };
         child.host = None;
         child.owns_process = false;
         child.inherited_jobs = true;
@@ -888,7 +898,12 @@ impl<'a> Shell<'a> {
                         self.error_handled = true;
                         if self.jump.is_none() {
                             if allow_exit && self.options.contains("errexit") {
-                                self.last = self.pending_exit_status.unwrap_or(self.last);
+                                if let Some(
+                                    CleanupStatus::Exit(status) | CleanupStatus::Return(status),
+                                ) = self.cleanup_status
+                                {
+                                    self.last = status;
+                                }
                                 self.jump = Some(Jump::Exit);
                             } else if self.options.contains("errreturn") {
                                 self.jump = Some(if !self.scopes.is_empty() {
@@ -1323,14 +1338,14 @@ impl<'a> Shell<'a> {
                     return Ok(code);
                 }
                 let jump = self.jump.take();
-                let outer_pending = self.pending_exit_status;
+                let outer_pending = self.cleanup_status;
                 if let Some(Jump::DeferredExit(status)) = jump {
-                    self.pending_exit_status = Some(status);
+                    self.cleanup_status = Some(CleanupStatus::Exit(status));
                 } else if jump == Some(Jump::Return) {
-                    self.pending_exit_status = Some(code);
+                    self.cleanup_status = Some(CleanupStatus::Return(code));
                 }
                 let cleanup_status = self.list(cleanup, fds);
-                self.pending_exit_status = outer_pending;
+                self.cleanup_status = outer_pending;
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }

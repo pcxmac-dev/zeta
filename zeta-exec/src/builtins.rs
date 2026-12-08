@@ -752,8 +752,10 @@ impl Shell<'_> {
                     && (!flags.contains('r') && kind != "readonly" || p.readonly)
                     && (!flags.contains('n') || p.reference_depth.is_some())
                 {
-                    if flags.contains('n') && matches!(&p.data, Data::Scalar(v) if v.is_empty()) {
-                        writeln!(platform::file(fds, 1)?, "{name}")?;
+                    if flags.contains('n') {
+                        let mut out = platform::file(fds, 1)?;
+                        out.write_all(&p.assignment_text(name, false, false))?;
+                        writeln!(out)?;
                         continue;
                     }
                     writeln!(
@@ -856,6 +858,12 @@ impl Shell<'_> {
             if p.readonly && (value.is_some() || remove.contains('r')) {
                 return Err(Fault::error(format!("read-only variable: {name}")));
             }
+            if remove.contains('T') && p.tied_to.is_some() {
+                return Err(Fault {
+                    builtin: Some("typeset"),
+                    ..Fault::error("use unset to remove tied variables")
+                });
+            }
             if flags.contains('n') {
                 if target != name || flags.chars().any(|c| !"nghHru".contains(c)) {
                     return Err(Fault::error("invalid named reference"));
@@ -863,12 +871,21 @@ impl Shell<'_> {
                 let depth = self.scopes.len();
                 p.reference_depth = Some(depth.saturating_sub(usize::from(flags.contains('u'))));
                 p.readonly |= flags.contains('r');
+                let uninitialized = value.is_none();
                 let data = match value {
                     None => p.data.clone(),
                     Some((Initializer::Value(v), false)) => v,
                     _ => return Err(Fault::error("invalid named reference")),
                 };
-                self.set_reference(name, data, p, fds)?;
+                if uninitialized
+                    && matches!(&data, Data::Scalar(v) if v.is_empty())
+                    && (declare_unset || p.unset || self.get(name).is_none())
+                {
+                    p.unset = true;
+                    self.store_single(name, p)?;
+                } else {
+                    self.set_reference(name, data, p, fds)?;
+                }
                 continue;
             }
             if remove.contains('n') && p.reference_depth.take().is_some() {

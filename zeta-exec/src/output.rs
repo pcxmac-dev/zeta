@@ -200,6 +200,7 @@ impl Shell<'_> {
         let mut destination = None;
         let mut history = false;
         let mut editor_stack = false;
+        let mut status = 0;
         if name == "printf" {
             if let [flag, key, rest @ ..] = args
                 && flag == b"-v"
@@ -344,7 +345,9 @@ impl Shell<'_> {
         let bytes = if let Some(fmt) = fmt {
             let mut bytes = vec![];
             let result = self.printf(fmt, &values, fds, &mut bytes);
-            if let Err(e) = result {
+            if let Ok(code) = result {
+                status = code;
+            } else if let Err(e) = result {
                 if destination.is_none() {
                     coprocess
                         .as_deref()
@@ -453,7 +456,7 @@ impl Shell<'_> {
         {
             out.write_all(&bytes)?;
         }
-        Ok(0)
+        Ok(status)
     }
     fn printf(
         &mut self,
@@ -461,7 +464,8 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
         out: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<i32> {
+        let mut status = 0;
         let mut offset = 0;
         loop {
             let begin = out.len();
@@ -476,7 +480,7 @@ impl Shell<'_> {
                         .position(|&b| b == b'%')
                         .unwrap_or(fmt.len() - i);
                     if escapes(&fmt[i..i + n], out, false) {
-                        return Ok(());
+                        return Ok(status);
                     }
                     i += n;
                     continue;
@@ -558,7 +562,11 @@ impl Shell<'_> {
                         let n = if arg.first().is_some_and(|&b| matches!(b, b'\'' | b'"')) {
                             crate::arithmetic::Number::Int(i64::from(*arg.get(1).unwrap_or(&0)))
                         } else {
-                            self.math(&String::from_utf8_lossy(arg))?
+                            self.math(&String::from_utf8_lossy(arg))
+                                .unwrap_or_else(|e| {
+                                    status = self.report_at(e, fds, self.line);
+                                    crate::arithmetic::Number::Int(0)
+                                })
                         };
                         let d = n.integer();
                         let f = n.float();
@@ -640,7 +648,7 @@ impl Shell<'_> {
                 }
                 out.extend(text);
                 if stop {
-                    return Ok(());
+                    return Ok(status);
                 }
             }
             if used == 0 || used >= remaining.len() {
@@ -648,6 +656,6 @@ impl Shell<'_> {
             }
             offset += used;
         }
-        Ok(())
+        Ok(status)
     }
 }

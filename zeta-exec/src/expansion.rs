@@ -526,6 +526,11 @@ impl Shell<'_> {
                 continue;
             }
             if quote == Some('\'') {
+                if self.parse_options.csh_junkie_quotes && c == '\\' && tail.starts_with('\n') {
+                    field.bytes.push(b'\n');
+                    i += 1;
+                    continue;
+                }
                 word::push(&mut field.bytes, c, self.encoding);
                 continue;
             }
