@@ -170,6 +170,7 @@ pub(super) fn spawn_in_child(
     let (mut reader, writer) = pipe()?;
     let errors = duplicate(writer.as_raw_fd(), min)?;
     drop(writer);
+    let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
@@ -214,6 +215,7 @@ pub(super) fn spawn_in_child(
             if group < 0 {
                 fail();
             }
+            drop(blocked);
             for (to, from) in copies {
                 if let Some(from) = from {
                     if libc::dup2(from.as_raw_fd(), *to) < 0 {
@@ -240,6 +242,7 @@ pub(super) fn spawn_in_child(
             exec();
             fail();
         }
+        drop(blocked);
         drop(errors);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
@@ -380,7 +383,19 @@ mod tests {
                 3,
                 Launch::Inherited,
                 Some(mask),
-                |sig| ignore && matches!(sig, libc::SIGINT | libc::SIGQUIT),
+                |sig| {
+                    if ignore && matches!(sig, libc::SIGINT | libc::SIGQUIT) {
+                        // A terminal signal in the fork-to-disposition window
+                        // must remain pending until the child installs SIG_IGN.
+                        unsafe {
+                            libc::signal(sig, libc::SIG_DFL);
+                            libc::raise(sig);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
                 || unsafe {
                     let disposition = libc::signal(libc::SIGINT, libc::SIG_DFL);
                     let quit = libc::signal(libc::SIGQUIT, libc::SIG_DFL);
