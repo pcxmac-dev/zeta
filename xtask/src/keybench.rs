@@ -167,7 +167,16 @@ fn seed_history(home: &Path, repeated: bool) -> io::Result<()> {
 fn verify_requests(bytes: &[u8]) -> io::Result<()> {
     let mut requests = bytes.split(|&b| b == b'\n');
     for n in 1..=KEYS.len() {
-        if requests.next().map(|s| s.strip_suffix(b"\r").unwrap_or(s)) != Some(&KEYS[..n]) {
+        let record = requests.next().unwrap_or_default();
+        let record = record.strip_suffix(b"\r").unwrap_or(record);
+        let request = record.iter().position(|&b| b == b':').and_then(|end| {
+            let pid = std::str::from_utf8(&record[..end])
+                .ok()?
+                .parse::<u32>()
+                .ok()?;
+            (pid != 0).then_some(&record[end + 1..])
+        });
+        if request != Some(&KEYS[..n]) {
             return Err(io::Error::other(format!(
                 "missing autosuggest request at key {n}"
             )));
@@ -205,7 +214,7 @@ fn measure(
         writeln!(rc, "typeset -ga _keybench_prefixes")?;
         writeln!(
             rc,
-            "_zsh_autosuggest_async_request() {{ _keybench_prefixes+=(\"$BUFFER\"); _keybench_request \"$@\"; }}"
+            "_zsh_autosuggest_async_request() {{ _keybench_request \"$@\" && _keybench_prefixes+=(\"${{_ZSH_AUTOSUGGEST_CHILD_PID}}:$BUFFER\"); }}"
         )?;
     }
     let path = |p: &Path| {
@@ -632,10 +641,14 @@ fn fast_trial_needs_a_new_suggestion_for_each_prefix() {
                 .starts_with(&KEYS[..1])
         );
     }
-    assert!(verify_requests(b"e\n").is_err());
     let all = (1..=KEYS.len())
-        .map(|n| &KEYS[..n])
+        .map(|n| [b"42:".as_slice(), &KEYS[..n]].concat())
         .collect::<Vec<_>>()
         .join(&b'\n');
     verify_requests(&all).unwrap();
+    assert!(verify_requests(b"42:e\n").is_err());
+    for prefix in [b"0:".as_slice(), b":", b"bad:"] {
+        let invalid = [prefix, &all[3..]].concat();
+        assert!(verify_requests(&invalid).is_err());
+    }
 }
