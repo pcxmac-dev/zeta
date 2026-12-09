@@ -1151,3 +1151,25 @@ fn a_second_tab_lists_the_original_case_variants_at_the_split_cursor() {
     assert_eq!(play(&mut s, &mut t, false), (": xYZ".into(), 3));
     assert_eq!(output(&s, 1), "3:5\n3:5\n");
 }
+
+#[test]
+fn transferable_widget_writer_evaluates_on_the_editor_thread() {
+    let mut session = session();
+    let owner = std::thread::current().id();
+    let mut term = Scripted {
+        direct: true,
+        ..Default::default()
+    };
+    session
+        .shell
+        .with_refresh(
+            |shell| {
+                assert!(matches!(shell.widget_refresh, Some(Refresh::Direct(_))));
+                assert_eq!(std::thread::current().id(), owner);
+                Ok(0)
+            },
+            &mut term,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+}

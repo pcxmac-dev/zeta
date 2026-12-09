@@ -755,6 +755,25 @@ fn perform<T: Terminal>(
         Key::Poll => {
             #[cfg(windows)]
             if !dispatched && !signal && shell.fd_handlers.is_empty() {
+                if let Some(ready) = t.preparation_probe() {
+                    // The overlap trial queues the first real key immediately before
+                    // preparing. Its normal decoder and both paints still run.
+                    std::fs::File::create_new(ready)?;
+                    loop {
+                        match t.read(Some(Duration::from_secs(5)))? {
+                            Input::Byte(byte) => {
+                                decoder.push(&[byte]);
+                                break;
+                            }
+                            Input::Resize => shell.editor_dimensions(t.size()?),
+                            _ => {
+                                return Err(io::Error::other(
+                                    "keybench preparation probe timed out",
+                                ));
+                            }
+                        }
+                    }
+                }
                 shell.prepare_substitution(fds);
             }
             return Ok(dispatched || signal);
@@ -1021,6 +1040,7 @@ impl Interactive {
                     break;
                 }
             }
+            self.shell.index_interactive_commands();
             let timeout = self
                 .shell
                 .setting("KEYTIMEOUT", "40")

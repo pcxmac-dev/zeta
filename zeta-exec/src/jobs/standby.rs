@@ -3,39 +3,25 @@
 use super::*;
 use std::{fs::File, sync::mpsc};
 
-struct Worker {
-    process: platform::Child,
+struct Worker<P> {
+    process: P,
     output: File,
     control: File,
 }
 
 pub(in crate::jobs) struct Baseline {
-    variables: BTreeMap<String, Parameter>,
-    functions: functions::Functions,
-    history: history::History,
+    state: WorkerState,
     environment: platform::Environment,
     cwd: PathBuf,
     group: bool,
-    aliases: BTreeMap<Vec<u8>, Vec<u8>>,
-    global_aliases: BTreeMap<Vec<u8>, Vec<u8>>,
-    named_dirs: BTreeMap<Vec<u8>, Vec<u8>>,
-    ignore_interrupt: bool,
-    automatic_fpath: Arc<HashSet<PathBuf>>,
 }
 impl Baseline {
     fn capture(sh: &Shell<'_>) -> Self {
         Self {
-            variables: sh.variables.clone(),
-            functions: sh.functions.clone(),
-            history: sh.history.clone(),
+            state: WorkerState::capture(sh),
             environment: sh.environment.clone(),
             cwd: sh.cwd.clone(),
             group: sh.options.contains("monitor"),
-            aliases: sh.aliases.clone(),
-            global_aliases: sh.global_aliases.clone(),
-            named_dirs: sh.named_dirs.clone(),
-            ignore_interrupt: sh.traps.get("INT").is_some_and(Vec::is_empty),
-            automatic_fpath: sh.automatic_fpath.clone(),
         }
     }
 
@@ -43,12 +29,13 @@ impl Baseline {
         if self.cwd != sh.cwd
             || !self.environment.same_values(&sh.environment)
             || self.group != sh.options.contains("monitor")
-            || !self.functions.same(&sh.functions)
-            || self.aliases != sh.aliases
-            || self.global_aliases != sh.global_aliases
-            || self.named_dirs != sh.named_dirs
-            || self.automatic_fpath != sh.automatic_fpath
-            || self.ignore_interrupt != sh.traps.get("INT").is_some_and(Vec::is_empty)
+            || !self.state.functions.same(&sh.functions)
+            || self.state.aliases != sh.aliases
+            || self.state.global_aliases != sh.global_aliases
+            || self.state.named_dirs != sh.named_dirs
+            || self.state.automatic_fpath != sh.automatic_fpath
+            || self.state.ignore_interrupt != sh.traps.get("INT").is_some_and(Vec::is_empty)
+            || self.state.ignore_quit != sh.traps.get("QUIT").is_some_and(Vec::is_empty)
         {
             return Ok(None);
         }
@@ -68,7 +55,7 @@ impl Baseline {
                 .collect::<Vec<_>>()
                 .join(&0),
         )?;
-        if self.history.same_entries(&sh.history) {
+        if self.state.history.same_entries(&sh.history) {
             write_field(&mut job, &[])?;
         } else {
             write_field(&mut job, &sh.history.encode_entries()?)?;
@@ -80,9 +67,10 @@ impl Baseline {
         write_field(&mut job, &positional)?;
         let mut reset = vec![];
         for name in self
+            .state
             .variables
             .keys()
-            .filter(|n| sh.variables.get(*n) != self.variables.get(*n))
+            .filter(|n| sh.variables.get(*n) != self.state.variables.get(*n))
         {
             write_field(&mut reset, name.as_bytes())?;
         }
@@ -91,7 +79,7 @@ impl Baseline {
         for (name, p) in sh
             .variables
             .iter()
-            .filter(|(n, p)| self.variables.get(*n) != Some(*p))
+            .filter(|(n, p)| self.state.variables.get(*n) != Some(*p))
         {
             if params::identifier(name) {
                 prelude.extend(p.declaration(name, false, "typeset", None));
@@ -103,33 +91,45 @@ impl Baseline {
         Ok(Some(job))
     }
 }
-pub(crate) struct Standby {
-    base: Baseline,
+pub(crate) struct Standby<P = platform::Child> {
+    base: Arc<Baseline>,
     fds: BTreeMap<i32, std::sync::Weak<File>>,
-    ready: Mutex<mpsc::Receiver<Worker>>,
+    ready: Mutex<mpsc::Receiver<Worker<P>>>,
 }
 
 impl Shell<'_> {
     pub(crate) fn prepare_substitution(&mut self, fds: &Descriptors) {
-        if self.standby.is_some() || !self.owns_process || self.subshell_level != 0 {
-            return;
-        }
-        let Some(exe) = self.worker.clone() else {
+        let Some((standby, launch)) = self.plan_standby(fds) else {
             return;
         };
+        if thread::Builder::new()
+            .name("zeta-standby".into())
+            .spawn(launch)
+            .is_ok()
+        {
+            self.standby = Some(Arc::new(standby));
+        }
+    }
+
+    fn plan_standby(
+        &self,
+        fds: &Descriptors,
+    ) -> Option<(Standby, impl FnOnce() -> io::Result<()> + Send + use<>)> {
+        if self.standby.is_some() || !self.owns_process || self.subshell_level != 0 {
+            return None;
+        }
+        let exe = self.worker.clone()?;
         // Never keep an unrelated pipe or a redirected file open in an idle child.
         use std::io::IsTerminal;
         if fds
             .iter()
             .any(|(&fd, f)| fd != 1 && f.as_ref().is_some_and(|f| fd > 2 || !f.is_terminal()))
         {
-            return;
+            return None;
         }
-        let base = Baseline::capture(self);
-        let mut state = Vec::new();
-        if self.write_worker_state(&mut state).is_err() {
-            return;
-        }
+        key_span!("worker", b"prepare standby");
+        let base = Arc::new(Baseline::capture(self));
+        let snapshot = base.clone();
         let env = self.child_environment();
         let cwd = self.cwd.clone();
         let group = base.group;
@@ -140,15 +140,24 @@ impl Shell<'_> {
             .collect();
         let (tx, rx) = mpsc::channel();
         let spawn = move || -> io::Result<()> {
+            let terminal = platform::file(&inherited, 0).is_ok_and(IsTerminal::is_terminal);
+            substitution_stdin(&mut inherited, group, terminal)?;
             let (reader, control) = platform::pipe()?;
             let (output, writer) = platform::pipe()?;
+            let (mut ready, acknowledge) = platform::pipe()?;
             inherited.insert(1, Some(Arc::new(writer)));
             let ctrl = 10i32;
             inherited.insert(ctrl, Some(Arc::new(reader)));
             let mut packet = tempfile::tempfile()?;
-            packet.write_all(&[4])?;
+            packet.write_all(&[if group { STANDBY } else { ASYNC_STANDBY }])?;
             packet.write_all(&ctrl.to_le_bytes())?;
-            packet.write_all(&state)?;
+            let ack_fd = 12i32;
+            packet.write_all(&ack_fd.to_le_bytes())?;
+            inherited.insert(ack_fd, Some(Arc::new(acknowledge)));
+            snapshot
+                .state
+                .write(&mut packet)
+                .map_err(|e| io::Error::other(e.message))?;
             packet.rewind()?;
             inherited.insert(11, Some(Arc::new(packet)));
             let process = platform::spawn(
@@ -157,12 +166,13 @@ impl Shell<'_> {
                 &cwd,
                 &inherited,
                 &env,
-                if group {
-                    platform::Launch::Group
-                } else {
-                    platform::Launch::Inherited
-                },
+                platform::Launch::Group,
             )?;
+            drop(inherited);
+            // The child has finished restoring the baseline and owns its
+            // control pipe. EOF here sends dispatch to the ordinary launcher.
+            let mut ack = [0];
+            ready.read_exact(&mut ack)?;
             let _ = tx.send(Worker {
                 process,
                 output,
@@ -170,27 +180,24 @@ impl Shell<'_> {
             });
             Ok(())
         };
-        if thread::Builder::new()
-            .name("zeta-standby".into())
-            .spawn(spawn)
-            .is_ok()
-        {
-            self.standby = Some(Arc::new(Standby {
+        Some((
+            Standby {
                 base,
                 fds: descriptors,
                 ready: Mutex::new(rx),
-            }));
-        }
+            },
+            spawn,
+        ))
     }
 }
 
-impl Standby {
+impl<P: JobBackend> Standby<P> {
     pub(super) fn dispatch(
         &self,
         sh: &Shell<'_>,
         code: &[u8],
         fds: &Descriptors,
-    ) -> Result<Option<(platform::Child, File)>> {
+    ) -> Option<(P, File)> {
         let mut current = fds
             .iter()
             .filter_map(|(&fd, file)| (fd != 1).then_some((fd, file.as_ref()?)));
@@ -203,18 +210,27 @@ impl Standby {
                 .iter()
                 .any(|(fd, old)| old.as_ptr() != Arc::as_ptr(fds[fd].as_ref().unwrap()))
         {
-            return Ok(None);
+            return None;
         }
-        let Some(job) = self.base.job(sh, code)? else {
-            return Ok(None);
-        };
-        let Ok(mut worker) = self.ready.lock().unwrap().try_recv() else {
-            return Ok(None);
-        };
+        let mut worker = self.ready.lock().unwrap().try_recv().ok()?;
+        let job = self.base.job(sh, code).ok()??;
         key_span!("worker", b"dispatch standby");
-        worker.control.write_all(&job)?;
-        Ok(Some((worker.process, worker.output)))
+        if !send_job(&worker.process, &mut worker.control, &job) {
+            return None;
+        }
+        Some((worker.process, worker.output))
     }
+}
+
+fn send_job(child: &dyn JobBackend, control: &mut impl Write, job: &[u8]) -> bool {
+    // An incomplete frame must never evaluate a prefix of the source on EOF.
+    let Ok(length) = u32::try_from(job.len()) else {
+        return false;
+    };
+    matches!(child.event(false), Ok(None))
+        && control.write_all(&length.to_le_bytes()).is_ok()
+        && control.write_all(job).is_ok()
+        && matches!(child.event(false), Ok(None))
 }
 
 pub(super) fn run_job(
@@ -228,7 +244,11 @@ pub(super) fn run_job(
     if job.is_empty() {
         return Ok(0);
     }
-    let mut bytes = job.as_slice();
+    let mut frame = job.as_slice();
+    let mut bytes = read_field(&mut frame)?;
+    if !frame.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let last_pid = read_number(&mut bytes)?;
     let last = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
@@ -285,6 +305,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dead_workers_and_closed_control_pipes_decline_dispatch() {
+        struct Stub(Option<JobState>);
+        impl JobBackend for Stub {
+            fn pid(&self) -> u32 {
+                1
+            }
+            fn event(&self, _: bool) -> io::Result<Option<JobState>> {
+                Ok(self.0)
+            }
+            fn signal(&self, _: i32) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        for (status, broken) in [
+            (None, true),
+            (Some(JobState::Done(1)), false),
+            (None, false),
+        ] {
+            let (reader, writer) = platform::pipe().unwrap();
+            let mut reader = (!broken).then_some(reader);
+            let (tx, rx) = mpsc::channel();
+            tx.send(Worker {
+                process: Stub(status),
+                output: tempfile::tempfile().unwrap(),
+                control: writer,
+            })
+            .unwrap();
+            let standby = Standby {
+                base: Arc::new(Baseline::capture(&session.shell)),
+                fds: Default::default(),
+                ready: Mutex::new(rx),
+            };
+            let accepted = standby
+                .dispatch(&session.shell, b"echo ready", &fds)
+                .is_some();
+            assert_eq!(accepted, status.is_none() && !broken);
+            if let Some(reader) = &mut reader {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                if accepted {
+                    assert!(
+                        read_field(&mut bytes.as_slice())
+                            .unwrap()
+                            .ends_with(b"echo ready")
+                    );
+                } else {
+                    assert!(bytes.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standby_preparation_defers_packet_encoding_until_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.owns_process = true;
+        sh.worker = Some(dir.path().join("unused"));
+        sh.automatic_fpath = Arc::new(HashSet::from([PathBuf::from("invalid\"component")]));
+        let (_, launch) = sh.plan_standby(&fds).unwrap();
+        let expected = env::join_paths(sh.automatic_fpath.iter())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(launch().unwrap_err().to_string(), expected);
+    }
+
+    #[test]
+    fn standby_snapshot_shares_variables_until_the_next_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        let base = Baseline::capture(sh);
+        assert!(Arc::ptr_eq(&sh.variables.0, &base.state.variables.0));
+        sh.variables.remove("PATH");
+        assert!(!Arc::ptr_eq(&sh.variables.0, &base.state.variables.0));
+    }
+
+    #[test]
     fn standby_job_restores_deltas_and_rejects_a_different_function_table() {
         let dir = tempfile::tempdir().unwrap();
         let fds = Descriptors::new();
@@ -311,6 +415,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&(job.len() as u32).to_le_bytes()).unwrap();
         file.write_all(&job).unwrap();
         file.rewind().unwrap();
         assert_eq!(

@@ -15,6 +15,259 @@ mod standby;
 #[cfg(windows)]
 pub(super) use standby::Standby;
 
+const ASYNC_SUBSTITUTION: u8 = 5;
+#[cfg(windows)]
+const STANDBY: u8 = 4;
+const ASYNC_STANDBY: u8 = 6;
+
+struct WorkerState {
+    ignore_interrupt: bool,
+    ignore_quit: bool,
+    shell_pid: u32,
+    last_pid: u32,
+    last: i32,
+    subshell_level: u32,
+    options: builtins::ShellOptions,
+    automatic_fpath: Arc<HashSet<PathBuf>>,
+    history: history::History,
+    eval_context: Vec<String>,
+    invocation_name: Vec<u8>,
+    argzero: Vec<u8>,
+    positional: Vec<Vec<u8>>,
+    variables: SharedMap<String, Parameter>,
+    functions: functions::Functions,
+    aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
+}
+impl WorkerState {
+    fn capture(sh: &Shell<'_>) -> Self {
+        Self {
+            ignore_interrupt: sh.traps.get("INT").is_some_and(Vec::is_empty),
+            ignore_quit: sh.traps.get("QUIT").is_some_and(Vec::is_empty),
+            shell_pid: sh.shell_pid,
+            last_pid: sh.last_pid,
+            last: sh.last,
+            subshell_level: sh.subshell_level,
+            options: sh.options,
+            automatic_fpath: sh.automatic_fpath.clone(),
+            history: sh.history.clone(),
+            eval_context: sh.eval_context.clone(),
+            invocation_name: sh.invocation_name.clone(),
+            argzero: sh.argzero.clone(),
+            positional: sh.positional.clone(),
+            variables: sh.variables.clone(),
+            functions: sh.functions.clone(),
+            aliases: sh.aliases.clone(),
+            global_aliases: sh.global_aliases.clone(),
+            named_dirs: sh.named_dirs.clone(),
+        }
+    }
+    fn source(&self, definitions: &mut Vec<u8>, associations: &mut Vec<u8>) -> Result<Vec<u8>> {
+        key_span!("worker", b"encode shell state");
+        let mut src = vec![];
+        if self.ignore_interrupt {
+            src.extend(b"trap '' INT\n");
+        }
+        if self.ignore_quit {
+            src.extend(b"trap '' QUIT\n");
+        }
+        for (name, dir) in self.named_dirs.iter() {
+            src.extend(b"hash -d -- ");
+            literal(&mut src, &[name.as_slice(), b"=", dir.as_slice()].concat());
+            src.push(b'\n');
+        }
+        for (name, p) in self.variables.iter() {
+            if !params::identifier(name) {
+                continue;
+            }
+            if let Data::Association(entries) = &p.data
+                && p == &(Parameter {
+                    data: p.data.clone(),
+                    ..Default::default()
+                })
+            {
+                // Plain association values are already expanded bytes. In particular
+                // compinit can register thousands of pairs that need no shell parser.
+                write_field(associations, name.as_bytes())?;
+                let count = u32::try_from(entries.len())
+                    .map_err(|_| Fault::error("worker association too large"))?;
+                associations.extend(count.to_le_bytes());
+                for (key, value) in entries.iter() {
+                    write_field(associations, key)?;
+                    write_field(associations, value)?;
+                }
+                continue;
+            }
+            src.extend(p.declaration(name, false, "typeset", None));
+            src.push(b'\n');
+        }
+        for (name, func) in self.functions.iter() {
+            if name == b"TRAPEXIT" || write_worker_function(definitions, name, func)? {
+                continue;
+            }
+            let start = src.len();
+            match &func.kind {
+                functions::FunctionKind::Defined(def) => {
+                    // Parse this definition with the options in effect when it was read.
+                    let mut options = Vec::new();
+                    for (name, enabled) in [
+                        ("rcquotes", def.parse_options.rc_quotes),
+                        ("cshjunkieloops", def.parse_options.csh_junkie_loops),
+                        ("cshjunkiequotes", def.parse_options.csh_junkie_quotes),
+                        ("ignorebraces", def.parse_options.ignore_braces),
+                        ("ignoreclosebraces", def.parse_options.ignore_close_braces),
+                    ] {
+                        if enabled {
+                            options.push(name);
+                        }
+                    }
+                    let flags = options.join(" ");
+                    if !flags.is_empty() {
+                        src.extend(format!("setopt {flags}\n").bytes());
+                    }
+                    src.extend(b"eval ");
+                    literal(&mut src, &def.definition);
+                    if !flags.is_empty() {
+                        src.extend(format!("\nunsetopt {flags}").bytes());
+                    }
+                }
+                functions::FunctionKind::Body { source, .. } => {
+                    literal(&mut src, name);
+                    src.extend(b"() {\n");
+                    src.extend_from_slice(source);
+                    src.extend(b"\n}");
+                }
+                functions::FunctionKind::Pending { .. } => {
+                    src.extend(b"autoload -Uz ");
+                    literal(&mut src, name);
+                }
+            }
+            if let Some(spec) = &func.sticky {
+                let definition = src.split_off(start);
+                src.extend(b"emulate ");
+                if spec.reset {
+                    src.extend(b"-R ");
+                }
+                src.extend(spec.mode.bytes());
+                for (key, on) in &spec.overrides {
+                    src.extend(if *on { b" -o " } else { b" +o " });
+                    src.extend(key.bytes());
+                }
+                src.extend(b" -c ");
+                literal(&mut src, &definition);
+            }
+            src.push(b'\n');
+            if func.trace.local || func.trace.nested {
+                src.extend(b"functions -");
+                if func.trace.local {
+                    src.push(b'T');
+                }
+                if func.trace.nested {
+                    src.push(b't');
+                }
+                src.extend(b" -- ");
+                literal(&mut src, name);
+                src.push(b'\n');
+            }
+        }
+        src.extend(b"set --");
+        for value in &self.positional {
+            src.push(b' ');
+            literal(&mut src, value);
+        }
+        src.push(b'\n');
+        for (key, val) in self.aliases.iter().chain(self.global_aliases.iter()) {
+            src.extend(if self.global_aliases.contains_key(key) {
+                b"alias -g ".as_slice()
+            } else {
+                b"alias "
+            });
+            literal(&mut src, &[key.as_slice(), b"=", val].concat());
+            src.push(b'\n');
+        }
+        Ok(src)
+    }
+    fn write(&self, file: &mut impl Write) -> Result<()> {
+        for n in [
+            self.shell_pid,
+            self.last_pid,
+            self.last as u32,
+            self.subshell_level + 1,
+        ] {
+            file.write_all(&n.to_le_bytes())?;
+        }
+        let options = self
+            .options
+            .iter()
+            .map(str::as_bytes)
+            .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
+            .collect::<Vec<_>>()
+            .join(&0);
+        let automatic_fpath = env::join_paths(self.automatic_fpath.iter())
+            .map_err(|e| Fault::error(e.to_string()))?;
+        let history = self.history.encode_entries()?;
+        let mut definitions = Vec::new();
+        let mut associations = Vec::new();
+        let prelude = self.source(&mut definitions, &mut associations)?;
+        for field in [
+            &self.eval_context.join(":").into_bytes(),
+            &self.invocation_name,
+            &self.argzero,
+            &options,
+            automatic_fpath.as_encoded_bytes(),
+            &history,
+            &definitions,
+            &associations,
+            &prelude,
+        ] {
+            let length =
+                u32::try_from(field.len()).map_err(|_| Fault::error("worker state too large"))?;
+            file.write_all(&length.to_le_bytes())?;
+            file.write_all(field)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod worker_associations {
+    use super::*;
+
+    #[test]
+    fn ordinary_bytes_round_trip_and_attributed_associations_use_the_prelude() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        let mut p = Parameter {
+            data: Data::association(BTreeMap::from([(vec![255, 0], b"$(echo bad)".to_vec())])),
+            ..Default::default()
+        };
+        sh.variables.insert("plain_assoc".into(), p.clone());
+        p.readonly = true;
+        sh.variables.insert("attributed_assoc".into(), p);
+        let mut associations = Vec::new();
+        let prelude = WorkerState::capture(sh)
+            .source(&mut Vec::new(), &mut associations)
+            .unwrap();
+        assert!(!prelude.windows(11).any(|s| s == b"plain_assoc"));
+        assert!(prelude.windows(16).any(|s| s == b"attributed_assoc"));
+        let expected = sh.variables.remove("plain_assoc").unwrap();
+        restore_worker_associations(sh, &associations).unwrap();
+        assert!(sh.variables["plain_assoc"] == expected);
+    }
+}
+
+// A terminal belongs to the foreground shell. A redirected input stays available
+// to a producer (including an explicitly closed descriptor).
+fn substitution_stdin(fds: &mut Descriptors, monitored: bool, terminal: bool) -> io::Result<()> {
+    if !monitored && terminal {
+        let null = std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })?;
+        fds.insert(0, Some(Arc::new(null)));
+    }
+    Ok(())
+}
+
 struct Process {
     child: Option<Box<dyn JobBackend>>,
     finished_stages: Vec<platform::JobStage>,
@@ -295,6 +548,8 @@ fn state_name(state: JobState) -> String {
 // A worker reads its script from an anonymous inherited file so the command
 // line length and the child's standard input are independent of shell state.
 pub fn execute_worker(fd: i32) -> io::Result<i32> {
+    #[cfg(feature = "trace-keys")]
+    crate::keytrace::enable();
     let mut fds = platform::inherited()?;
     #[cfg(unix)]
     platform::release_worker_descriptors(&fds);
@@ -322,12 +577,13 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         platform::pty_stdio(&mut fds, mode == 2)?;
     }
     #[cfg(windows)]
-    let control = if mode == 4 {
-        Some(
+    let control = if matches!(mode, STANDBY | ASYNC_STANDBY) {
+        let mut take_fd = || -> io::Result<_> {
             fds.remove(&(read_number(&mut bytes)? as i32))
                 .flatten()
-                .ok_or(io::ErrorKind::InvalidInput)?,
-        )
+                .ok_or(io::ErrorKind::InvalidInput.into())
+        };
+        Some((take_fd()?, take_fd()?))
     } else {
         None
     };
@@ -351,6 +607,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     let automatic_fpath = read_field(&mut bytes)?;
     let history = read_field(&mut bytes)?;
     let definitions = read_field(&mut bytes)?;
+    let associations = read_field(&mut bytes)?;
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
@@ -372,13 +629,26 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         state: ShellState::Borrowed(&mut state),
         widget_refresh: None,
     };
-    shell
-        .evaluate(prelude, "zsh", &fds)
-        .map_err(|e| io::Error::other(e.message))?;
+    if matches!(mode, ASYNC_SUBSTITUTION | ASYNC_STANDBY) {
+        shell
+            .ignore_substitution_signals()
+            .map_err(|e| io::Error::other(e.message))?;
+    }
+    {
+        key_span!("worker", b"restore variables and prelude");
+        restore_worker_associations(&mut shell, associations)?;
+        shell
+            .evaluate(prelude, "zsh", &fds)
+            .map_err(|e| io::Error::other(e.message))?;
+    }
     shell.history.restore_entries(history)?;
     restore_worker_functions(&mut shell, definitions)?;
+    #[cfg(feature = "trace-keys")]
+    crate::keytrace::flush();
     #[cfg(windows)]
-    if let Some(control) = control {
+    if let Some((control, ack)) = control {
+        ack.as_ref().write_all(&[1])?;
+        drop(ack);
         return standby::run_job(&mut shell, fds, &control, shell_pid);
     }
     shell.options = options
@@ -456,6 +726,28 @@ fn write_worker_function(
     }
     Ok(true)
 }
+fn restore_worker_associations(sh: &mut Shell<'_>, mut input: &[u8]) -> io::Result<()> {
+    while !input.is_empty() {
+        let name = std::str::from_utf8(read_field(&mut input)?).map_err(io::Error::other)?;
+        let count = read_number(&mut input)?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            entries.insert(
+                read_field(&mut input)?.to_vec(),
+                read_field(&mut input)?.to_vec(),
+            );
+        }
+        sh.variables.insert(
+            name.into(),
+            Parameter {
+                data: Data::association(entries),
+                ..Default::default()
+            },
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) -> io::Result<()> {
     use functions::{Function, FunctionCode, FunctionKind};
     while let Some((&tag, rest)) = input.split_first() {
@@ -520,6 +812,14 @@ impl Shell<'_> {
             self.inherited_jobs = false;
         }
     }
+    fn ignore_substitution_signals(&mut self) -> Result<()> {
+        for sig in ["INT", "QUIT"] {
+            self.traps.insert(sig.into(), Vec::new());
+            self.sync_trap(sig)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn substitution_reader(
         &mut self,
         code: &[u8],
@@ -527,7 +827,7 @@ impl Shell<'_> {
     ) -> Result<std::fs::File> {
         #[cfg(windows)]
         if let Some(standby) = self.standby.take()
-            && let Some((child, reader)) = standby.dispatch(self, code, fds)?
+            && let Some((child, reader)) = standby.dispatch(self, code, fds)
         {
             self.substitution_child(child);
             return Ok(reader);
@@ -536,10 +836,12 @@ impl Shell<'_> {
         let mut output = fds.clone();
         output.insert(1, Some(Arc::new(writer)));
         let group = self.options.contains("monitor");
+        let terminal = platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal);
+        substitution_stdin(&mut output, group, terminal)?;
         #[cfg(unix)]
         if self.owns_process && platform::single_threaded() {
             key_span!("worker", b"fork in place");
-            let (child, reader) = platform::fork_substitution(reader, group, || {
+            let (child, reader) = platform::fork_substitution(reader, group, |blocked| {
                 self.widget_refresh = None;
                 self.subshell_level += 1;
                 self.inherited_jobs = true;
@@ -558,12 +860,16 @@ impl Shell<'_> {
                     // Restore the parent's original dispositions in the child.
                     *host.lock().unwrap() = Default::default();
                 }
+                if !group && self.ignore_substitution_signals().is_err() {
+                    return 1;
+                }
                 signals::clear_pending();
                 for sig in signals::NAMES.iter().skip(1) {
                     if self.sync_trap(sig).is_err() {
                         return 1;
                     }
                 }
+                drop(blocked);
                 self.last = self
                     .evaluate(code, self.name, &output)
                     .unwrap_or_else(|e| self.report(e, &output, None));
@@ -577,12 +883,12 @@ impl Shell<'_> {
             self.substitution_child(child);
             return Ok(reader);
         }
-        let launch = if group {
+        let launch = if group || cfg!(windows) {
             platform::Launch::Group
         } else {
             platform::Launch::Inherited
         };
-        let child = self.spawn_worker(code, output, launch)?;
+        let child = self.spawn_stage(code, output, launch, None, !group)?;
         self.substitution_child(child);
         Ok(reader)
     }
@@ -661,109 +967,9 @@ impl Shell<'_> {
             }
         }
     }
+    #[cfg(test)]
     pub(super) fn worker_source(&self, definitions: &mut Vec<u8>) -> Result<Vec<u8>> {
-        key_span!("worker", b"encode shell state");
-        let mut src = vec![];
-        if self.traps.get("INT").is_some_and(Vec::is_empty) {
-            src.extend(b"trap '' INT\n");
-        }
-        for (name, dir) in &self.named_dirs {
-            src.extend(b"hash -d -- ");
-            literal(&mut src, &[name.as_slice(), b"=", dir.as_slice()].concat());
-            src.push(b'\n');
-        }
-        for (name, p) in &self.variables {
-            if !params::identifier(name) {
-                continue;
-            }
-            src.extend(p.declaration(name, false, "typeset", None));
-            src.push(b'\n');
-        }
-        for (name, func) in self.functions.iter() {
-            if name == b"TRAPEXIT" || write_worker_function(definitions, name, func)? {
-                continue;
-            }
-            let start = src.len();
-            match &func.kind {
-                functions::FunctionKind::Defined(def) => {
-                    // Parse this definition with the options in effect when it was read.
-                    let mut options = Vec::new();
-                    for (name, enabled) in [
-                        ("rcquotes", def.parse_options.rc_quotes),
-                        ("cshjunkieloops", def.parse_options.csh_junkie_loops),
-                        ("cshjunkiequotes", def.parse_options.csh_junkie_quotes),
-                        ("ignorebraces", def.parse_options.ignore_braces),
-                        ("ignoreclosebraces", def.parse_options.ignore_close_braces),
-                    ] {
-                        if enabled {
-                            options.push(name);
-                        }
-                    }
-                    let flags = options.join(" ");
-                    if !flags.is_empty() {
-                        src.extend(format!("setopt {flags}\n").bytes());
-                    }
-                    src.extend(b"eval ");
-                    literal(&mut src, &def.definition);
-                    if !flags.is_empty() {
-                        src.extend(format!("\nunsetopt {flags}").bytes());
-                    }
-                }
-                functions::FunctionKind::Body { source, .. } => {
-                    literal(&mut src, name);
-                    src.extend(b"() {\n");
-                    src.extend_from_slice(source);
-                    src.extend(b"\n}");
-                }
-                functions::FunctionKind::Pending { .. } => {
-                    src.extend(b"autoload -Uz ");
-                    literal(&mut src, name);
-                }
-            }
-            if let Some(spec) = &func.sticky {
-                let definition = src.split_off(start);
-                src.extend(b"emulate ");
-                if spec.reset {
-                    src.extend(b"-R ");
-                }
-                src.extend(spec.mode.bytes());
-                for (key, on) in &spec.overrides {
-                    src.extend(if *on { b" -o " } else { b" +o " });
-                    src.extend(key.bytes());
-                }
-                src.extend(b" -c ");
-                literal(&mut src, &definition);
-            }
-            src.push(b'\n');
-            if func.trace.local || func.trace.nested {
-                src.extend(b"functions -");
-                if func.trace.local {
-                    src.push(b'T');
-                }
-                if func.trace.nested {
-                    src.push(b't');
-                }
-                src.extend(b" -- ");
-                literal(&mut src, name);
-                src.push(b'\n');
-            }
-        }
-        src.extend(b"set --");
-        for value in &self.positional {
-            src.push(b' ');
-            literal(&mut src, value);
-        }
-        src.push(b'\n');
-        for (key, val) in self.aliases.iter().chain(&self.global_aliases) {
-            src.extend(if self.global_aliases.contains_key(key) {
-                b"alias -g ".as_slice()
-            } else {
-                b"alias "
-            });
-            literal(&mut src, &[key.as_slice(), b"=", val].concat());
-            src.push(b'\n');
-        }
-        Ok(src)
+        WorkerState::capture(self).source(definitions, &mut Vec::new())
     }
     pub(super) fn spawn_worker(
         &self,
@@ -771,7 +977,7 @@ impl Shell<'_> {
         child_fds: Descriptors,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
-        self.spawn_stage(source, child_fds, launch, None)
+        self.spawn_stage(source, child_fds, launch, None, false)
     }
 
     fn spawn_stage(
@@ -780,6 +986,7 @@ impl Shell<'_> {
         mut child_fds: Descriptors,
         launch: platform::Launch<'_>,
         pipeline_result: Option<&Arc<std::fs::File>>,
+        async_substitution: bool,
     ) -> Result<platform::Child> {
         #[cfg(unix)]
         self.inherit_substitution_pipes(&mut child_fds)?;
@@ -796,6 +1003,7 @@ impl Shell<'_> {
         } else {
             file.write_all(&[match launch {
                 platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
+                _ if async_substitution => ASYNC_SUBSTITUTION,
                 _ => 0,
             }])?;
             #[cfg(windows)]
@@ -805,62 +1013,30 @@ impl Shell<'_> {
                 file.write_all(&fd.to_le_bytes())?;
             }
         }
-        self.write_worker_state(&mut file)?;
+        WorkerState::capture(self).write(&mut file)?;
         file.write_all(source)?;
         file.rewind()?;
         let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
         child_fds.insert(fd, Some(Arc::new(file)));
         let num = fd.to_string();
         key_span!("worker", b"launch process");
+        #[allow(unused_mut)]
+        let mut env = self.child_environment();
+        #[cfg(unix)]
+        if async_substitution {
+            env.ignore_interrupt = true;
+            env.ignore_quit = true;
+        }
         let child = platform::spawn(
             exe.as_os_str(),
             &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
             &self.cwd,
             &child_fds,
-            &self.child_environment(),
+            &env,
             launch,
         )?;
         Ok(child)
     }
-    fn write_worker_state(&self, file: &mut impl Write) -> Result<()> {
-        for n in [
-            self.shell_pid,
-            self.last_pid,
-            self.last as u32,
-            self.subshell_level + 1,
-        ] {
-            file.write_all(&n.to_le_bytes())?;
-        }
-        let options = self
-            .options
-            .iter()
-            .map(str::as_bytes)
-            .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
-            .collect::<Vec<_>>()
-            .join(&0);
-        let automatic_fpath = env::join_paths(self.automatic_fpath.iter())
-            .map_err(|e| Fault::error(e.to_string()))?;
-        let history = self.history.encode_entries()?;
-        let mut definitions = Vec::new();
-        let prelude = self.worker_source(&mut definitions)?;
-        for field in [
-            &self.eval_context.join(":").into_bytes(),
-            &self.invocation_name,
-            &self.argzero,
-            &options,
-            automatic_fpath.as_encoded_bytes(),
-            &history,
-            &definitions,
-            &prelude,
-        ] {
-            let length =
-                u32::try_from(field.len()).map_err(|_| Fault::error("worker state too large"))?;
-            file.write_all(&length.to_le_bytes())?;
-            file.write_all(field)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
         if item.rest.is_empty()
             && item.first.prefix.is_none()
@@ -868,7 +1044,7 @@ impl Shell<'_> {
             && let Form::Simple(parts) = &cmd.form
             && matches!(parts.first(), Some(Part::Word(name)) if name.starts_with('%'))
         {
-            let prepared = self.prepare(parts, fds, &mut HashMap::new())?;
+            let prepared = self.prepare(parts, fds, &mut HashMap::new(), &mut None)?;
             let mut io = Redirections::new(fds.clone(), Connected::new());
             io.apply(self, &cmd.redirections)?;
             let disown = item.end == Terminator::Disown;
@@ -1558,4 +1734,39 @@ mod tests {
         assert_eq!(job.state(false).unwrap(), JobState::Done(19));
         assert_eq!(job.state(true).unwrap(), JobState::Done(19));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn asynchronous_substitution_ignores_terminal_signals_and_only_detaches_a_tty() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fds = Descriptors::new();
+    let original = Arc::new(tempfile::tempfile().unwrap());
+    fds.insert(0, Some(original.clone()));
+    for (monitor, tty) in [(true, true), (false, false)] {
+        substitution_stdin(&mut fds, monitor, tty).unwrap();
+        assert!(Arc::ptr_eq(fds[&0].as_ref().unwrap(), &original));
+    }
+    substitution_stdin(&mut fds, false, true).unwrap();
+    assert!(!Arc::ptr_eq(fds[&0].as_ref().unwrap(), &original));
+    assert_eq!(platform::file(&fds, 0).unwrap().read(&mut [0]).unwrap(), 0);
+    let mut session = Interactive::with_io(dir.path().into(), fds, false).unwrap();
+    session
+        .shell
+        .traps
+        .insert("INT".into(), b"echo parent".into());
+    let mut child = session.shell.subshell(false);
+    child.ignore_substitution_signals().unwrap();
+    for sig in ["INT", "QUIT"] {
+        assert_eq!(
+            child.traps.get(sig).map(Vec::as_slice),
+            Some(b"".as_slice())
+        );
+    }
+    #[cfg(unix)]
+    {
+        let env = child.child_environment();
+        assert!(env.ignore_interrupt && env.ignore_quit);
+    }
+    assert_eq!(session.shell.traps["INT"], b"echo parent");
 }

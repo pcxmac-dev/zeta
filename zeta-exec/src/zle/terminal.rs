@@ -15,6 +15,10 @@ pub trait Terminal {
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
         None
     }
+    #[cfg(windows)]
+    fn preparation_probe(&mut self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn enter(&mut self) -> io::Result<()>;
     fn restore(&mut self) -> io::Result<()>;
     fn size(&self) -> io::Result<(usize, usize)>;
@@ -34,6 +38,10 @@ pub use windows::{Console, performance_nanos};
 impl Terminal for Console {
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
         Some(self)
+    }
+    #[cfg(windows)]
+    fn preparation_probe(&mut self) -> Option<std::path::PathBuf> {
+        self.prepare_probe.take()
     }
     fn enter(&mut self) -> io::Result<()> {
         self.raw()?;

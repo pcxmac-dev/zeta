@@ -337,13 +337,14 @@ impl Shell<'_> {
                         effective,
                         launch,
                         pipeline_result.filter(|_| link.is_none()),
+                        false,
                     );
                 }
                 let mut shell = self.clone();
                 let Form::Simple(parts) = &cmd.form else {
                     unreachable!()
                 };
-                let prepared = shell.prepare(parts, &effective, &mut HashMap::new())?;
+                let prepared = shell.prepare(parts, &effective, &mut HashMap::new(), &mut None)?;
                 let mut io = Redirections::new(effective, connected);
                 io.apply(&mut shell, &cmd.redirections)?;
                 if link == Some(&Pipe::StdoutStderr) {

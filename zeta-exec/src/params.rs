@@ -1353,9 +1353,14 @@ impl Shell<'_> {
             }
             if matches!(flag, "k" | "K") {
                 let mut selected = BTreeMap::new();
-                for (k, v) in Arc::unwrap_or_clone(map) {
-                    if self.compile_pattern(&k).is_ok_and(|pat| pat.matches(&key)) {
-                        selected.insert(k, v);
+                for (k, v) in map.iter() {
+                    let hit = if pattern::plain(k) {
+                        k == &key
+                    } else {
+                        self.compile_pattern(k).is_ok_and(|pat| pat.matches(&key))
+                    };
+                    if hit {
+                        selected.insert(k.clone(), v.clone());
                         if flag == "k" {
                             break;
                         }

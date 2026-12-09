@@ -13,8 +13,8 @@ type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 struct Directory {
     path: PathBuf,
     stamp: Option<SystemTime>,
-    #[cfg(unix)]
-    unreadable: bool,
+    scanned: bool,
+    relative: Option<PathBuf>,
     #[cfg(windows)]
     watch: Option<Arc<platform::DirectoryWatch>>,
     entries: Arc<Entries>,
@@ -32,6 +32,7 @@ impl Directory {
         {
             self.watch = platform::DirectoryWatch::new(&self.path);
         }
+        self.scanned = true;
         self.stamp = self.modified();
         let mut entries = Entries::new();
         #[cfg(windows)]
@@ -47,12 +48,6 @@ impl Directory {
             .map(|s| s.trim_start_matches('.'))
             .collect::<Vec<_>>();
         let listing = self.path.read_dir();
-        #[cfg(unix)]
-        {
-            self.unreadable = listing
-                .as_ref()
-                .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
-        }
         if let Ok(files) = listing {
             for file in files.flatten() {
                 let path = file.path();
@@ -125,9 +120,12 @@ struct Table {
     relative_to: Option<PathBuf>,
     executables_only: bool,
     directories: Vec<Directory>,
+    #[cfg(windows)]
+    lookup: Option<platform::PathLookup>,
     // Indexing a directory and publishing it in the hash are separate operations.
     visible: usize,
     named: Arc<Entries>,
+    found: Arc<Entries>,
     removed: Arc<HashSet<Vec<u8>>>,
 }
 #[derive(Default)]
@@ -142,7 +140,6 @@ impl Table {
         self.path.as_deref() == sh.environment.get("PATH")
             && self.extensions.as_deref() == sh.environment.get("PATHEXT")
             && self.executables_only == sh.options.contains("hashexecutablesonly")
-            && self.relative_to.as_ref().is_none_or(|cwd| cwd == &sh.cwd)
     }
     fn new(sh: &Shell<'_>) -> Self {
         let mut seen = HashSet::new();
@@ -153,25 +150,57 @@ impl Table {
             ..Default::default()
         };
         for path in sh.environment.search_path() {
-            if path.is_relative() {
+            let relative = path.is_relative().then(|| path.to_owned());
+            if relative.is_some() {
                 table.relative_to = Some(sh.cwd.clone());
                 #[cfg(unix)]
                 continue;
             }
-            let path = sh.cwd.join(path);
-            if seen.insert(path.clone()) {
-                let mut dir = Directory {
-                    path,
+            if seen.insert(path.to_owned()) {
+                table.directories.push(Directory {
+                    path: sh.cwd.join(path),
+                    relative,
                     ..Default::default()
-                };
-                dir.scan(sh);
-                table.directories.push(dir);
+                });
             }
         }
         table
     }
+    fn index_visible(&mut self, sh: &Shell<'_>) {
+        for dir in &mut self.directories[..self.visible] {
+            if !dir.scanned {
+                dir.scan(sh);
+            }
+        }
+    }
+    fn record(&mut self, sh: &Shell<'_>, key: &[u8], path: &Path) {
+        Arc::make_mut(&mut self.removed).remove(key);
+        if let Some(i) = self
+            .directories
+            .iter()
+            .position(|d| Some(d.path.as_path()) == path.parent())
+        {
+            if sh.options.contains("hashdirs") {
+                self.visible = self.visible.max(i + 1);
+            }
+            if self.directories[i].relative.is_none() {
+                Arc::make_mut(&mut self.found).insert(key.into(), word::directory_bytes(path));
+            }
+        }
+    }
+    fn executable(&self, sh: &Shell<'_>, name: &OsStr) -> Option<PathBuf> {
+        key_span!("PATH search", name.as_encoded_bytes());
+        #[cfg(windows)]
+        if Path::new(name).file_name() == Some(name)
+            && let Some(lookup) = &self.lookup
+            && let Ok(path) = lookup.find(name)
+        {
+            return path;
+        }
+        platform::find_executable(name, &sh.cwd, &sh.environment)
+    }
     fn refresh(&mut self, sh: &Shell<'_>) {
-        for dir in &mut self.directories {
+        for dir in &mut self.directories[..self.visible] {
             #[cfg(windows)]
             if let Some(watch) = &dir.watch {
                 if !watch.changed() {
@@ -211,6 +240,7 @@ impl Table {
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
         }
+        entries.extend(self.found.iter().map(|(k, v)| (k.clone(), v.clone())));
         entries.extend(self.named.iter().map(|(k, v)| (k.clone(), v.clone())));
         entries
     }
@@ -219,9 +249,54 @@ impl Shell<'_> {
     fn command_table(&self) -> MutexGuard<'_, Option<Table>> {
         let mut table = self.command_cache.0.lock().unwrap();
         if table.as_ref().is_none_or(|t| !t.matches(self)) {
-            *table = Some(Table::new(self));
+            let mut next = Table::new(self);
+            if let Some(previous) = table.take()
+                && previous.path == next.path
+            {
+                next.named = previous.named;
+                next.visible = previous.visible.min(next.directories.len());
+                next.removed = previous.removed;
+            }
+            *table = Some(next);
+        }
+        let t = table.as_mut().unwrap();
+        if t.relative_to.as_ref().is_some_and(|cwd| cwd != &self.cwd) {
+            for d in &mut t.directories {
+                if let Some(relative) = d.relative.take() {
+                    *d = Directory {
+                        path: self.cwd.join(&relative),
+                        relative: Some(relative),
+                        ..Default::default()
+                    };
+                }
+            }
+            #[cfg(windows)]
+            {
+                t.lookup = None;
+            }
+            t.relative_to = Some(self.cwd.clone());
         }
         table
+    }
+    pub(super) fn index_interactive_commands(&self) {
+        if self.options.contains("hashlistall") {
+            let mut guard = self.command_table();
+            let table = guard.as_mut().unwrap();
+            #[cfg(windows)]
+            if table.lookup.is_none() && table.directories.len() >= 8 {
+                let dirs = table
+                    .directories
+                    .iter()
+                    .map(|dir| dir.path.clone())
+                    .collect::<Vec<_>>();
+                table.lookup = platform::PathLookup::new(&dirs, &self.environment);
+            }
+            for dir in &mut table.directories {
+                if !dir.scanned {
+                    dir.scan(self);
+                }
+            }
+        }
     }
     pub(super) fn command_paths(&self) -> Entries {
         let mut guard = self.command_table();
@@ -229,24 +304,30 @@ impl Shell<'_> {
         if self.options.contains("hashlistall") {
             t.visible = t.directories.len();
         }
+        t.index_visible(self);
         t.list()
     }
     pub(super) fn command_parameter(&self, key: &[u8]) -> Option<Vec<u8>> {
-        if !self.options.contains("hashlistall") {
-            return self
-                .find_command(word::native(key).ok()?, false)
-                .map(|p| word::directory_bytes(&p));
-        }
         let mut guard = self.command_table();
         let t = guard.as_mut().unwrap();
-        t.visible = t.directories.len();
-        if let Some(p) = t.named.get(key) {
-            return Some(p.clone());
-        }
         if t.removed.contains(key) {
             return None;
         }
-        t.search(key, self).map(|(_, v)| v)
+        if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
+            return Some(p.clone());
+        }
+        if self.options.contains("hashlistall") {
+            t.visible = t.directories.len();
+            t.index_visible(self);
+            if let Some((_, value)) = t.search(key, self) {
+                return Some(value);
+            }
+        }
+        let path = t.executable(self, word::native(key).ok()?)?;
+        if self.options.contains("hashcmds") {
+            t.record(self, key, &path);
+        }
+        Some(word::directory_bytes(&path))
     }
     pub(super) fn find_command(&self, name: &OsStr, default_path: bool) -> Option<PathBuf> {
         key_span!("find command", name.as_encoded_bytes());
@@ -258,27 +339,19 @@ impl Shell<'_> {
         let mut guard = self.command_table();
         let t = guard.as_mut().unwrap();
         let key = name.as_encoded_bytes();
-        if let Some(path) = t.named.get(key) {
-            return Some(self.cwd.join(word::native(path).ok()?));
+        if let Some(value) = t
+            .named
+            .get(key)
+            .or_else(|| t.found.get(key).filter(|_| t.relative_to.is_none()))
+        {
+            let path = self.cwd.join(word::native(value).ok()?);
+            if path.is_file() && platform::executable(&path, &self.environment) {
+                return Some(path);
+            }
         }
-        if !(self.options.contains("hashcmds") || self.options.contains("correct")) {
-            return platform::find_executable(name, &self.cwd, &self.environment);
-        }
-        #[cfg(unix)]
-        if t.relative_to.is_some() || t.directories.iter().any(|d| d.unreadable) {
-            // An earlier relative or searchable-but-unreadable directory can
-            // supply a command even though it has no published directory index.
-            return platform::find_executable(name, &self.cwd, &self.environment);
-        }
-        let (i, value) = t.search(key, self)?;
-        let path = PathBuf::from(word::native(&value).ok()?);
-        if !path.is_file() || !platform::executable(&path, &self.environment) {
-            return platform::find_executable(name, &self.cwd, &self.environment);
-        }
-        if self.options.contains("hashdirs") {
-            t.visible = t.visible.max(i + 1);
-        } else {
-            Arc::make_mut(&mut t.named).insert(key.to_vec(), value);
+        let path = t.executable(self, name)?;
+        if self.options.contains("hashcmds") || self.options.contains("correct") {
+            t.record(self, key, &path);
         }
         Some(path)
     }
@@ -306,6 +379,7 @@ impl Shell<'_> {
         if flags.contains(&b'f') {
             table.visible = table.directories.len();
         }
+        table.index_visible(self);
         if args.is_empty() {
             if remove {
                 return Err(Fault::error("not enough arguments"));
@@ -330,11 +404,19 @@ impl Shell<'_> {
                     table.list().remove_entry(arg).into_iter().collect()
                 };
                 if matches.is_empty() && remove {
+                    if let Ok(mut err) = platform::file(fds, 2) {
+                        writeln!(
+                            err,
+                            "{cmd}: no such hash table element: {}",
+                            String::from_utf8_lossy(arg)
+                        )?;
+                    }
                     status = 1;
                 }
                 for (k, v) in matches {
                     if remove {
                         Arc::make_mut(&mut table.named).remove(&k);
+                        Arc::make_mut(&mut table.found).remove(&k);
                         Arc::make_mut(&mut table.removed).insert(k);
                     } else {
                         show(&k, &v)?;
@@ -342,23 +424,193 @@ impl Shell<'_> {
                 }
             } else {
                 let (key, value) = if let Some(pos) = arg.iter().position(|&b| b == b'=') {
-                    (&arg[..pos], arg[pos + 1..].to_vec())
-                } else if let Some((i, value)) = table.search(arg, self) {
-                    if self.options.contains("hashdirs") {
-                        table.visible = table.visible.max(i + 1);
-                    }
-                    (arg.as_slice(), value)
+                    let (key, value) = (&arg[..pos], arg[pos + 1..].to_vec());
+                    Arc::make_mut(&mut table.named).insert(key.to_vec(), value.clone());
+                    Arc::make_mut(&mut table.removed).remove(key);
+                    (key, value)
+                } else if let Some(path) =
+                    platform::find_executable(word::native(arg)?, &self.cwd, &self.environment)
+                {
+                    table.record(self, arg, &path);
+                    (arg.as_slice(), word::directory_bytes(&path))
                 } else {
+                    if let Ok(mut err) = platform::file(fds, 2) {
+                        writeln!(
+                            err,
+                            "{cmd}: no such command: {}",
+                            String::from_utf8_lossy(arg)
+                        )?;
+                    }
                     status = 1;
                     continue;
                 };
-                Arc::make_mut(&mut table.removed).remove(key);
-                Arc::make_mut(&mut table.named).insert(key.to_vec(), value.clone());
                 if flags.contains(&b'v') {
                     show(key, &value)?;
                 }
             }
         }
         Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tool(path: &Path) {
+        fs::write(path, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_miss_probes_the_filesystem_even_with_an_unchanged_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD); hash -f", "test", &fds).unwrap();
+        for name in ["late.EXE", "param.EXE", "equals.EXE"] {
+            tool(&dir.path().join(name));
+        }
+        // Model the directory timestamp coalescing several creations into one tick.
+        let mut guard = sh.command_table();
+        let entry = &mut guard.as_mut().unwrap().directories[0];
+        entry.stamp = entry.modified();
+        drop(guard);
+        assert_eq!(
+            sh.find_command(OsStr::new("late.EXE"), false),
+            Some(dir.path().join("late.EXE"))
+        );
+        assert_eq!(
+            sh.command_parameter(b"param.EXE"),
+            Some(word::directory_bytes(&dir.path().join("param.EXE")))
+        );
+        assert_eq!(
+            sh.evaluate(b"[[ =equals.EXE = */equals.EXE ]]", "test", &fds)
+                .unwrap(),
+            0
+        );
+        assert!(sh.command_paths().contains_key(b"late.EXE".as_slice()));
+    }
+
+    #[test]
+    fn hashdirs_republishes_an_unhashed_executable_on_use() {
+        let dir = tempfile::tempdir().unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        assert_eq!(
+            sh.evaluate(
+                b"path=($PWD); setopt hashdirs; hash -f; unhash sample.EXE",
+                "test",
+                &fds
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(sh.command_parameter(b"sample.EXE"), None);
+        sh.find_command(OsStr::new("sample.EXE"), false).unwrap();
+        assert!(sh.command_paths().contains_key(b"sample.EXE".as_slice()));
+        assert!(sh.command_parameter(b"sample.EXE").is_some());
+    }
+
+    #[test]
+    fn explicit_hashes_and_directory_visibility_survive_cd_and_temporary_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        for code in [
+            "path=(. $PWD); unsetopt hashlistall; hash -f; hash custom=kept",
+            "cd sub",
+            "PATH=missing :",
+            "path=(missing) :",
+            "PATH=missing PATHEXT=.BAT :",
+        ] {
+            assert_eq!(sh.evaluate(code.as_bytes(), "test", &fds).unwrap(), 0);
+            let table = sh.command_paths();
+            assert_eq!(table.get(b"custom".as_slice()).unwrap(), b"kept", "{code}");
+            assert!(table.contains_key(b"sample.EXE".as_slice()), "{code}");
+        }
+        sh.evaluate(b"PATH=$PATH", "test", &fds).unwrap();
+        assert!(!sh.command_paths().contains_key(b"custom".as_slice()));
+    }
+
+    #[test]
+    fn hash_name_skips_non_executable_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("first")).unwrap();
+        fs::create_dir(dir.path().join("first/sample.EXE")).unwrap();
+        fs::write(dir.path().join("first/note.txt"), []).unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        assert_eq!(
+            sh.evaluate(b"path=($PWD/first $PWD); hash sample.EXE", "test", &fds)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sh.command_parameter(b"sample.EXE"),
+            Some(word::directory_bytes(&dir.path().join("sample.EXE")))
+        );
+        assert_eq!(sh.evaluate(b"hash note.txt", "test", &fds).unwrap(), 1);
+    }
+
+    #[test]
+    fn resolution_falls_back_from_a_stale_explicit_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD); hash sample.EXE=missing", "test", &fds)
+            .unwrap();
+        assert_eq!(
+            sh.find_command(OsStr::new("sample.EXE"), false),
+            Some(dir.path().join("sample.EXE"))
+        );
+    }
+
+    #[test]
+    fn ordinary_resolution_leaves_directory_listings_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"path=($PWD $PWD/later); unsetopt interactive hashdirs",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        sh.find_command(OsStr::new("sample.EXE"), false).unwrap();
+        assert!(
+            sh.command_table()
+                .as_ref()
+                .unwrap()
+                .directories
+                .iter()
+                .all(|d| !d.scanned)
+        );
+        sh.command_paths();
+        assert!(
+            sh.command_table()
+                .as_ref()
+                .unwrap()
+                .directories
+                .iter()
+                .all(|d| d.scanned)
+        );
     }
 }

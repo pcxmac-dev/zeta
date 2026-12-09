@@ -74,6 +74,7 @@ fn measure(
     forks: &Path,
     powerline: bool,
     child_clock: bool,
+    overlap: bool,
 ) -> io::Result<Sample> {
     let home = tempfile::tempdir()?;
     for rc in ["zshrc", "zshenv"] {
@@ -98,7 +99,9 @@ fn measure(
     if child_clock {
         fs::File::create(&stamps)?;
     }
+    let ready = home.path().join("preparing");
     let env = [
+        ("ZETA_KEYBENCH_PREPARE", overlap.then(|| ready.as_os_str())),
         (
             "ZETA_KEYBENCH_STAMPS",
             child_clock.then(|| stamps.as_os_str()),
@@ -129,6 +132,15 @@ fn measure(
         });
         let result = (|| {
             let start = settled(&rx, input, start, true)?;
+            if overlap {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !ready.is_file() {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other("editor did not reach standby preparation"));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
             let mut keys = Vec::new();
             for &key in KEYS {
                 let sent = Instant::now();
@@ -199,6 +211,22 @@ fn child_latencies(bytes: &[u8], windows: &[(u64, u64)]) -> io::Result<Vec<Durat
         .collect()
 }
 
+impl Sample {
+    fn accumulate(&self, worst: &mut [Duration]) -> io::Result<()> {
+        #[cfg(windows)]
+        let times = self
+            .child
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing Windows child clock"))?;
+        #[cfg(not(windows))]
+        let times = &self.keys;
+        for (w, &time) in worst.iter_mut().zip(times) {
+            *w = (*w).max(time);
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run() -> io::Result<bool> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let reference = env::var_os("REFDIR")
@@ -256,14 +284,19 @@ pub(super) fn run() -> io::Result<bool> {
     for powerline in [false, true] {
         let mut worst = vec![Duration::ZERO; KEYS.len()];
         let mut slowest_start = Duration::ZERO;
-        for run in 1..=3 {
+        for run in 1..=if cfg!(windows) { 4 } else { 3 } {
+            let overlap = run == 4;
             let sample = measure(
                 binary.as_os_str(),
                 &reference,
                 &forks,
                 powerline,
                 cfg!(windows),
+                overlap,
             )?;
+            if overlap {
+                println!("Standby preparation overlap trial");
+            }
             println!(
                 "Powerline={powerline} run={run} start={:.3} ms",
                 sample.start.as_secs_f64() * 1000.
@@ -288,9 +321,7 @@ pub(super) fn run() -> io::Result<bool> {
                 );
             }
             slowest_start = slowest_start.max(sample.start);
-            for (w, t) in worst.iter_mut().zip(sample.child.unwrap_or(sample.keys)) {
-                *w = (*w).max(t);
-            }
+            sample.accumulate(&mut worst)?;
         }
         for (i, (&key, t)) in KEYS.iter().zip(&worst).enumerate() {
             println!(
@@ -304,7 +335,8 @@ pub(super) fn run() -> io::Result<bool> {
         if let Some(zsh) = &zsh {
             let mut native = Duration::ZERO;
             for _ in 0..3 {
-                native = native.max(measure(zsh, &reference, &forks, powerline, false)?.start);
+                native =
+                    native.max(measure(zsh, &reference, &forks, powerline, false, false)?.start);
             }
             println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
             pass &= slowest_start <= native;
@@ -339,4 +371,28 @@ fn child_gate_uses_last_write_in_each_key_window() {
     );
     assert!(child_latencies(&bytes, &[(250, 280)]).is_err());
     assert!(child_latencies(&bytes[1..], &[]).is_err());
+}
+
+#[test]
+fn gate_uses_the_platform_clock_and_keeps_the_worst_sample() {
+    let sample = Sample {
+        start: Duration::ZERO,
+        keys: vec![LIMIT * 4, LIMIT * 5],
+        child: Some(vec![LIMIT, LIMIT * 2]),
+    };
+    let mut worst = [LIMIT * 3, Duration::ZERO];
+    sample.accumulate(&mut worst).unwrap();
+    if cfg!(windows) {
+        assert_eq!(worst, [LIMIT * 3, LIMIT * 2]);
+        assert!(
+            Sample {
+                child: None,
+                ..sample
+            }
+            .accumulate(&mut worst)
+            .is_err()
+        );
+    } else {
+        assert_eq!(worst, [LIMIT * 4, LIMIT * 5]);
+    }
 }

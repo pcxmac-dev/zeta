@@ -756,6 +756,13 @@ pub(super) struct Cache {
     count: usize,
 }
 
+/// These bytes have their literal meaning in every shell pattern mode.
+pub(super) fn plain(source: &[u8]) -> bool {
+    source
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(b))
+}
+
 impl Pattern {
     pub fn compile(source: &[u8], extended: bool, flags: Flags) -> Result<Self> {
         Self::compile_in(source, extended, flags, None)
@@ -869,6 +876,22 @@ impl Shell<'_> {
             },
             Some(self),
         )
+    }
+    pub(super) fn match_word_pattern(
+        &mut self,
+        raw: &str,
+        subject: &[u8],
+        fds: &Descriptors,
+    ) -> Result<bool> {
+        if plain(raw.as_bytes()) {
+            return Ok(raw.as_bytes() == subject);
+        }
+        let source = self.pattern_argument(raw, fds)?;
+        if plain(&source) {
+            return Ok(source == subject);
+        }
+        let pattern = self.compile_pattern(&source)?;
+        self.match_pattern(&pattern, subject, fds)
     }
     pub fn match_pattern(
         &mut self,

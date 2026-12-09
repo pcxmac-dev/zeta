@@ -164,7 +164,7 @@ pub(super) fn spawn_in_child(
     min: i32,
     launch: Launch<'_>,
     mask: Option<u32>,
-    ignore_interrupt: bool,
+    ignored: impl Fn(i32) -> bool,
     exec: impl FnOnce(),
 ) -> io::Result<Child> {
     let (mut reader, writer) = pipe()?;
@@ -196,7 +196,7 @@ pub(super) fn spawn_in_child(
                 fail();
             }
             for sig in CHILD_DEFAULT_SIGNALS {
-                let disposition = if sig == libc::SIGINT && ignore_interrupt {
+                let disposition = if ignored(sig) {
                     libc::SIG_IGN
                 } else {
                     libc::SIG_DFL
@@ -380,11 +380,14 @@ mod tests {
                 3,
                 Launch::Inherited,
                 Some(mask),
-                ignore,
+                |sig| ignore && matches!(sig, libc::SIGINT | libc::SIGQUIT),
                 || unsafe {
                     let disposition = libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    let quit = libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                     let expected = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
-                    libc::_exit(i32::from(libc::umask(0) != mask || disposition != expected));
+                    libc::_exit(i32::from(
+                        libc::umask(0) != mask || disposition != expected || quit != expected,
+                    ));
                 },
             )
             .unwrap();

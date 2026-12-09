@@ -15,6 +15,7 @@ pub struct Console {
     pub(super) output: Option<std::fs::File>,
     pending: VecDeque<u8>,
     surrogate: Option<u16>,
+    pub(super) prepare_probe: Option<std::path::PathBuf>,
     stamps: Option<(std::fs::File, Vec<u64>)>,
 }
 fn handle(which: STD_HANDLE) -> HANDLE {
@@ -78,7 +79,15 @@ impl Console {
     }
     pub(super) fn raw(&mut self) -> io::Result<()> {
         use std::io::IsTerminal;
-        if let Some(path) = std::env::var_os("ZETA_KEYBENCH_STAMPS") {
+        if self.saved.is_some() {
+            return Ok(());
+        }
+        self.prepare_probe = std::env::var_os("ZETA_KEYBENCH_PREPARE")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.exists());
+        if self.stamps.is_none()
+            && let Some(path) = std::env::var_os("ZETA_KEYBENCH_STAMPS")
+        {
             self.stamps = Some((
                 std::fs::OpenOptions::new().append(true).open(path)?,
                 Vec::new(),
@@ -127,11 +136,11 @@ impl Console {
             let encoding = unsafe { check(SetConsoleOutputCP(code_page)) };
             input.and(output).and(encoding)?;
             self.saved = None;
-            if let Some((mut file, times)) = self.stamps.take() {
-                use std::io::Write;
-                for time in times {
-                    file.write_all(&time.to_le_bytes())?;
-                }
+        }
+        if let Some((mut file, times)) = self.stamps.take() {
+            use std::io::Write;
+            for time in times {
+                file.write_all(&time.to_le_bytes())?;
             }
         }
         Ok(())
@@ -239,4 +248,31 @@ fn alt_release_delivers_composed_text_once() {
     assert!(!text_event(false, 0x12, 0));
     assert!(text_event(true, 0x41, 65));
     assert!(!text_event(false, 0x41, 65));
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_writes_reach_the_stamp_file_in_order() {
+    let mut file = tempfile::tempfile().unwrap();
+    let mut console = Console::default();
+    console.stamps = Some((file.try_clone().unwrap(), Vec::new()));
+    let begin = performance_nanos();
+    console.write(b" ").unwrap();
+    // Reentering an active editor keeps the unsaved stamps. Supply an active
+    // mode here so the test needs no console handles.
+    console.saved = Some((0, 0, 0));
+    let reentered = console.raw();
+    console.saved = None;
+    reentered.unwrap();
+    console.write(b" ").unwrap();
+    let end = performance_nanos();
+    console.cooked().unwrap();
+    use std::io::{Read, Seek};
+    file.rewind().unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes.len(), 16);
+    let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let second = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    assert!(begin <= first && first <= second && second <= end);
 }

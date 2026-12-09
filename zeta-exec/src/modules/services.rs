@@ -273,7 +273,7 @@ impl Shell<'_> {
                     t.subsec_nanos().to_string().into_bytes(),
                 ])
             }
-            "aliases" => Data::association(self.aliases.clone()),
+            "aliases" => Data::Association(self.aliases.0.clone()),
             "functions" => Data::association(
                 self.functions
                     .iter()

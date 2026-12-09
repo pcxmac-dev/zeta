@@ -203,6 +203,22 @@ struct Definition {
     tree: functions::FunctionCode,
 }
 
+/// Runtime maps shared by subshells and an idle worker's immutable snapshot.
+#[derive(Clone, Default, PartialEq)]
+struct SharedMap<K, V>(Arc<BTreeMap<K, V>>);
+
+impl<K, V> std::ops::Deref for SharedMap<K, V> {
+    type Target = BTreeMap<K, V>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<K: Clone, V: Clone> std::ops::DerefMut for SharedMap<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Clone)]
 struct Runtime {
     pattern_cache: Arc<std::sync::Mutex<pattern::Cache>>,
@@ -210,7 +226,7 @@ struct Runtime {
     automatic_fpath: Arc<HashSet<PathBuf>>,
     source_trace_fd: Option<Arc<std::fs::File>>,
     prompt_context: Vec<&'static str>,
-    named_dirs: BTreeMap<Vec<u8>, Vec<u8>>,
+    named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
@@ -248,8 +264,8 @@ struct Runtime {
     old_cwd: Option<PathBuf>,
     functions: functions::Functions,
     callstack: Vec<CallFrame>,
-    aliases: BTreeMap<Vec<u8>, Vec<u8>>,
-    global_aliases: BTreeMap<Vec<u8>, Vec<u8>>,
+    aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     active_aliases: HashSet<Vec<u8>>,
     no_alias: bool,
     optchar: usize,
@@ -259,7 +275,7 @@ struct Runtime {
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
-    variables: BTreeMap<String, Parameter>,
+    variables: SharedMap<String, Parameter>,
     scopes: Vec<HashMap<String, Saved>>,
     positional: Vec<Vec<u8>>,
     argzero: Vec<u8>,
@@ -686,7 +702,7 @@ fn runtime_from_environment(
         pattern_cache: Default::default(),
         command_cache: Default::default(),
         automatic_fpath: Arc::new(automatic_fpath),
-        named_dirs: BTreeMap::new(),
+        named_dirs: Default::default(),
         prompt_context: vec![],
         source_trace_fd: None,
         ptys: Default::default(),
@@ -729,15 +745,15 @@ fn runtime_from_environment(
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
         functions: Default::default(),
         callstack: vec![],
-        aliases: BTreeMap::new(),
-        global_aliases: BTreeMap::new(),
+        aliases: Default::default(),
+        global_aliases: Default::default(),
         active_aliases: HashSet::new(),
         no_alias: false,
         optchar: 0,
         emulation: "zsh".into(),
         sticky: None,
         local_trace: false,
-        variables,
+        variables: SharedMap(Arc::new(variables)),
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
         argzero: name.as_bytes().to_vec(),
@@ -1027,6 +1043,7 @@ impl<'a> Shell<'a> {
             4
         };
         let status = if self.depth.is_multiple_of(segment) {
+            key_span!("stack", b"grow evaluation stack");
             thread::scope(|scope| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || self.list_items(list, fds))
@@ -1375,6 +1392,7 @@ impl<'a> Shell<'a> {
             self.line = line;
         }
         let mut temporary = HashMap::new();
+        let mut temporary_hash = None;
         let owner = self.owns_process;
         let math_fds = std::mem::take(&mut self.math_fds);
         if !self.math_functions.is_empty() {
@@ -1383,7 +1401,7 @@ impl<'a> Shell<'a> {
         let result = (|| {
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
-                    self.prepare(parts, &io.fds, &mut temporary)
+                    self.prepare(parts, &io.fds, &mut temporary, &mut temporary_hash)
                         .inspect_err(|e| {
                             if !e.fatal && self.jump.is_none() {
                                 self.abort_expansion();
@@ -1494,6 +1512,9 @@ impl<'a> Shell<'a> {
         self.owns_process = owner;
         self.math_fds = math_fds;
         self.restore(temporary);
+        if let Some(table) = temporary_hash {
+            self.command_cache = table;
+        }
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
         let checked_in_body = result.is_ok()
@@ -1647,9 +1668,7 @@ impl<'a> Shell<'a> {
                         if matches {
                             break;
                         }
-                        let source = self.pattern_argument(pattern, fds)?;
-                        matches =
-                            self.match_pattern(&self.compile_pattern(&source)?, &subject, fds)?;
+                        matches = self.match_word_pattern(pattern, &subject, fds)?;
                     }
                     if matches {
                         result = self.list(&arm.body, fds);
@@ -1978,16 +1997,26 @@ impl<'a> Shell<'a> {
         let local_exit = self.traps.remove("EXIT");
         let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
         if self.options.contains("localtraps") {
+            let traps_changed = self.traps != saved_traps;
             self.traps = saved_traps;
             let local: Vec<_> = self
                 .trap_functions()
                 .map(|(name, _)| name.clone())
                 .collect();
+            let function_traps = !local.is_empty() || !saved_funcs.is_empty();
             for name in local {
                 self.functions.remove(&name);
             }
-            self.functions.extend(saved_funcs);
-            if self.host.is_some() {
+            if !saved_funcs.is_empty() {
+                self.functions.extend(saved_funcs);
+            }
+            if self.host.is_some()
+                && (traps_changed
+                    || function_traps
+                    || ["monitor", "interactive"]
+                        .iter()
+                        .any(|name| opts.contains(name) != self.options.contains(name)))
+            {
                 for &sig in signals::NAMES {
                     if let Err(e) = self.sync_trap(sig) {
                         status = Err(e);

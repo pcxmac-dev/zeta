@@ -380,10 +380,10 @@ fn spawn_child(
 ) -> io::Result<Child> {
     #[cfg(all(test, target_os = "linux"))]
     let probe = environment.probe_spawn_mask;
-    #[cfg(target_os = "linux")]
-    let ignore_interrupt = environment.ignore_interrupt;
-    #[cfg(not(target_os = "linux"))]
-    let ignore_interrupt = false;
+    let ignored = |sig| {
+        sig == libc::SIGINT && environment.ignore_interrupt
+            || sig == libc::SIGQUIT && environment.ignore_quit
+    };
     let replace_process = environment.replace_process;
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
@@ -445,7 +445,7 @@ fn spawn_child(
                 libc::umask(mask as libc::mode_t);
             }
             for sig in CHILD_DEFAULT_SIGNALS {
-                let disposition = if sig == libc::SIGINT && ignore_interrupt {
+                let disposition = if ignored(sig) {
                     libc::SIG_IGN
                 } else {
                     libc::SIG_DFL
@@ -476,20 +476,15 @@ fn spawn_child(
         }
     }
     #[cfg(target_os = "linux")]
-    if _fallback_mask.is_some() || ignore_interrupt && !interrupt_is_ignored()? {
+    if _fallback_mask.is_some()
+        || ignored(libc::SIGINT) && !signal_is_ignored(libc::SIGINT)?
+        || ignored(libc::SIGQUIT) && !signal_is_ignored(libc::SIGQUIT)?
+    {
         #[cfg(test)]
         if let Some(probe) = probe {
             return Err(probe(_fallback_mask));
         }
-        return mask::spawn_in_child(
-            &cwd,
-            &sources,
-            min,
-            launch,
-            _fallback_mask,
-            ignore_interrupt,
-            exec,
-        );
+        return mask::spawn_in_child(&cwd, &sources, min, launch, _fallback_mask, ignored, exec);
     }
     // SAFETY: each opaque object is initialized before use and destroyed by its
     // guard. The C strings and duplicate fds live until posix_spawn returns.
@@ -538,7 +533,7 @@ fn spawn_child(
         libc::sigemptyset(signals.as_mut_ptr());
         let mut signals = signals.assume_init();
         for sig in CHILD_DEFAULT_SIGNALS {
-            if sig != libc::SIGINT || !ignore_interrupt {
+            if !ignored(sig) {
                 libc::sigaddset(&mut signals, sig);
             }
         }
@@ -581,10 +576,10 @@ fn spawn_child(
 // posix_spawn can inherit SIG_IGN but cannot install it. A trap local to an
 // embedded shell or subshell may require installing it in the forked child.
 #[cfg(target_os = "linux")]
-fn interrupt_is_ignored() -> io::Result<bool> {
+fn signal_is_ignored(sig: i32) -> io::Result<bool> {
     let mut action = MaybeUninit::uninit();
     unsafe {
-        if libc::sigaction(libc::SIGINT, ptr::null(), action.as_mut_ptr()) < 0 {
+        if libc::sigaction(sig, ptr::null(), action.as_mut_ptr()) < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(action.assume_init().sa_sigaction == libc::SIG_IGN)
@@ -601,9 +596,10 @@ pub(crate) fn single_threaded() -> bool {
 pub(crate) fn fork_substitution(
     reader: File,
     group: bool,
-    run: impl FnOnce() -> i32,
+    run: impl FnOnce(BlockedSignals) -> i32,
 ) -> io::Result<(Child, File)> {
     // Caller owns the process and has checked that no other thread exists.
+    let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(io::Error::last_os_error());
@@ -613,7 +609,14 @@ pub(crate) fn fork_substitution(
         if group && unsafe { libc::setpgid(0, 0) } < 0 {
             unsafe { libc::_exit(1) };
         }
-        let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(1);
+        if !group {
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+            }
+        }
+        let status =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(blocked))).unwrap_or(1);
         unsafe { libc::_exit(status) };
     }
     if group {
@@ -838,14 +841,16 @@ impl JobBackend for Child {
 
 pub(crate) struct Foreground(File, libc::pid_t, libc::termios);
 pub(crate) type TerminalModes = libc::termios;
-struct BlockTtou(libc::sigset_t);
-impl BlockTtou {
-    fn new() -> io::Result<Self> {
+pub(crate) struct BlockedSignals(libc::sigset_t);
+impl BlockedSignals {
+    fn new(signals: &[i32]) -> io::Result<Self> {
         unsafe {
             let mut mask = MaybeUninit::uninit();
             libc::sigemptyset(mask.as_mut_ptr());
             let mut mask = mask.assume_init();
-            libc::sigaddset(&mut mask, libc::SIGTTOU);
+            for &sig in signals {
+                libc::sigaddset(&mut mask, sig);
+            }
             let mut saved = MaybeUninit::uninit();
             check(libc::pthread_sigmask(
                 libc::SIG_BLOCK,
@@ -856,7 +861,7 @@ impl BlockTtou {
         }
     }
 }
-impl Drop for BlockTtou {
+impl Drop for BlockedSignals {
     fn drop(&mut self) {
         unsafe {
             libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, ptr::null_mut());
@@ -873,7 +878,7 @@ pub(crate) fn start_monitor() -> io::Result<bool> {
         if libc::tcgetpgrp(fd) != group {
             return Ok(false);
         }
-        let _mask = BlockTtou::new()?;
+        let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
         let pid = libc::getpid();
         if (group != pid && libc::setpgid(0, 0) < 0) || libc::tcsetpgrp(fd, pid) < 0 {
             return Err(io::Error::last_os_error());
@@ -960,7 +965,7 @@ impl Foreground {
         Ok(unsafe { m.assume_init() })
     }
     pub(crate) fn restore(&self, m: &TerminalModes) -> io::Result<()> {
-        let _mask = BlockTtou::new()?;
+        let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
         if unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, m) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -970,7 +975,7 @@ impl Foreground {
         let tty = File::options().read(true).write(true).open("/dev/tty")?;
         let fd = tty.as_raw_fd();
         let mut modes = MaybeUninit::uninit();
-        let _mask = BlockTtou::new()?;
+        let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
         unsafe {
             let shell = libc::tcgetpgrp(fd);
             if shell < 0
@@ -985,7 +990,9 @@ impl Foreground {
 }
 impl Drop for Foreground {
     fn drop(&mut self) {
-        let Ok(_mask) = BlockTtou::new() else { return };
+        let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) else {
+            return;
+        };
         unsafe {
             libc::tcsetpgrp(self.0.as_raw_fd(), self.1);
             libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, &self.2);

@@ -41,7 +41,7 @@ pub(crate) use unix::{
     fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{DirectoryWatch, pty_stdio};
+pub(crate) use windows::{DirectoryWatch, PathLookup, pty_stdio};
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
@@ -294,8 +294,10 @@ pub(crate) struct Environment {
     #[cfg(unix)]
     pub replace_process: bool,
     values: Arc<BTreeMap<OsString, (OsString, OsString)>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub ignore_interrupt: bool,
+    #[cfg(unix)]
+    pub ignore_quit: bool,
     #[cfg(target_os = "linux")]
     pub creation_mask: Option<u32>,
     #[cfg(all(test, target_os = "linux"))]
@@ -327,8 +329,10 @@ impl Environment {
                     .map(|(name, value)| (Self::key(&name), (name, value)))
                     .collect(),
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             ignore_interrupt: false,
+            #[cfg(unix)]
+            ignore_quit: false,
             #[cfg(target_os = "linux")]
             creation_mask: None,
             #[cfg(all(test, target_os = "linux"))]

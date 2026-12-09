@@ -165,11 +165,13 @@ pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBu
 // For a bare command, a single directory query can rule out every PATHEXT
 // suffix. A possible match still goes through the ordinary ranked lookup.
 pub(crate) fn find_executable(name: &OsStr, cwd: &Path, env: &Environment) -> Option<PathBuf> {
-    use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
-        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
-    };
-    let bare = Path::new(name).extension().is_none()
+    let bare = bare_command(name, env);
+    command_directories(name, cwd, env)
+        .iter()
+        .find_map(|dir| find_in_directory(dir, name, env, bare))
+}
+fn bare_command(name: &OsStr, env: &Environment) -> bool {
+    Path::new(name).extension().is_none()
         && !name.is_empty()
         && name
             .as_encoded_bytes()
@@ -177,34 +179,131 @@ pub(crate) fn find_executable(name: &OsStr, cwd: &Path, env: &Environment) -> Op
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
         && env
             .get("PATHEXT")
-            .is_none_or(|v| !v.as_encoded_bytes().iter().any(|b| b"/\\:".contains(b)));
-    command_directories(name, cwd, env)
-        .into_iter()
-        .find_map(|dir| {
-            let path = dir.join(name);
-            if bare {
-                let mut query = path.as_os_str().to_owned();
-                query.push(".*");
-                if let Ok(query) = wide(&query) {
-                    let mut entry = WIN32_FIND_DATAW::default();
-                    // SAFETY: the nul-terminated query and result outlive this call.
-                    let handle = unsafe { FindFirstFileW(query.as_ptr(), &mut entry) };
-                    if handle != INVALID_HANDLE_VALUE {
-                        unsafe { FindClose(handle) };
-                    } else if matches!(
-                        io::Error::last_os_error().raw_os_error().map(|n| n as u32),
-                        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
-                    ) {
-                        return None;
-                    }
-                }
+            .is_none_or(|v| !v.as_encoded_bytes().iter().any(|b| b"/\\:".contains(b)))
+}
+fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) -> Option<PathBuf> {
+    key_span!("probe directory", dir.as_os_str().as_encoded_bytes());
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
+        Storage::FileSystem::{
+            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+        },
+    };
+    let path = dir.join(name);
+    if bare {
+        let mut query = path.as_os_str().to_owned();
+        query.push(".*");
+        if let Ok(query) = wide(&query) {
+            let mut entry = WIN32_FIND_DATAW::default();
+            // SAFETY: the nul-terminated query and result outlive this call.
+            let handle = unsafe {
+                FindFirstFileExW(
+                    query.as_ptr(),
+                    FindExInfoBasic,
+                    std::ptr::from_mut(&mut entry).cast(),
+                    FindExSearchNameMatch,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                unsafe { FindClose(handle) };
+            } else if matches!(
+                io::Error::last_os_error().raw_os_error().map(|n| n as u32),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+            ) {
+                return None;
             }
-            candidates(path, env)
-                .into_iter()
-                .find(|p| p.is_file() && executable(p, env))
-        })
+        }
+    }
+    candidates(path, env)
+        .into_iter()
+        .find(|p| p.is_file() && executable(p, env))
 }
 
+// Long interactive PATHs include network and redirected directories. Query
+// independent ranges concurrently, retaining PATH and PATHEXT precedence.
+type LookupReply = std::sync::mpsc::Sender<Option<(usize, PathBuf)>>;
+type LookupRequest = (Arc<OsStr>, LookupReply);
+
+#[derive(Clone)]
+pub(crate) struct PathLookup(Arc<Vec<std::sync::mpsc::Sender<LookupRequest>>>);
+impl PathLookup {
+    pub(crate) fn new(dirs: &[PathBuf], env: &Environment) -> Option<Self> {
+        if dirs.len() < 8 {
+            return None;
+        }
+        let mut senders = Vec::new();
+        // Adjacent entries often share the same slow or restricted volume.
+        // Stripe them across workers and return their original PATH positions.
+        for offset in 0..8 {
+            let dirs: Vec<_> = dirs
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .step_by(8)
+                .map(|(rank, path)| (rank, path.clone()))
+                .collect();
+            let env = env.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<LookupRequest>();
+            std::thread::Builder::new()
+                .name("zeta-path".into())
+                .spawn(move || {
+                    for (name, reply) in rx {
+                        let bare = bare_command(&name, &env);
+                        let found = dirs.iter().find_map(|(rank, dir)| {
+                            find_in_directory(dir, &name, &env, bare).map(|path| (*rank, path))
+                        });
+                        let _ = reply.send(found);
+                    }
+                })
+                .ok()?;
+            senders.push(tx);
+        }
+        Some(Self(Arc::new(senders)))
+    }
+
+    pub(crate) fn find(&self, name: &OsStr) -> io::Result<Option<PathBuf>> {
+        let name = Arc::<OsStr>::from(name);
+        let (reply, results) = std::sync::mpsc::channel();
+        for worker in self.0.iter() {
+            worker
+                .send((name.clone(), reply.clone()))
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
+        drop(reply);
+        let mut found = None;
+        for _ in self.0.iter() {
+            if let Some((rank, path)) = results.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+                && found.as_ref().is_none_or(|(first, _)| rank < *first)
+            {
+                found = Some((rank, path));
+            }
+        }
+        Ok(found.map(|(_, path)| path))
+    }
+}
+
+#[test]
+fn indexed_lookup_probes_live_files_in_path_then_suffix_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dirs = vec![];
+    for i in 0..9 {
+        let dir = tmp.path().join(i.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        dirs.push(dir);
+    }
+    let mut env = Environment::default();
+    env.set("PATHEXT", OsStr::new(".CMD;.EXE"));
+    let lookup = PathLookup::new(&dirs, &env).unwrap();
+    let name = OsStr::new("lookup");
+    assert!(lookup.find(name).unwrap().is_none());
+    for (rank, suffix) in [(8, "CMD"), (1, "EXE"), (1, "CMD")] {
+        let path = dirs[rank].join(format!("lookup.{suffix}"));
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(lookup.find(name).unwrap(), Some(path));
+    }
+}
 #[cfg(test)]
 #[test]
 fn command_lookup_sees_new_files_and_preserves_search_order() {
@@ -803,21 +902,24 @@ unsafe extern "system" fn record(event: u32) -> i32 {
         1 => 3,
         _ => return 0,
     };
-    if CONSOLE_SIGNALS.load(std::sync::atomic::Ordering::Relaxed) & (1 << sig) == 0 {
+    let handlers = CONSOLE_SIGNALS.load(std::sync::atomic::Ordering::Relaxed);
+    if handlers & (1 << sig) == 0 {
         return 0;
     }
-    crate::signals::queue(sig);
+    if handlers & (1 << (16 + sig)) == 0 {
+        crate::signals::queue(sig);
+    }
     1
 }
 impl SignalHandlers {
     pub(crate) fn ignore(&mut self, sig: i32) -> io::Result<()> {
-        self.watch(sig)
+        self.set(sig, true)
     }
     pub(crate) fn unwatch(&mut self, sig: i32) {
         if self.0 & (1 << sig) == 0 {
             return;
         }
-        self.0 &= !(1 << sig);
+        self.0 &= !((1 << sig) | (1 << (16 + sig)));
         CONSOLE_SIGNALS.store(self.0, std::sync::atomic::Ordering::Relaxed);
         if self.0 == 0 {
             unsafe {
@@ -826,6 +928,9 @@ impl SignalHandlers {
         }
     }
     pub(crate) fn watch(&mut self, sig: i32) -> io::Result<()> {
+        self.set(sig, false)
+    }
+    fn set(&mut self, sig: i32, ignore: bool) -> io::Result<()> {
         if !matches!(sig, 2 | 3) {
             return Ok(());
         }
@@ -837,6 +942,11 @@ impl SignalHandlers {
             return Err(io::Error::last_os_error());
         }
         self.0 |= 1 << sig;
+        if ignore {
+            self.0 |= 1 << (16 + sig);
+        } else {
+            self.0 &= !(1 << (16 + sig));
+        }
         CONSOLE_SIGNALS.store(self.0, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }

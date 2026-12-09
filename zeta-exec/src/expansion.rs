@@ -768,12 +768,13 @@ impl Shell<'_> {
         fds: &Descriptors,
         mode: Mode<'_>,
     ) -> Result<Vec<u8>> {
-        Ok(self
-            .fields(word, fds, mode)?
-            .into_iter()
-            .map(|f| f.bytes)
-            .collect::<Vec<_>>()
-            .join(&b' '))
+        let mut fields = self.fields(word, fds, mode)?.into_iter();
+        let mut value = fields.next().map(|f| f.bytes).unwrap_or_default();
+        for field in fields {
+            value.push(b' ');
+            value.extend(field.bytes);
+        }
+        Ok(value)
     }
     pub fn ifs(&mut self) -> Vec<u8> {
         self.get("IFS")
@@ -854,11 +855,9 @@ impl Shell<'_> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
         }
-        if mode == Mode::Argument
+        if matches!(mode, Mode::Argument | Mode::Scalar)
             && !raw.is_empty()
-            && raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+            && pattern::plain(raw.as_bytes())
         {
             return Ok(vec![Field::literal(raw.as_bytes().to_vec())]);
         }
@@ -1750,7 +1749,7 @@ impl Shell<'_> {
                         .ok()
                         .filter(|name| {
                             crate::builtins::BUILTINS.contains(name)
-                                || self.modules.builtin_names().any(|b| b == *name)
+                                || self.modules.available('b', name)
                         })
                         .map(|_| b"defined".to_vec()),
                     _ => std::str::from_utf8(&key).ok().and_then(|name| {

@@ -190,6 +190,11 @@ impl ShellOptions {
         self.0[i / 64] &= !bit;
         old & bit != 0
     }
+    pub(super) fn apply(&mut self, mask: Self, values: Self) {
+        for ((word, mask), value) in self.0.iter_mut().zip(mask.0).zip(values.0) {
+            *word = (*word & !mask) | value;
+        }
+    }
     pub fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
         OPTION_NAMES
             .iter()
@@ -756,6 +761,7 @@ impl Shell<'_> {
         parts: &[Part<'_>],
         fds: &Descriptors,
         saved: &mut HashMap<String, Saved>,
+        saved_hash: &mut Option<commands::CommandTable>,
     ) -> Result<Prepared> {
         self.substitution_status = None;
         let mut prefix = vec![];
@@ -859,9 +865,13 @@ impl Shell<'_> {
             };
             let base = name.split('[').next().unwrap();
             if !words.is_empty() {
+                let storage = params::path_scalar(base).unwrap_or(base);
+                if matches!(storage, "PATH" | "PATHEXT") && saved_hash.is_none() {
+                    *saved_hash = Some(std::mem::take(&mut self.command_cache));
+                }
                 saved
-                    .entry(base.to_owned())
-                    .or_insert_with(|| self.snapshot(base));
+                    .entry(storage.to_owned())
+                    .or_insert_with(|| self.snapshot(storage));
                 // exec.c's ADDVAR_EXPORT unsets the old parameter under KSH_ARRAYS
                 // after expanding the RHS, so a whole array can be shadowed by a scalar.
                 if !declaring
@@ -1073,7 +1083,7 @@ impl Shell<'_> {
             return Ok(0);
         }
         if keys.is_empty() {
-            for (name, p) in &self.variables {
+            for (name, p) in self.variables.iter() {
                 if p.unset && p.hide_special {
                     continue;
                 }
@@ -2027,7 +2037,7 @@ impl Shell<'_> {
             if remove {
                 return Err(Fault::error("not enough arguments"));
             }
-            for (name, value) in &self.named_dirs {
+            for (name, value) in self.named_dirs.iter() {
                 show(name, value)?;
             }
         }
@@ -2040,7 +2050,7 @@ impl Shell<'_> {
                     self.named_dirs.retain(|k, _| !pat.matches(k));
                     status |= i32::from(self.named_dirs.len() == before);
                 } else {
-                    for (name, value) in &self.named_dirs {
+                    for (name, value) in self.named_dirs.iter() {
                         if pat.matches(name) {
                             show(name, value)?;
                         }
@@ -2449,7 +2459,13 @@ impl Shell<'_> {
                     return self.regex_condition(&left, &pattern, fds);
                 }
                 if matches!(*operator, "=" | "==" | "!=") {
+                    if pattern::plain(right.as_bytes()) {
+                        return Ok((left == right.as_bytes()) != (*operator == "!="));
+                    }
                     let source = self.pattern_argument(right, fds)?;
+                    if pattern::plain(&source) {
+                        return Ok((left == source) != (*operator == "!="));
+                    }
                     let pattern = self.compile_pattern(&source).map_err(|mut error| {
                         self.abort_expansion();
                         error.code = 2;

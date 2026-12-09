@@ -77,13 +77,14 @@ fn canonical(s: &[u8]) -> Result<&'static str> {
 }
 impl Shell<'_> {
     pub(super) fn child_environment(&self) -> platform::Environment {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             let mut env = self.environment.clone();
             env.ignore_interrupt = self.traps.get("INT").is_some_and(Vec::is_empty);
+            env.ignore_quit = self.traps.get("QUIT").is_some_and(Vec::is_empty);
             env
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         self.environment.clone()
     }
     pub(super) fn initialize_signals(&self) -> io::Result<()> {
@@ -104,10 +105,7 @@ impl Shell<'_> {
             let installed = self.traps.contains_key(sig)
                 || self.functions.contains_key(format!("TRAP{sig}").as_bytes());
             let mut host = host.lock().unwrap();
-            if cfg!(target_os = "linux")
-                && sig == "INT"
-                && self.traps.get(sig).is_some_and(Vec::is_empty)
-            {
+            if matches!(sig, "INT" | "QUIT") && self.traps.get(sig).is_some_and(Vec::is_empty) {
                 host.ignore(n as i32)?;
             } else if installed {
                 host.watch(n as i32)?;
@@ -138,7 +136,7 @@ impl Shell<'_> {
             && sig != 0
         {
             let mut host = host.lock().unwrap();
-            if cfg!(target_os = "linux") && name == "INT" && ignored {
+            if matches!(name, "INT" | "QUIT") && ignored {
                 host.ignore(sig as i32)?;
             } else {
                 host.watch(sig as i32)?;
