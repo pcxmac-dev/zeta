@@ -43,7 +43,7 @@ pub(crate) use unix::{
     fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{PathLookup, pty_stdio, receive_fd};
+pub(crate) use windows::{PathLookup, pty_stdio, receive_fd, system_directory};
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
@@ -287,8 +287,9 @@ impl FileOpen {
 }
 
 #[cfg(test)]
-type WorkerProbe =
-    dyn Fn(&[&OsStr], &Descriptors, &Environment, Launch<'_>) -> io::Result<Child> + Send + Sync;
+type WorkerProbe = dyn Fn(&[&OsStr], &Path, &Descriptors, &Environment, Launch<'_>) -> io::Result<Child>
+    + Send
+    + Sync;
 
 // Subshells and upstream pipeline stages inherit a snapshot. Writes are local
 // to that shell until it passes the environment block to an external child.
@@ -322,6 +323,16 @@ pub(crate) struct Environment {
     pub limit_worker: Option<PathBuf>,
 }
 impl Environment {
+    #[cfg(windows)]
+    pub(crate) fn path_extensions(&self) -> impl Iterator<Item = &str> {
+        self.get("PATHEXT")
+            .and_then(OsStr::to_str)
+            .unwrap_or(".COM;.EXE;.BAT;.CMD")
+            .split(';')
+            .map(|ext| ext.trim_end_matches(' '))
+            .filter(|ext| !ext.is_empty())
+    }
+
     #[cfg(windows)]
     pub(crate) fn same_values(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.values, &other.values) || self.values == other.values
@@ -580,7 +591,7 @@ pub(crate) fn spawn(
 ) -> io::Result<Child> {
     #[cfg(test)]
     if let Some(probe) = &environment.worker_probe {
-        return probe(args, fds, environment, launch);
+        return probe(args, cwd, fds, environment, launch);
     }
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -747,7 +758,7 @@ pub(crate) use os::DirectoryWatch;
 pub(crate) struct DirectoryWatch;
 #[cfg(not(any(windows, target_os = "linux")))]
 impl DirectoryWatch {
-    pub(crate) fn new(_: &Path) -> Option<Arc<Self>> {
+    pub(crate) fn listing(_: &Path) -> Option<(Arc<Self>, std::fs::ReadDir)> {
         None
     }
     pub(crate) fn changed(&self) -> bool {
@@ -796,10 +807,7 @@ pub fn executable(path: &Path, _environment: &Environment) -> bool {
             || path.is_file()
                 && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
                     _environment
-                        .get("PATHEXT")
-                        .and_then(OsStr::to_str)
-                        .unwrap_or(".COM;.EXE;.BAT;.CMD")
-                        .split(';')
+                        .path_extensions()
                         .any(|item| ext.eq_ignore_ascii_case(item.trim_start_matches('.')))
                 })
     }

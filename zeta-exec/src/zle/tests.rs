@@ -1217,12 +1217,8 @@ fn queued_input_refills_standby_while_an_fd_handler_is_pending() {
 
 #[cfg(windows)]
 #[test]
-fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
+fn cold_request_completes_while_standby_launch_is_blocked() {
+    use std::sync::{Mutex, mpsc};
     let mut session = session();
     session.fds.clear();
     let sh = &mut session.shell;
@@ -1240,8 +1236,7 @@ fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
     let (started, entered) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = Mutex::new(released);
-    let failed = AtomicBool::new(false);
-    sh.environment.worker_probe = Some(Arc::new(move |args, fds, _, _| {
+    sh.environment.worker_probe = Some(Arc::new(move |args, _, fds, _, _| {
         assert_ne!(std::thread::current().id(), editor);
         if args[1] == "11" {
             started.send(()).unwrap();
@@ -1250,9 +1245,7 @@ fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
                 .unwrap()
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap();
-            failed.store(true, Ordering::Release);
         } else {
-            assert!(failed.load(Ordering::Acquire));
             platform::file(fds, 1)
                 .unwrap()
                 .write_all(b"fallback")
@@ -1263,10 +1256,10 @@ fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
     sh.prepare_substitution(&session.fds);
     entered.recv_timeout(Duration::from_secs(2)).unwrap();
     let mut pipe = sh.substitution_reader(b":", &session.fds).unwrap();
-    release.send(()).unwrap();
     let mut output = Vec::new();
     pipe.read_to_end(&mut output).unwrap();
     assert_eq!(output, b"fallback");
+    release.send(()).unwrap();
 }
 
 #[test]
@@ -1287,29 +1280,25 @@ fn widgets_observe_terminal_and_pushed_input_separately() {
 
 #[cfg(windows)]
 #[test]
-fn prompt_has_an_acknowledged_worker_and_keeps_it_across_commands() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn first_paint_precedes_standby_preparation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let mut s = session();
     s.fds.clear();
     s.shell.worker = Some("simulated".into());
     s.shell.owns_process = true;
-    let acknowledged = Arc::new(AtomicUsize::new(0));
-    let count = acknowledged.clone();
-    s.shell.environment.worker_probe = Some(Arc::new(move |args, fds, _, _| {
-        assert_eq!(args[1], "11");
-        std::thread::sleep(Duration::from_millis(8));
-        count.fetch_add(1, Ordering::SeqCst);
-        platform::file(fds, 12)?.write_all(&[1])?;
-        Ok(platform::Child::test_process())
+    let painted = Arc::new(AtomicBool::new(false));
+    let seen = painted.clone();
+    let (tx, observed) = std::sync::mpsc::channel();
+    s.shell.environment.worker_probe = Some(Arc::new(move |_, _, _, _, _| {
+        tx.send(seen.load(Ordering::Acquire)).unwrap();
+        Err(io::Error::other("simulated"))
     }));
-    let count = acknowledged.clone();
     let mut t = Scripted {
-        on_paint: Some(Box::new(move || assert!(count.load(Ordering::SeqCst) > 0))),
+        on_paint: Some(Box::new(move || painted.store(true, Ordering::Release))),
         ..Default::default()
     };
     t.keys(b":\r:\r\x04");
     s.edit(&mut t).unwrap();
     assert!(t.entries >= 3);
-    assert_eq!(s.shell.standby.len(), 2);
-    assert!(acknowledged.load(Ordering::SeqCst) <= 2);
+    assert!(observed.recv_timeout(Duration::from_secs(5)).unwrap());
 }

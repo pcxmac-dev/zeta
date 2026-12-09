@@ -89,8 +89,15 @@ impl History {
     // and word boundaries. Replaying print -s would tokenize each event and
     // truncate the list using the worker's initial HISTSIZE.
     pub(crate) fn encode_entries(&self) -> std::io::Result<Vec<u8>> {
+        self.encode_selected(self.entries.iter())
+    }
+
+    fn encode_selected<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a Entry>,
+    ) -> std::io::Result<Vec<u8>> {
         let mut out = (self.number as u64).to_le_bytes().to_vec();
-        for e in self.entries.iter() {
+        for e in entries {
             out.extend((e.number as u64).to_le_bytes());
             out.extend(e.start.to_le_bytes());
             out.extend(e.elapsed.to_le_bytes());
@@ -164,8 +171,55 @@ impl History {
     }
 
     #[cfg(windows)]
-    pub(crate) fn same_entries(&self, other: &Self) -> bool {
-        self.number == other.number && std::sync::Arc::ptr_eq(&self.entries, &other.entries)
+    pub(crate) fn delta(&self, base: &Self) -> std::io::Result<Vec<u8>> {
+        if self.number == base.number && std::sync::Arc::ptr_eq(&self.entries, &base.entries) {
+            return Ok(Vec::new());
+        }
+        let mut removed = Vec::new();
+        let mut changed = Vec::new();
+        let mut old = base.entries.iter().peekable();
+        for entry in self.entries.iter() {
+            while let Some(e) = old.next_if(|e| e.number < entry.number) {
+                removed.extend((e.number as u64).to_le_bytes());
+            }
+            if old.next_if(|e| e.number == entry.number) != Some(entry) {
+                changed.push(entry);
+            }
+        }
+        for entry in old {
+            removed.extend((entry.number as u64).to_le_bytes());
+        }
+        let mut out = Vec::new();
+        super::jobs::write_field(&mut out, &removed)?;
+        out.extend(self.encode_selected(changed.into_iter())?);
+        Ok(out)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn apply_delta(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let removed = super::jobs::read_field(&mut bytes)?;
+        let (numbers, tail) = removed.as_chunks::<8>();
+        if !tail.is_empty() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut changed = Self::default();
+        changed.restore_entries(bytes)?;
+        self.number = changed.number;
+        let entries = std::sync::Arc::make_mut(&mut self.entries);
+        if !numbers.is_empty() {
+            let mut removed = numbers.iter().map(|n| u64::from_le_bytes(*n)).peekable();
+            entries.retain(|e| removed.next_if_eq(&(e.number as u64)).is_none());
+        }
+        for entry in std::sync::Arc::unwrap_or_clone(changed.entries) {
+            match entries.binary_search_by_key(&entry.number, |e| e.number) {
+                Ok(i) => entries[i] = entry,
+                Err(i) => entries.insert(i, entry),
+            }
+        }
+        Ok(())
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -442,4 +496,24 @@ fn worker_receives_history_gaps_times_and_injected_word_boundaries() {
         .unwrap();
     assert_eq!(child.entries(), parent.entries());
     assert_eq!(child.number, parent.number);
+}
+
+#[cfg(windows)]
+#[test]
+fn standby_delta_handles_eviction_edits_and_number_reuse() {
+    let mut base = History::default();
+    base.settings.size = 3;
+    for cmd in [b"first".as_slice(), b"keep", b"last"] {
+        base.record(cmd, 1);
+    }
+    let mut next = base.clone();
+    next.finish(2, 4);
+    next.remove_current(Some(3));
+    next.inject_words(&[b"new words".to_vec()]);
+    next.record(b"tail", 5);
+    let wire = next.delta(&base).unwrap();
+    assert!(base.delta(&base).unwrap().is_empty());
+    base.apply_delta(&wire).unwrap();
+    assert_eq!(base.entries(), next.entries());
+    assert_eq!(base.number, next.number);
 }

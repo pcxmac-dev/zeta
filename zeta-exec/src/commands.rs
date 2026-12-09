@@ -13,9 +13,9 @@ struct Directory {
     path: PathBuf,
     scanned: bool,
     watch: Option<Arc<platform::DirectoryWatch>>,
-    // Candidates excluded by HASH_EXECUTABLES_ONLY or a dangling symlink can
-    // become executable through changes outside this directory.
-    uncertain: Arc<HashSet<Vec<u8>>>,
+    // All observed names, including non-executables and dangling links.
+    // This snapshot can be refreshed independently of the published hash.
+    observed: Arc<HashSet<Vec<u8>>>,
     relative: Option<PathBuf>,
     entries: Arc<Entries>,
     #[cfg(windows)]
@@ -24,26 +24,25 @@ struct Directory {
 impl Directory {
     fn scan(&mut self, shell: &Shell<'_>) {
         key_span!("scan", self.path.as_os_str().as_encoded_bytes());
-        self.scanned = true;
         let mut entries = Entries::new();
         #[cfg(windows)]
         let mut stems = BTreeMap::new();
         #[cfg(windows)]
         let extensions = shell
             .environment
-            .get("PATHEXT")
-            .and_then(OsStr::to_str)
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .filter(|s| !s.is_empty())
+            .path_extensions()
             .map(|s| s.trim_start_matches('.'))
             .collect::<Vec<_>>();
-        let mut uncertain = HashSet::new();
-        let mut watch = self
+        let mut observed = HashSet::new();
+        let (mut watch, listing) = self
             .relative
             .is_none()
-            .then(|| platform::DirectoryWatch::new(&self.path))
-            .flatten();
+            .then(|| platform::DirectoryWatch::listing(&self.path))
+            .flatten()
+            .map_or_else(
+                || (None, self.path.read_dir()),
+                |(watch, files)| (Some(watch), Ok(files)),
+            );
         #[cfg(windows)]
         if extensions
             .iter()
@@ -51,7 +50,6 @@ impl Directory {
         {
             watch = None;
         }
-        let listing = self.path.read_dir();
         if let Ok(files) = listing {
             for file in files {
                 let Ok(file) = file else {
@@ -59,12 +57,26 @@ impl Directory {
                     continue;
                 };
 
-                let path = file.path();
+                let name = file.file_name();
+                let path = self.path.join(&name);
+                if watch.is_some() {
+                    #[cfg(unix)]
+                    observed.insert(name.as_encoded_bytes().into());
+                    #[cfg(windows)]
+                    {
+                        observed.insert(fold(name.as_encoded_bytes()));
+                        if let Some(stem) = path.file_stem() {
+                            observed.insert(fold(stem.as_encoded_bytes()));
+                        }
+                    }
+                }
+                if self.scanned {
+                    continue;
+                }
                 #[cfg(unix)]
                 if shell.options.contains("hashexecutablesonly")
                     && !(path.is_file() && platform::executable(&path, &shell.environment))
                 {
-                    uncertain.insert(file.file_name().as_encoded_bytes().into());
                     continue;
                 }
                 #[cfg(windows)]
@@ -76,12 +88,6 @@ impl Directory {
                         && file
                             .file_type()
                             .is_ok_and(|t| t.is_file() || t.is_symlink() && path.is_file());
-                    if rank.is_some() && !runnable {
-                        uncertain.insert(fold(file.file_name().as_encoded_bytes()));
-                        if let Some(stem) = path.file_stem() {
-                            uncertain.insert(fold(stem.as_encoded_bytes()));
-                        }
-                    }
                     if shell.options.contains("hashexecutablesonly") && !runnable {
                         continue;
                     }
@@ -104,7 +110,11 @@ impl Directory {
             watch = None;
         }
         self.watch = watch;
-        self.uncertain = Arc::new(uncertain);
+        self.observed = Arc::new(observed);
+        if self.scanned {
+            return;
+        }
+        self.scanned = true;
         #[cfg(windows)]
         {
             for (_, (_, stem, path)) in stems {
@@ -124,9 +134,7 @@ impl Directory {
         {
             return false;
         }
-        self.lookup(key).is_none()
-            && !self.uncertain.contains(key)
-            && self.watch.as_ref().is_some_and(|w| !w.changed())
+        !self.observed.contains(key) && self.watch.as_ref().is_some_and(|w| !w.changed())
     }
 
     fn lookup(&self, key: &[u8]) -> Option<&Vec<u8>> {
@@ -330,7 +338,11 @@ impl Shell<'_> {
                 table.lookup = platform::PathLookup::new(&dirs, &self.environment);
             }
             for i in 0..table.directories.len() {
-                if !table.directories[i].scanned
+                if (!table.directories[i].scanned
+                    || table.directories[i]
+                        .watch
+                        .as_ref()
+                        .is_some_and(|w| w.changed()))
                     && !(cfg!(unix) && table.directories[i].relative.is_some())
                 {
                     table.directories[i].scan(self);
@@ -605,7 +617,7 @@ mod tests {
         assert_eq!(sh.evaluate(b"hash other.EXE", "test", &fds).unwrap(), 0);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn validated_misses_skip_probes_until_a_name_appears() {
         let dir = tempfile::tempdir().unwrap();
@@ -635,6 +647,56 @@ mod tests {
             Some(dir.path().join(name))
         );
         check(false);
+        sh.index_interactive_commands();
+        assert!(
+            sh.command_table().as_ref().unwrap().directories[0]
+                .lookup(b"new")
+                .is_none()
+        );
+        assert!(sh.command_table().as_ref().unwrap().directories[0].can_exclude(b"still-absent"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_shell_allows_path_parent_rename_and_finds_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("pkg");
+        let bin = parent.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD/pkg/bin); hash -f", "test", &fds)
+            .unwrap();
+        sh.index_interactive_commands();
+        fs::rename(&parent, dir.path().join("old")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        tool(&bin.join("new.EXE"));
+        assert_eq!(
+            sh.find_command(OsStr::new("new"), false),
+            Some(bin.join("new.EXE"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trailing_spaces_in_pathext_agree_in_index_and_live_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tool.EXE");
+        tool(&bin);
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD); PATHEXT='.EXE  ;.CMD'; hash -f", "test", &fds)
+            .unwrap();
+        assert_eq!(
+            sh.command_parameter(b"tool"),
+            Some(word::directory_bytes(&bin))
+        );
+        assert_eq!(
+            platform::probe_directory(dir.path(), OsStr::new("tool"), &sh.environment),
+            Some(bin)
+        );
     }
 
     #[test]

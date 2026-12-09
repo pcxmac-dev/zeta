@@ -679,7 +679,13 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
                 .flatten()
                 .ok_or(io::ErrorKind::InvalidInput.into())
         };
-        Some((take_fd()?, take_fd()?))
+        Some((
+            take_fd()?,
+            take_fd()?,
+            PathBuf::from(
+                word::native(read_field(&mut bytes)?).map_err(|e| io::Error::other(e.message))?,
+            ),
+        ))
     } else {
         None
     };
@@ -707,7 +713,10 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
-    let mut state = new_runtime("zsh", env::current_dir()?, &[]);
+    let cwd = env::current_dir()?;
+    #[cfg(windows)]
+    let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
+    let mut state = new_runtime("zsh", cwd, &[]);
     if !automatic_fpath.is_empty() {
         let paths = word::native(automatic_fpath).map_err(|e| io::Error::other(e.message))?;
         state.automatic_fpath = Arc::new(env::split_paths(paths).collect());
@@ -742,7 +751,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     #[cfg(feature = "trace-keys")]
     crate::keytrace::flush();
     #[cfg(windows)]
-    if let Some((control, ack)) = control {
+    if let Some((control, ack, _)) = control {
         ack.as_ref().write_all(&[1])?;
         drop(ack);
         return standby::run_job(&mut shell, fds, &control, shell_pid);
@@ -1933,7 +1942,7 @@ mod substitution_routes {
         sh.owns_process = false; // Select the spawn route on Unix too.
         let capture = Arc::new(tempfile::tempfile().unwrap());
         let fds = Descriptors::from([(9, Some(capture.clone()))]);
-        sh.environment.worker_probe = Some(Arc::new(|args, fds, env, launch| {
+        sh.environment.worker_probe = Some(Arc::new(|args, _, fds, env, launch| {
             #[cfg(unix)]
             {
                 assert!(env.ignore_interrupt && env.ignore_quit);
@@ -1988,7 +1997,8 @@ mod substitution_routes {
             .job(sh, SCRIPT)
             .unwrap()
             .unwrap();
-        sh.environment.worker_probe = Some(Arc::new(move |args, fds, _, launch| {
+        let (done, completed) = std::sync::mpsc::channel();
+        sh.environment.worker_probe = Some(Arc::new(move |args, _, fds, _, launch| {
             assert!(matches!(launch, platform::Launch::Group));
             let mut fds = fds.clone();
             let mut control = tempfile::tempfile().unwrap();
@@ -1997,13 +2007,18 @@ mod substitution_routes {
             fds.insert(9, Some(output.clone()));
             assert_eq!(platform::file(&fds, 0).unwrap().read(&mut [0]).unwrap(), 0);
             let fd = args[1].to_str().unwrap().parse().unwrap();
-            assert_eq!(execute_worker_with(fd, fds, false).unwrap(), 0);
-            Err(io::Error::other("simulated standby launch"))
+            let done = done.clone();
+            thread::spawn(move || done.send(execute_worker_with(fd, fds, false)).unwrap());
+            Ok(platform::Child::test_process())
         }));
         let (_standby, launch) = sh.plan_standby(&Descriptors::new()).unwrap();
+        launch().unwrap();
         assert_eq!(
-            launch().unwrap_err().to_string(),
-            "simulated standby launch"
+            completed
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            0
         );
         check_output(&capture);
     }

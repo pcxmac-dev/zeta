@@ -1097,7 +1097,7 @@ impl Interactive {
                 self.shell
                     .editor_hook("zle-line-init", &self.fds, term, &mut paint);
                 #[cfg(windows)]
-                self.shell.warm_prompt_substitution(&self.fds);
+                let mut first_paint = true;
                 loop {
                     let editor = self.shell.editor.as_mut().unwrap();
                     editor.terminal_pending = term.pending_input();
@@ -1110,6 +1110,10 @@ impl Interactive {
                     paint(term, &frame)?;
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
                         break;
+                    }
+                    #[cfg(windows)]
+                    if std::mem::take(&mut first_paint) {
+                        self.shell.warm_prompt_substitution(&self.fds);
                     }
                     self.shell.update_descriptors(0, &mut self.fds);
                     loop {

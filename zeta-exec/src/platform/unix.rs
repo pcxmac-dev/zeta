@@ -1095,77 +1095,9 @@ pub(crate) fn read_event(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) struct DirectoryWatch {
-    events: File,
-    path: PathBuf,
-    identity: (u64, u64),
-}
+mod directory_watch;
 #[cfg(target_os = "linux")]
-impl DirectoryWatch {
-    pub(crate) fn new(path: &Path) -> Option<Arc<Self>> {
-        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd};
-        // WSL can miss changes made on the Windows side of mounted drives.
-        // Resolve symlinks here too. A mount name alone cannot certify inotify.
-        let resolved = path.canonicalize().ok()?;
-        if Self::windows_mount(&resolved) || Self::windows_mount(path) {
-            return None;
-        }
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut fs = std::mem::MaybeUninit::uninit();
-        if unsafe { libc::statfs(name.as_ptr(), fs.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        // Accept only local filesystems known to deliver native notifications.
-        if !matches!(
-            unsafe { fs.assume_init().f_type } as u64,
-            0xef53 | 0x01021994 | 0x58465342 | 0x9123683e | 0x794c7630 | 0xf2f52010
-        ) {
-            return None;
-        }
-        let meta = path.metadata().ok()?;
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-        if fd < 0 {
-            return None;
-        }
-        let events = unsafe { File::from_raw_fd(fd) };
-        let flags = libc::IN_ONLYDIR
-            | libc::IN_CREATE
-            | libc::IN_MOVED_TO
-            | libc::IN_ATTRIB
-            | libc::IN_DELETE_SELF
-            | libc::IN_MOVE_SELF;
-        if unsafe { libc::inotify_add_watch(fd, name.as_ptr(), flags) } < 0 {
-            return None;
-        }
-        Some(Arc::new(Self {
-            events,
-            path: path.into(),
-            identity: (meta.dev(), meta.ino()),
-        }))
-    }
-    fn windows_mount(path: &Path) -> bool {
-        path.strip_prefix("/mnt")
-            .ok()
-            .and_then(|tail| tail.components().next())
-            .is_some_and(|drive| {
-                let name = drive.as_os_str().as_encoded_bytes();
-                name.len() == 1 && name[0].is_ascii_alphabetic()
-            })
-    }
-    pub(crate) fn changed(&self) -> bool {
-        use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-        let mut fd = libc::pollfd {
-            fd: self.events.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        (unsafe { libc::poll(&mut fd, 1, 0) != 0 })
-            || self
-                .path
-                .metadata()
-                .map_or(true, |m| (m.dev(), m.ino()) != self.identity)
-    }
-}
+pub(crate) use directory_watch::DirectoryWatch;
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]

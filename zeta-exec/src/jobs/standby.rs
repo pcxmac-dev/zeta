@@ -57,11 +57,7 @@ impl Baseline {
                 .collect::<Vec<_>>()
                 .join(&0),
         )?;
-        if self.state.history.same_entries(&sh.history) {
-            write_field(&mut job, &[])?;
-        } else {
-            write_field(&mut job, &sh.history.encode_entries()?)?;
-        }
+        write_field(&mut job, &sh.history.delta(&self.state.history)?)?;
         let mut positional = vec![];
         for value in &sh.positional {
             write_field(&mut positional, value)?;
@@ -89,7 +85,6 @@ pub(crate) struct Standby {
     base: Arc<Baseline>,
     fds: BTreeMap<i32, std::sync::Weak<File>>,
     ready: Mutex<mpsc::Receiver<Worker>>,
-    warmed: Mutex<Option<Worker>>,
     pipe: Mutex<Option<(File, Arc<File>)>>,
 }
 
@@ -131,7 +126,7 @@ impl Shell<'_> {
         let base = Arc::new(Baseline::capture(self));
         let snapshot = base.clone();
         let env = self.child_environment();
-        let cwd = self.cwd.clone();
+
         let group = base.group;
         let descriptors = inherited
             .iter()
@@ -148,27 +143,30 @@ impl Shell<'_> {
             let (mut ready, acknowledge) = platform::pipe()?;
             let ctrl = 10i32;
             inherited.insert(ctrl, Some(Arc::new(reader)));
-            let mut packet = tempfile::tempfile()?;
+            let mut packet = Vec::new();
             packet.write_all(&[if group { STANDBY } else { ASYNC_STANDBY }])?;
             packet.write_all(&ctrl.to_le_bytes())?;
             let ack_fd = 12i32;
             packet.write_all(&ack_fd.to_le_bytes())?;
             inherited.insert(ack_fd, Some(Arc::new(acknowledge)));
+            write_field(&mut packet, snapshot.cwd.as_os_str().as_encoded_bytes())?;
             snapshot
                 .state
                 .write(&mut packet, !group)
                 .map_err(|e| io::Error::other(e.message))?;
-            packet.rewind()?;
-            inherited.insert(11, Some(Arc::new(packet)));
+            let (input, mut state_writer) = platform::pipe()?;
+            inherited.insert(11, Some(Arc::new(input)));
             let process = platform::spawn(
                 exe.as_os_str(),
                 &[OsStr::new("--zeta-worker"), OsStr::new("11")],
-                &cwd,
+                &platform::system_directory()?,
                 &inherited,
                 &env,
                 platform::Launch::Group,
             )?;
             drop(inherited);
+            state_writer.write_all(&packet)?;
+            drop(state_writer);
             // The child has finished restoring the baseline and owns its
             // control pipe. EOF here sends dispatch to the ordinary launcher.
             let mut ack = [0];
@@ -181,7 +179,6 @@ impl Shell<'_> {
                 base,
                 fds: descriptors,
                 ready: Mutex::new(rx),
-                warmed: Mutex::new(None),
                 pipe: Mutex::new(Some((output, writer))),
             },
             spawn,
@@ -198,11 +195,6 @@ impl Shell<'_> {
         self.standby = pool;
         if self.standby.is_empty() {
             self.prepare_substitution(fds);
-        }
-        // Charge initial restoration to prompt startup. A broken or unresponsive
-        // launcher must not prevent the interactive shell from reaching ZLE.
-        if let Some(s) = self.standby.front() {
-            s.warm(true);
         }
     }
 
@@ -225,60 +217,52 @@ impl Shell<'_> {
         // compatible ready one. A widget may have changed functions or cwd.
         let mut pool = std::mem::take(&mut self.standby);
         pool.retain(|s| s.matches_fds(fds) && s.base.compatible(self));
-        let preferred = pool.iter().position(|s| s.warm(false)).unwrap_or(0);
-        let selected = pool.remove(preferred);
-        self.standby = pool;
-        let request = selected.and_then(|standby| {
-            let job = standby.job(self, code, fds)?;
-            let pipe = standby.pipe.lock().unwrap().take()?;
-            Some((pipe, (standby, job)))
-        });
-        let extra: Vec<_> = fds
-            .iter()
-            .filter_map(|(&fd, f)| (fd > 2).then_some((fd, f.as_ref()?.clone())))
-            .collect();
-        let ((reader, writer), request) = match request {
-            Some(((reader, writer), (standby, job))) => {
-                if let Some(worker) = standby.warmed.lock().unwrap().take()
-                    && let Some(child) = worker.start_editor(&job, &extra, None)
-                {
-                    self.substitution_child(child);
-                    return Ok(reader);
+        let mut selected = None;
+        pool.retain(|standby| {
+            if selected.is_some() {
+                return true;
+            }
+            match standby.ready.lock().unwrap().try_recv() {
+                Ok(worker) => {
+                    selected = Some((standby.clone(), worker));
+                    false
                 }
-                ((reader, writer), Some((standby, job)))
+                Err(mpsc::TryRecvError::Empty) => true,
+                Err(mpsc::TryRecvError::Disconnected) => false,
             }
-            None => {
-                let (reader, writer) = platform::pipe()?;
-                ((reader, Arc::new(writer)), None)
+        });
+        self.standby = pool;
+        if let Some((standby, worker)) = selected
+            && let Some(job) = standby.job(self, code, fds)
+            && let Some((reader, _writer)) = standby.pipe.lock().unwrap().take()
+        {
+            let extra: Vec<_> = fds
+                .iter()
+                .filter_map(|(&fd, f)| (fd > 2).then_some((fd, f.as_ref()?.clone())))
+                .collect();
+            if let Some(child) = worker.start_editor(&job, &extra) {
+                self.substitution_child(child);
+                return Ok(reader);
             }
-        };
+        }
+        let (reader, writer) = platform::pipe()?;
         let group = self.options.contains("monitor");
         let slot = Arc::new(LaunchingSubstitution::new());
         let mut launch = WorkerLaunch::capture(self, !group)?;
         launch.env.launch_slot = Some(slot.clone());
         let mut inherited = fds.clone();
-        inherited.insert(1, Some(writer));
+        inherited.insert(1, Some(Arc::new(writer)));
         substitution_stdin(
             &mut inherited,
             group,
             substitution_terminal(fds, &self.environment),
         )?;
         let code = code.to_owned();
-        let target = slot.clone();
         thread::Builder::new()
             .name("zeta-substitution".into())
             .spawn(move || {
                 let err = inherited.get(&2).cloned().flatten();
-                let result = match request.and_then(|(standby, job)| {
-                    standby.ready.lock().unwrap().recv().ok()?.start_editor(
-                        &job,
-                        &extra,
-                        Some(&target),
-                    )
-                }) {
-                    Some(child) => Ok(child),
-                    None => launch.spawn(&code, inherited, platform::Launch::Group, None),
-                };
+                let result = launch.spawn(&code, inherited, platform::Launch::Group, None);
                 match result {
                     Ok(_) => {}
                     Err(fault) => {
@@ -295,19 +279,6 @@ impl Shell<'_> {
 }
 
 impl Standby {
-    fn warm(&self, prompt: bool) -> bool {
-        let mut warmed = self.warmed.lock().unwrap();
-        if warmed.is_none() {
-            let rx = self.ready.lock().unwrap();
-            *warmed = if prompt {
-                rx.recv_timeout(Duration::from_millis(100)).ok()
-            } else {
-                rx.try_recv().ok()
-            };
-        }
-        warmed.is_some()
-    }
-
     fn matches_fds(&self, fds: &Descriptors) -> bool {
         let stdio = fds
             .iter()
@@ -325,12 +296,7 @@ impl Standby {
 }
 
 impl Worker {
-    fn start_editor(
-        mut self,
-        job: &[u8],
-        extra: &[(i32, Arc<File>)],
-        target: Option<&LaunchingSubstitution>,
-    ) -> Option<platform::Child> {
+    fn start_editor(mut self, job: &[u8], extra: &[(i32, Arc<File>)]) -> Option<platform::Child> {
         key_span!("worker", b"dispatch standby");
         let mut packet;
         let job = if extra.is_empty() {
@@ -347,10 +313,6 @@ impl Worker {
         };
         if !send_job(&self.process, &mut self.control, job) {
             return None;
-        }
-        // run_job reads through EOF. Publish before closing the control writer.
-        if let Some(target) = target {
-            let _ = target.set(self.process.clone());
         }
         Some(self.process)
     }
@@ -418,9 +380,7 @@ pub(super) fn run_job(
         sh.aliases = aliases;
         sh.global_aliases = global;
     }
-    if !history.is_empty() {
-        sh.history.restore_entries(history)?;
-    }
+    sh.history.apply_delta(history)?;
     sh.positional.clear();
     while !positional.is_empty() {
         sh.positional.push(read_field(&mut positional)?.into());
@@ -451,67 +411,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editor_dispatches_ready_and_in_flight_workers_with_live_handler_fds() {
-        for ready in [false, true] {
-            let tmp = tempfile::tempdir().unwrap();
-            let mut session =
-                Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
-            let sh = &mut session.shell;
-            sh.worker = Some("simulated".into());
-            sh.owns_process = true;
-            let (tx, rx) = mpsc::channel();
-            let rx = Mutex::new(rx);
-            let (started, start) = mpsc::channel();
-            let (done, completed) = mpsc::channel();
-            sh.environment.worker_probe = Some(Arc::new(move |args, fds, _, _| {
-                assert_eq!(args[1], "11", "unexpected cold launch");
-                assert!(!fds.contains_key(&17), "idle worker owns a handler");
-                started.send(()).unwrap();
-                rx.lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap();
-                let fds = fds.clone();
-                let done = done.clone();
-                thread::spawn(move || {
-                    done.send(execute_worker_with(11, fds, false)).unwrap();
-                });
-                Ok(platform::Child::test_process())
-            }));
-            let handler = Arc::new(tempfile::tempfile().unwrap());
-            let fds = Descriptors::from([(17, Some(handler.clone()))]);
-            sh.fd_handlers.insert(17, (b"handler".to_vec(), false));
-            sh.prepare_substitution(&fds);
-            start.recv_timeout(Duration::from_secs(3)).unwrap();
-            if ready {
-                tx.send(()).unwrap();
-                assert!(sh.standby[0].warm(true));
-            }
-            let mut output = sh
-                .editor_substitution(b"print -u17 handed; print restored", &fds)
-                .unwrap();
-            if !ready {
-                assert_eq!(sh.launching_substitutions.len(), 1);
-                // The launcher is held behind tx. An unrelated kill must return
-                // while it is held, and cannot consume or cancel the pending launch.
-                assert!(sh.signal_editor_substitution(123, 0).is_none());
-                tx.send(()).unwrap();
-            } else {
-                assert!(sh.launching_substitutions.is_empty());
-            }
-            let status = completed
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .unwrap();
-            assert_eq!(status, 0);
-            let mut bytes = Vec::new();
-            output.read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"restored\n");
-            bytes.clear();
-            (&*handler).rewind().unwrap();
-            (&*handler).read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"handed\n");
-        }
+    fn ready_worker_runs_in_job_cwd_with_live_handler_fds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.worker = Some("simulated".into());
+        sh.owns_process = true;
+        let (done, completed) = mpsc::channel();
+        sh.environment.worker_probe = Some(Arc::new(move |args, cwd, fds, _, _| {
+            assert_eq!(args[1], "11", "unexpected cold launch");
+            assert!(!fds.contains_key(&17), "idle worker owns a handler");
+            assert_eq!(cwd, platform::system_directory().unwrap());
+            // An empty control pipe waits for bytes. A disk snapshot is readable.
+            assert!(platform::read_event(fds[&11].as_ref().unwrap(), Duration::ZERO)?.is_none());
+            let fds = fds.clone();
+            let done = done.clone();
+            thread::spawn(move || {
+                done.send(execute_worker_with(11, fds, false)).unwrap();
+            });
+            Ok(platform::Child::test_process())
+        }));
+        let handler = Arc::new(tempfile::tempfile().unwrap());
+        let fds = Descriptors::from([(17, Some(handler.clone()))]);
+        sh.fd_handlers.insert(17, (b"handler".to_vec(), false));
+        std::fs::write(tmp.path().join("in-job-dir"), []).unwrap();
+        let (standby, launch) = sh.plan_standby(&fds).unwrap();
+        launch().unwrap();
+        sh.standby.push_back(Arc::new(standby));
+        let mut output = sh
+            .editor_substitution(
+                b"[[ -f in-job-dir ]] && print -u17 handed; print restored",
+                &fds,
+            )
+            .unwrap();
+        assert!(sh.launching_substitutions.is_empty());
+        let status = completed
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 0);
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"restored\n");
+        bytes.clear();
+        (&*handler).rewind().unwrap();
+        (&*handler).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"handed\n");
     }
     #[test]
     fn dead_workers_and_closed_control_pipes_decline_dispatch() {
@@ -595,6 +541,7 @@ mod tests {
         parent
             .evaluate(b"to_remove=x; value=old; f() { :; }", "test", &fds)
             .unwrap();
+        parent.history.inject(&vec![b'x'; 16_384]);
         let mut child = parent.subshell(false);
         let base = Baseline::capture(parent);
         parent
@@ -612,6 +559,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        assert!(job.len() < 4096, "unchanged history was serialized");
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&(job.len() as u32).to_le_bytes()).unwrap();
         file.write_all(&job).unwrap();

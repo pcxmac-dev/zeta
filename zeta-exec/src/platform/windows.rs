@@ -124,36 +124,17 @@ impl Drop for ChangeHandle {
         }
     }
 }
-struct DirectoryIdentity {
-    path: PathBuf,
-    volume: u32,
-    index: u64,
-}
-impl DirectoryIdentity {
-    fn read(path: &Path) -> Option<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::*;
-        let file = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-            .ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return None;
-        }
-        Some(Self {
-            path: path.into(),
-            volume: info.dwVolumeSerialNumber,
-            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        })
-    }
-}
 pub(crate) struct DirectoryWatch {
     entries: ChangeHandle,
-    parents: Vec<ChangeHandle>,
-    check_identity: bool,
-    identity: DirectoryIdentity,
+    path: PathBuf,
+    volume: PathBuf,
+}
+
+fn local_notification_volume(drive_type: u32, filesystem: &[u16]) -> bool {
+    drive_type == 3
+        && ["NTFS", "ReFS"]
+            .iter()
+            .any(|name| filesystem.iter().copied().eq(name.encode_utf16()))
 }
 impl ChangeHandle {
     fn new(path: &Path, filter: u32) -> Option<Self> {
@@ -169,50 +150,79 @@ impl ChangeHandle {
     }
 }
 impl DirectoryWatch {
-    pub(crate) fn new(path: &Path) -> Option<Arc<Self>> {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::*;
-        let root = path.ancestors().last()?;
-        if !matches!(root.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
-            || unsafe { GetDriveTypeW(wide(root.as_os_str()).ok()?.as_ptr()) } != 3
+    fn root_volume(path: &Path) -> Option<PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+        // Even a delete-shared notification on bin prevents renaming its parent.
+        // Resolve SUBST drives as well. Watch the actual volume by GUID so a
+        // remapped drive letter cannot pin a directory or certify the wrong root.
+        if path.parent().is_some()
+            || !path.is_absolute()
+            || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
         {
             return None;
         }
-        let mut parents = Vec::new();
-        let mut check_identity = false;
-        for dir in path.ancestors().skip(1) {
-            if let Some(watch) = ChangeHandle::new(dir, FILE_NOTIFY_CHANGE_DIR_NAME) {
-                parents.push(watch);
-            } else {
-                check_identity = true;
-            }
-            if dir.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return None;
-            }
-        }
-        if path.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let resolved = path.canonicalize().ok()?;
+        if resolved.parent().is_some() {
             return None;
         }
-        let identity = DirectoryIdentity::read(path)?;
+        let root = wide(resolved.as_os_str()).ok()?;
+        let mut volume = [0u16; 64];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root.as_ptr(),
+                volume.as_mut_ptr(),
+                volume.len() as u32,
+            )
+        } == 0
+        {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(
+            &volume[..volume.iter().position(|&v| v == 0)?],
+        )))
+    }
+    pub(crate) fn listing(path: &Path) -> Option<(Arc<Self>, std::fs::ReadDir)> {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let volume = Self::root_volume(path)?;
+        let root = wide(volume.as_os_str()).ok()?;
+        let mut name = [0u16; 64];
+        if unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        } == 0
+            || !local_notification_volume(
+                unsafe { GetDriveTypeW(root.as_ptr()) },
+                &name[..name.iter().position(|&v| v == 0)?],
+            )
+        {
+            return None;
+        }
         let entries = ChangeHandle::new(
-            path,
+            &volume,
             FILE_NOTIFY_CHANGE_FILE_NAME
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_ATTRIBUTES,
         )?;
-        Some(Arc::new(Self {
-            entries,
-            parents,
-            check_identity,
-            identity,
-        }))
+        let listing = volume.read_dir().ok()?;
+        Some((
+            Arc::new(Self {
+                entries,
+                path: path.into(),
+                volume,
+            }),
+            listing,
+        ))
     }
     pub(crate) fn changed(&self) -> bool {
-        self.entries.changed()
-            || (self.check_identity || self.parents.iter().any(ChangeHandle::changed))
-                && DirectoryIdentity::read(&self.identity.path).is_none_or(|i| {
-                    i.volume != self.identity.volume || i.index != self.identity.index
-                })
+        self.entries.changed() || Self::root_volume(&self.path).as_ref() != Some(&self.volume)
     }
 }
 
@@ -223,13 +233,7 @@ pub(super) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Op
 pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBuf> {
     let mut paths = vec![path.clone()];
     if path.extension().is_none() {
-        for ext in environment
-            .get("PATHEXT")
-            .and_then(OsStr::to_str)
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .filter(|s| !s.is_empty())
-        {
+        for ext in environment.path_extensions() {
             let mut name = path.clone().into_os_string();
             if !ext.starts_with('.') {
                 name.push(".");
@@ -302,10 +306,7 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
             return false;
         };
         if !env
-            .get("PATHEXT")
-            .and_then(OsStr::to_str)
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
+            .path_extensions()
             .any(|ext| extension.eq_ignore_ascii_case(ext.trim_start_matches('.')))
         {
             return false;
@@ -541,19 +542,23 @@ fn batch_arg(s: &str, force_quotes: bool) -> io::Result<String> {
     Ok(out)
 }
 
+pub(crate) fn system_directory() -> io::Result<PathBuf> {
+    let mut system = vec![0u16; 32768];
+    // SAFETY: GetSystemDirectoryW writes at most system.len() UTF-16 units.
+    let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+    if len == 0 || len >= system.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&system[..len])))
+}
+
 fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
     let batch = path
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
     if batch {
-        let mut system = vec![0u16; 32768];
-        // SAFETY: GetSystemDirectoryW writes at most system.len() UTF-16 units.
-        let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
-        if len == 0 || len >= system.len() {
-            return Err(io::Error::last_os_error());
-        }
-        let cmd = PathBuf::from(OsString::from_wide(&system[..len])).join("cmd.exe");
+        let cmd = system_directory()?.join("cmd.exe");
         let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
@@ -1195,5 +1200,21 @@ pub(crate) fn read_event(
         } else {
             std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
         }
+    }
+}
+
+#[test]
+fn only_fixed_ntfs_and_refs_volumes_support_cached_misses() {
+    for (drive, fs, expected) in [
+        (3, "NTFS", true),
+        (3, "ReFS", true),
+        (3, "FAT32", false),
+        (3, "FUSE", false),
+        (4, "NTFS", false),
+    ] {
+        assert_eq!(
+            local_notification_volume(drive, &fs.encode_utf16().collect::<Vec<_>>()),
+            expected
+        );
     }
 }
