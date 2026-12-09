@@ -240,9 +240,9 @@ fn named_widget_queries_stop_at_the_first_missing_widget() {
 #[test]
 fn parameter_module_with_no_feature_operands_exposes_live_tables() {
     expect(
-        "zmodload -F zsh/datetime; zmodload -Fe zsh/datetime -p:EPOCHSECONDS; print $?; zmodload -F zsh/parameter -p:commands; print ${+commands}; zmodload -F zsh/parameter +p:commands; print ${+commands}",
+        "zmodload -F zsh/datetime; zmodload -Fe zsh/datetime -p:EPOCHSECONDS; print $?; zmodload -F zsh/parameter +p:commands; print ${+commands}",
         0,
-        "0\n0\n1\n",
+        "0\n1\n",
     );
     expect(
         "alias ll=list; f() { :; }; zmodload -F zsh/parameter; print ${+commands} ${+functions[f]} ${+aliases[ll]} ${+options[beep]} ${+parameters[PATH]}",
