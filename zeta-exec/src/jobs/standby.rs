@@ -3,8 +3,8 @@
 use super::*;
 use std::{fs::File, sync::mpsc};
 
-struct Worker<P> {
-    process: P,
+struct Worker {
+    process: platform::Child,
     control: File,
 }
 
@@ -24,8 +24,8 @@ impl Baseline {
         }
     }
 
-    pub(super) fn job(&self, sh: &Shell<'_>, source: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        if self.cwd != sh.cwd
+    fn compatible(&self, sh: &Shell<'_>) -> bool {
+        !(self.cwd != sh.cwd
             || !self.environment.same_values(&sh.environment)
             || self.group != sh.options.contains("monitor")
             || !self.state.functions.same(&sh.functions)
@@ -34,11 +34,14 @@ impl Baseline {
             || self.state.named_dirs != sh.named_dirs
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.ignore_interrupt != sh.traps.get("INT").is_some_and(Vec::is_empty)
-            || self.state.ignore_quit != sh.traps.get("QUIT").is_some_and(Vec::is_empty)
-        {
+            || self.state.ignore_quit != sh.traps.get("QUIT").is_some_and(Vec::is_empty))
+    }
+
+    pub(super) fn job(&self, sh: &Shell<'_>, source: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        if !self.compatible(sh) {
             return Ok(None);
         }
-        let mut job = vec![];
+        let mut job = vec![0; 4]; // Transferred descriptor count, filled at dispatch.
         for n in [sh.last_pid, sh.last as u32, sh.subshell_level + 1] {
             job.extend(n.to_le_bytes());
         }
@@ -65,36 +68,28 @@ impl Baseline {
         }
         write_field(&mut job, &positional)?;
         let mut reset = vec![];
-        for name in self
-            .state
-            .variables
-            .iter()
-            .filter(|(name, value)| sh.variables.differs(name, value))
-            .map(|(name, _)| name)
-        {
-            write_field(&mut reset, name.as_bytes())?;
-        }
+        self.state.variables.changes(&sh.variables, |name, _| {
+            write_field(&mut reset, name.as_bytes())
+        })?;
         write_field(&mut job, &reset)?;
         let mut prelude = vec![];
-        for (name, p) in sh
-            .variables
-            .iter()
-            .filter(|(n, p)| self.state.variables.differs(n, p))
-        {
+        sh.variables.changes(&self.state.variables, |name, p| {
             if params::identifier(name) {
                 prelude.extend(p.declaration(name, false, "typeset", None));
                 prelude.push(b'\n');
             }
-        }
+            Ok(())
+        })?;
         write_field(&mut job, &prelude)?;
         job.extend(source);
         Ok(Some(job))
     }
 }
-pub(crate) struct Standby<P = platform::Child> {
+pub(crate) struct Standby {
     base: Arc<Baseline>,
     fds: BTreeMap<i32, std::sync::Weak<File>>,
-    ready: Mutex<mpsc::Receiver<Worker<P>>>,
+    ready: Mutex<mpsc::Receiver<Worker>>,
+    warmed: Mutex<Option<Worker>>,
     pipe: Mutex<Option<(File, Arc<File>)>>,
 }
 
@@ -108,7 +103,7 @@ impl Shell<'_> {
             .spawn(launch)
             .is_ok()
         {
-            self.standby = Some(Arc::new(standby));
+            self.standby.push_back(Arc::new(standby));
         }
     }
 
@@ -116,20 +111,19 @@ impl Shell<'_> {
         &self,
         fds: &Descriptors,
     ) -> Option<(Standby, impl FnOnce() -> io::Result<()> + Send + use<>)> {
-        if self.standby.is_some() || !self.owns_process || self.subshell_level != 0 {
+        if self.standby.len() >= 2 || !self.owns_process || self.subshell_level != 0 {
             return None;
         }
         let exe = self.worker.clone()?;
         // Never keep an unrelated pipe or a redirected file open in an idle child.
         use std::io::IsTerminal;
         let mut inherited = fds.clone();
-        // A handler's read end may be closed by the next widget. Holding it
-        // in an idle child would change pipe lifetime. Dispatch still compares
-        // the actual descriptors in effect at the substitution.
-        inherited.retain(|fd, _| *fd <= 2 || !self.fd_handlers.contains_key(fd));
+        // Transfer additional descriptors at dispatch. Idle children never
+        // extend the lifetime of a handler pipe or a redirected file.
+        inherited.retain(|fd, _| *fd <= 2);
         if inherited
             .iter()
-            .any(|(&fd, f)| fd != 1 && f.as_ref().is_some_and(|f| fd > 2 || !f.is_terminal()))
+            .any(|(&fd, f)| fd != 1 && f.as_ref().is_some_and(|f| !f.is_terminal()))
         {
             return None;
         }
@@ -187,6 +181,7 @@ impl Shell<'_> {
                 base,
                 fds: descriptors,
                 ready: Mutex::new(rx),
+                warmed: Mutex::new(None),
                 pipe: Mutex::new(Some((output, writer))),
             },
             spawn,
@@ -194,65 +189,58 @@ impl Shell<'_> {
     }
 }
 
-/// Keep the real process handle available to kill even when the widget reads
-/// its PID before the launcher has published it. Subshells can share the slot.
-pub(crate) enum LaunchState {
-    Starting(mpsc::Receiver<platform::Child>),
-    Running(platform::Child),
-    Failed,
-}
-pub(crate) type LaunchingSubstitution = Mutex<LaunchState>;
-
-impl LaunchState {
-    fn child(&mut self, wait: bool) -> Option<&platform::Child> {
-        if let Self::Starting(rx) = self {
-            let result = if wait {
-                rx.recv().ok()
-            } else {
-                match rx.try_recv() {
-                    Ok(child) => Some(child),
-                    Err(mpsc::TryRecvError::Empty) => return None,
-                    Err(mpsc::TryRecvError::Disconnected) => None,
-                }
-            };
-            *self = result.map_or(Self::Failed, Self::Running);
-        }
-        match self {
-            Self::Running(child) => Some(child),
-            _ => None,
-        }
-    }
-}
+pub(crate) type LaunchingSubstitution = std::sync::OnceLock<platform::Child>;
 
 impl Shell<'_> {
-    pub(super) fn signal_editor_substitution(&self, pid: u32, sig: i32) -> Option<io::Result<()>> {
-        for slot in &self.launching_substitutions {
-            let mut slot = slot.lock().unwrap();
-            if let Some(child) = slot.child(true)
-                && child.pid() == pid
-            {
-                return Some(child.signal(sig));
-            }
+    pub(crate) fn warm_prompt_substitution(&mut self, fds: &Descriptors) {
+        let mut pool = std::mem::take(&mut self.standby);
+        pool.retain(|s| s.base.compatible(self) && s.matches_fds(fds));
+        self.standby = pool;
+        if self.standby.is_empty() {
+            self.prepare_substitution(fds);
         }
-        None
+        // Charge initial restoration to prompt startup. A broken or unresponsive
+        // launcher must not prevent the interactive shell from reaching ZLE.
+        if let Some(s) = self.standby.front() {
+            s.warm(true);
+        }
     }
+
+    pub(super) fn signal_editor_substitution(&self, pid: u32, sig: i32) -> Option<io::Result<()>> {
+        self.launching_substitutions
+            .iter()
+            .filter_map(|s| s.get())
+            .find(|c| c.pid() == pid)
+            .map(|c| c.signal(sig))
+    }
+
     pub(super) fn editor_substitution(&mut self, code: &[u8], fds: &Descriptors) -> Result<File> {
         self.launching_substitutions.retain(|slot| {
-            let mut slot = slot.lock().unwrap();
-            match slot.child(false) {
-                Some(child) => matches!(child.event(false), Ok(None)),
-                None => matches!(*slot, LaunchState::Starting(_)),
-            }
+            slot.get().map_or_else(
+                || Arc::strong_count(slot) > 1,
+                |child| matches!(child.event(false), Ok(None)),
+            )
         });
-        let request = self.standby.take().and_then(|standby| {
+        // Do not let an incompatible or dead older snapshot displace a
+        // compatible ready one. A widget may have changed functions or cwd.
+        let mut pool = std::mem::take(&mut self.standby);
+        pool.retain(|s| s.matches_fds(fds) && s.base.compatible(self));
+        let preferred = pool.iter().position(|s| s.warm(false)).unwrap_or(0);
+        let selected = pool.remove(preferred);
+        self.standby = pool;
+        let request = selected.and_then(|standby| {
             let job = standby.job(self, code, fds)?;
             let pipe = standby.pipe.lock().unwrap().take()?;
             Some((pipe, (standby, job)))
         });
+        let extra: Vec<_> = fds
+            .iter()
+            .filter_map(|(&fd, f)| (fd > 2).then_some((fd, f.as_ref()?.clone())))
+            .collect();
         let ((reader, writer), request) = match request {
             Some(((reader, writer), (standby, job))) => {
-                if let Ok(worker) = standby.ready.lock().unwrap().try_recv()
-                    && let Some(child) = worker.start(&job)
+                if let Some(worker) = standby.warmed.lock().unwrap().take()
+                    && let Some(child) = worker.start_editor(&job, &extra, None)
                 {
                     self.substitution_child(child);
                     return Ok(reader);
@@ -265,7 +253,9 @@ impl Shell<'_> {
             }
         };
         let group = self.options.contains("monitor");
-        let launch = WorkerLaunch::capture(self, !group)?;
+        let slot = Arc::new(LaunchingSubstitution::new());
+        let mut launch = WorkerLaunch::capture(self, !group)?;
+        launch.env.launch_slot = Some(slot.clone());
         let mut inherited = fds.clone();
         inherited.insert(1, Some(writer));
         substitution_stdin(
@@ -274,19 +264,23 @@ impl Shell<'_> {
             substitution_terminal(fds, &self.environment),
         )?;
         let code = code.to_owned();
-        let (tx, rx) = mpsc::channel();
+        let target = slot.clone();
         thread::Builder::new()
             .name("zeta-substitution".into())
             .spawn(move || {
                 let err = inherited.get(&2).cloned().flatten();
-                let result = match request.and_then(|(standby, job)| standby.dispatch(&job)) {
+                let result = match request.and_then(|(standby, job)| {
+                    standby.ready.lock().unwrap().recv().ok()?.start_editor(
+                        &job,
+                        &extra,
+                        Some(&target),
+                    )
+                }) {
                     Some(child) => Ok(child),
                     None => launch.spawn(&code, inherited, platform::Launch::Group, None),
                 };
                 match result {
-                    Ok(child) => {
-                        let _ = tx.send(child);
-                    }
+                    Ok(_) => {}
                     Err(fault) => {
                         if let Some(err) = err {
                             let _ =
@@ -295,45 +289,72 @@ impl Shell<'_> {
                     }
                 }
             })?;
-        self.launching_substitutions
-            .push(Arc::new(Mutex::new(LaunchState::Starting(rx))));
+        self.launching_substitutions.push(slot);
         Ok(reader)
     }
 }
 
-impl<P: JobBackend> Standby<P> {
-    fn job(&self, sh: &Shell<'_>, code: &[u8], fds: &Descriptors) -> Option<Vec<u8>> {
-        let mut current = fds
+impl Standby {
+    fn warm(&self, prompt: bool) -> bool {
+        let mut warmed = self.warmed.lock().unwrap();
+        if warmed.is_none() {
+            let rx = self.ready.lock().unwrap();
+            *warmed = if prompt {
+                rx.recv_timeout(Duration::from_millis(100)).ok()
+            } else {
+                rx.try_recv().ok()
+            };
+        }
+        warmed.is_some()
+    }
+
+    fn matches_fds(&self, fds: &Descriptors) -> bool {
+        let stdio = fds
             .iter()
-            .filter_map(|(&fd, file)| (fd != 1).then_some((fd, file.as_ref()?)));
-        if !current
-            .by_ref()
-            .map(|(fd, _)| fd)
-            .eq(self.fds.keys().copied())
-            || self
-                .fds
-                .iter()
-                .any(|(fd, old)| old.as_ptr() != Arc::as_ptr(fds[fd].as_ref().unwrap()))
-        {
+            .filter_map(|(&fd, f)| ((0..=2).contains(&fd) && fd != 1).then_some((fd, f.as_ref()?)));
+        stdio
+            .map(|(fd, file)| (fd, Arc::as_ptr(file)))
+            .eq(self.fds.iter().map(|(&fd, f)| (fd, f.as_ptr())))
+    }
+    fn job(&self, sh: &Shell<'_>, code: &[u8], fds: &Descriptors) -> Option<Vec<u8>> {
+        if !self.matches_fds(fds) {
             return None;
         }
         self.base.job(sh, code).ok()?
     }
-
-    fn dispatch(&self, job: &[u8]) -> Option<P> {
-        // Only the launcher waits. If preparation fails, dropping its sender
-        // wakes this request to launch its own captured state.
-        self.ready.lock().unwrap().recv().ok()?.start(job)
-    }
 }
 
-impl<P: JobBackend> Worker<P> {
-    fn start(mut self, job: &[u8]) -> Option<P> {
+impl Worker {
+    fn start_editor(
+        mut self,
+        job: &[u8],
+        extra: &[(i32, Arc<File>)],
+        target: Option<&LaunchingSubstitution>,
+    ) -> Option<platform::Child> {
         key_span!("worker", b"dispatch standby");
-        send_job(&self.process, &mut self.control, job).then_some(self.process)
+        let mut packet;
+        let job = if extra.is_empty() {
+            job
+        } else {
+            packet = Vec::with_capacity(job.len() + extra.len() * 12);
+            packet.extend(u32::try_from(extra.len()).ok()?.to_le_bytes());
+            for (fd, file) in extra {
+                packet.extend(fd.to_le_bytes());
+                packet.extend((self.process.copy_fd(file).ok()? as u64).to_le_bytes());
+            }
+            packet.extend(&job[4..]);
+            &packet
+        };
+        if !send_job(&self.process, &mut self.control, job) {
+            return None;
+        }
+        // run_job reads through EOF. Publish before closing the control writer.
+        if let Some(target) = target {
+            let _ = target.set(self.process.clone());
+        }
+        Some(self.process)
     }
 }
-
 fn send_job(child: &dyn JobBackend, control: &mut impl Write, job: &[u8]) -> bool {
     // An incomplete frame must never evaluate a prefix of the source on EOF.
     let Ok(length) = u32::try_from(job.len()) else {
@@ -347,7 +368,7 @@ fn send_job(child: &dyn JobBackend, control: &mut impl Write, job: &[u8]) -> boo
 
 pub(super) fn run_job(
     sh: &mut Shell<'_>,
-    fds: Descriptors,
+    mut fds: Descriptors,
     control: &File,
     shell_pid: u32,
 ) -> io::Result<i32> {
@@ -361,6 +382,18 @@ pub(super) fn run_job(
     let mut bytes = read_field(&mut frame)?;
     if !frame.is_empty() {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    let count = read_number(&mut bytes)?;
+    for _ in 0..count {
+        let fd = read_number(&mut bytes)? as i32;
+        let mut handle = [0; 8];
+        bytes.read_exact(&mut handle)?;
+        fds.insert(
+            fd,
+            Some(Arc::new(platform::receive_fd(
+                u64::from_le_bytes(handle) as usize
+            )?)),
+        );
     }
     let last_pid = read_number(&mut bytes)?;
     let last = read_number(&mut bytes)? as i32;
@@ -418,6 +451,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_dispatches_ready_and_in_flight_workers_with_live_handler_fds() {
+        for ready in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut session =
+                Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+            let sh = &mut session.shell;
+            sh.worker = Some("simulated".into());
+            sh.owns_process = true;
+            let (tx, rx) = mpsc::channel();
+            let rx = Mutex::new(rx);
+            let (started, start) = mpsc::channel();
+            let (done, completed) = mpsc::channel();
+            sh.environment.worker_probe = Some(Arc::new(move |args, fds, _, _| {
+                assert_eq!(args[1], "11", "unexpected cold launch");
+                assert!(!fds.contains_key(&17), "idle worker owns a handler");
+                started.send(()).unwrap();
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                let fds = fds.clone();
+                let done = done.clone();
+                thread::spawn(move || {
+                    done.send(execute_worker_with(11, fds, false)).unwrap();
+                });
+                Ok(platform::Child::test_process())
+            }));
+            let handler = Arc::new(tempfile::tempfile().unwrap());
+            let fds = Descriptors::from([(17, Some(handler.clone()))]);
+            sh.fd_handlers.insert(17, (b"handler".to_vec(), false));
+            sh.prepare_substitution(&fds);
+            start.recv_timeout(Duration::from_secs(3)).unwrap();
+            if ready {
+                tx.send(()).unwrap();
+                assert!(sh.standby[0].warm(true));
+            }
+            let mut output = sh
+                .editor_substitution(b"print -u17 handed; print restored", &fds)
+                .unwrap();
+            if !ready {
+                assert_eq!(sh.launching_substitutions.len(), 1);
+                // The launcher is held behind tx. An unrelated kill must return
+                // while it is held, and cannot consume or cancel the pending launch.
+                assert!(sh.signal_editor_substitution(123, 0).is_none());
+                tx.send(()).unwrap();
+            } else {
+                assert!(sh.launching_substitutions.is_empty());
+            }
+            let status = completed
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(status, 0);
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"restored\n");
+            bytes.clear();
+            (&*handler).rewind().unwrap();
+            (&*handler).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"handed\n");
+        }
+    }
+    #[test]
     fn dead_workers_and_closed_control_pipes_decline_dispatch() {
         struct Stub(Option<JobState>);
         impl JobBackend for Stub {
@@ -431,9 +527,6 @@ mod tests {
                 unreachable!()
             }
         }
-        let dir = tempfile::tempdir().unwrap();
-        let fds = Descriptors::new();
-        let session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         for (status, broken) in [
             (None, true),
             (Some(JobState::Done(1)), false),
@@ -441,26 +534,9 @@ mod tests {
         ] {
             let (reader, writer) = platform::pipe().unwrap();
             let mut reader = (!broken).then_some(reader);
-            let (tx, rx) = mpsc::channel();
-            let worker = Worker {
-                process: Stub(status),
-                control: writer,
-            };
-            let launched = thread::spawn(move || {
-                // Dispatch arrives before the child acknowledges restoration.
-                thread::sleep(Duration::from_millis(5));
-                let _ = tx.send(worker);
-            });
-            let standby = Standby {
-                base: Arc::new(Baseline::capture(&session.shell)),
-                fds: Default::default(),
-                ready: Mutex::new(rx),
-                pipe: Mutex::new(None),
-            };
-            let job = standby.job(&session.shell, b"echo ready", &fds).unwrap();
-            let accepted = standby.dispatch(&job).is_some();
-            launched.join().unwrap();
-            drop(standby);
+            let mut writer = writer;
+            let accepted = send_job(&Stub(status), &mut writer, b"echo ready");
+            drop(writer);
             assert_eq!(accepted, status.is_none() && !broken);
             if let Some(reader) = &mut reader {
                 let mut bytes = Vec::new();

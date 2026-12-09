@@ -415,7 +415,7 @@ impl Shell<'_> {
             if has('r') || has('w') || has('t') {
                 return Err(Fault::error("missing pty command name"));
             }
-            for (name, p) in &self.ptys {
+            for (name, p) in self.ptys.iter() {
                 let mut p = p.lock().unwrap();
                 let mut out = platform::file(fds, 1)?;
                 if has('L') {

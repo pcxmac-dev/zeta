@@ -204,17 +204,28 @@ struct Definition {
 }
 
 /// Runtime maps shared by subshells and an idle worker's immutable snapshot.
-#[derive(Clone, Default, PartialEq)]
-struct SharedMap<K, V>(Arc<BTreeMap<K, V>>);
+type SharedMap<K, V> = Shared<BTreeMap<K, V>>;
 
-impl<K, V> std::ops::Deref for SharedMap<K, V> {
-    type Target = BTreeMap<K, V>;
-    fn deref(&self) -> &Self::Target {
+#[derive(Clone, PartialEq)]
+struct Shared<T>(Arc<T>);
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+impl<T> Shared<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
         &self.0
     }
 }
-impl<K: Clone, V: Clone> std::ops::DerefMut for SharedMap<K, V> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
         Arc::make_mut(&mut self.0)
     }
 }
@@ -227,14 +238,14 @@ struct Runtime {
     source_trace_fd: Option<Arc<std::fs::File>>,
     prompt_context: Vec<&'static str>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
-    ptys: BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>,
+    ptys: Shared<BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>>,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
     inherited_jobs: bool,
-    fd_handlers: BTreeMap<i32, (Vec<u8>, bool)>,
+    fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     host: Option<signals::Host>,
-    traps: BTreeMap<String, Vec<u8>>,
+    traps: Shared<BTreeMap<String, Vec<u8>>>,
     in_trap: bool,
     replaced: bool,
     owns_process: bool,
@@ -248,24 +259,24 @@ struct Runtime {
     last_pid: u32,
     worker: Option<PathBuf>,
     #[cfg(windows)]
-    standby: Option<Arc<jobs::Standby>>,
+    standby: std::collections::VecDeque<Arc<jobs::Standby>>,
     #[cfg(windows)]
     launching_substitutions: Vec<Arc<jobs::LaunchingSubstitution>>,
     job_warning_delay: u8,
     modules: modules::Modules,
     persistent_relays: Arc<redirect::PersistentRelays>,
-    permanent_fds: BTreeMap<i32, (u64, Option<Arc<std::fs::File>>)>,
+    permanent_fds: SharedMap<i32, (u64, Option<Arc<std::fs::File>>)>,
     fd_revision: u64,
-    styles: Vec<zutil::Style>,
+    styles: Shared<Vec<zutil::Style>>,
     keymaps: zle::Keymaps,
-    widgets: BTreeMap<String, Vec<u8>>,
-    completion_widgets: BTreeMap<String, (String, Vec<u8>)>,
-    editor: Option<Box<zle::Editor>>,
+    widgets: Shared<BTreeMap<String, Vec<u8>>>,
+    completion_widgets: Shared<BTreeMap<String, (String, Vec<u8>)>>,
+    editor: Option<Shared<zle::Editor>>,
     buffer_stack: Vec<(Vec<u8>, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
     functions: functions::Functions,
-    callstack: Vec<CallFrame>,
+    callstack: Shared<Vec<CallFrame>>,
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
     global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     active_aliases: HashSet<Vec<u8>>,
@@ -278,7 +289,7 @@ struct Runtime {
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
     variables: params::Variables,
-    scopes: Vec<HashMap<String, Saved>>,
+    scopes: Vec<Shared<HashMap<String, Saved>>>,
     positional: Vec<Vec<u8>>,
     argzero: Vec<u8>,
     invocation_name: Vec<u8>,
@@ -290,7 +301,7 @@ struct Runtime {
     seconds_offset: i64,
     math_depth: usize,
     math_calls: usize,
-    math_functions: BTreeMap<String, functions::MathFunction>,
+    math_functions: Shared<BTreeMap<String, functions::MathFunction>>,
     math_fds: Descriptors,
     last_math: arithmetic::Number,
     expand_depth: usize,
@@ -728,18 +739,18 @@ fn runtime_from_environment(
         last_pid: 0,
         worker: None,
         #[cfg(windows)]
-        standby: None,
+        standby: Default::default(),
         #[cfg(windows)]
         launching_substitutions: Vec::new(),
         job_warning_delay: 0,
         modules: Default::default(),
         persistent_relays: Default::default(),
-        permanent_fds: BTreeMap::new(),
+        permanent_fds: Default::default(),
         fd_revision: 0,
-        styles: vec![],
+        styles: Default::default(),
         keymaps: zle::Keymaps::default(),
-        widgets: BTreeMap::new(),
-        completion_widgets: BTreeMap::new(),
+        widgets: Default::default(),
+        completion_widgets: Default::default(),
         editor: None,
         buffer_stack: vec![],
         history: history::History::default(),
@@ -748,7 +759,7 @@ fn runtime_from_environment(
         cwd,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
         functions: Default::default(),
-        callstack: vec![],
+        callstack: Default::default(),
         aliases: Default::default(),
         global_aliases: Default::default(),
         active_aliases: HashSet::new(),
@@ -810,7 +821,7 @@ impl<'a> Shell<'a> {
         child.widget_refresh = None;
         #[cfg(windows)]
         {
-            child.standby = None;
+            child.standby.clear();
         }
         child.subshell_level += 1;
         child.defer_exit = false;
@@ -1113,7 +1124,7 @@ impl<'a> Shell<'a> {
         self.persistent_relays.reap_closed()
     }
     fn update_descriptors(&mut self, revision: u64, effective: &mut Descriptors) {
-        for (&fd, (change, file)) in &self.permanent_fds {
+        for (&fd, (change, file)) in self.permanent_fds.iter() {
             if *change > revision {
                 effective.insert(fd, file.clone());
             }
@@ -1983,7 +1994,7 @@ impl<'a> Shell<'a> {
         if self.options.contains("functionargzero") {
             self.argzero = name.unwrap_or(b"(anon)").into();
         }
-        self.scopes.push(HashMap::new());
+        self.scopes.push(Default::default());
         let opts = self.options;
         let parent_trace = self.local_trace;
         self.local_trace = trace.local || (name.is_none() && parent_trace);
@@ -2073,7 +2084,7 @@ impl<'a> Shell<'a> {
         } else {
             self.options.remove("xtrace");
         }
-        let scope = self.scopes.pop().unwrap();
+        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
         self.restore(scope);
         self.positional = argv;
         self.argzero = zero;

@@ -1947,7 +1947,7 @@ mod substitution_routes {
             assert_eq!(platform::file(fds, 0).unwrap().read(&mut [0]).unwrap(), 0);
             let fd = args[1].to_str().unwrap().parse().unwrap();
             assert_eq!(execute_worker_with(fd, fds.clone(), false).unwrap(), 0);
-            io::Error::other("simulated worker launch")
+            Err(io::Error::other("simulated worker launch"))
         }));
         if editor {
             #[cfg(windows)]
@@ -1998,7 +1998,7 @@ mod substitution_routes {
             assert_eq!(platform::file(&fds, 0).unwrap().read(&mut [0]).unwrap(), 0);
             let fd = args[1].to_str().unwrap().parse().unwrap();
             assert_eq!(execute_worker_with(fd, fds, false).unwrap(), 0);
-            io::Error::other("simulated standby launch")
+            Err(io::Error::other("simulated standby launch"))
         }));
         let (_standby, launch) = sh.plan_standby(&Descriptors::new()).unwrap();
         assert_eq!(

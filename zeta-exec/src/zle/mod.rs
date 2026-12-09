@@ -294,7 +294,7 @@ impl Shell<'_> {
                         ),
                         _ => return Err(Fault::error("zle -FL expects at most one descriptor")),
                     };
-                    for (fd, (handler, widget)) in &self.fd_handlers {
+                    for (fd, (handler, widget)) in self.fd_handlers.iter() {
                         if selected.is_some_and(|n| n != *fd) {
                             continue;
                         }
@@ -650,7 +650,7 @@ fn perform<T: Terminal>(
         shell.notify_jobs(fds);
     }
     #[cfg(windows)]
-    if shell.standby.is_none() {
+    if shell.standby.len() < 2 {
         if let Some(ready) = t.preparation_probe() {
             // The overlap trial queues the first real key immediately before
             // preparing. Its normal decoder and both paints still run.
@@ -670,8 +670,10 @@ fn perform<T: Terminal>(
         }
         shell.prepare_substitution(fds);
     }
+    shell.editor.as_mut().unwrap().terminal_pending = t.pending_input();
+    shell.editor.as_mut().unwrap().queued = decoder.queued();
     let mut dispatched = false;
-    for (fd, (func, widget)) in shell.fd_handlers.clone() {
+    for (&fd, (func, widget)) in shell.fd_handlers.clone().iter() {
         if !shell.fd_handlers.contains_key(&fd) {
             continue;
         }
@@ -690,10 +692,10 @@ fn perform<T: Terminal>(
         dispatched = true;
         let result = shell.with_refresh(
             |sh| {
-                if widget {
-                    sh.invoke(&String::from_utf8_lossy(&func), &args, fds)
+                if *widget {
+                    sh.invoke(&String::from_utf8_lossy(func), &args, fds)
                 } else {
-                    sh.call_function(&func, &args, fds)
+                    sh.call_function(func, &args, fds)
                 }
             },
             t,
@@ -798,7 +800,9 @@ fn perform<T: Terminal>(
             return Ok(true);
         }
     };
-    let e = shell.editor.as_mut().unwrap();
+    let e = shell.editor.as_deref_mut().unwrap();
+    e.terminal_pending = t.pending_input();
+    e.queued = decoder.queued();
     e.keys = keys;
     e.message.clear();
     if w != e.last && e.menu.as_ref().is_some_and(|menu| !menu.selecting()) {
@@ -1080,7 +1084,7 @@ impl Interactive {
                 editor.line.cursor = at.min(editor.line.text.len());
             }
             editor.line.event = number;
-            self.shell.editor = Some(Box::new(editor));
+            self.shell.editor = Some(crate::Shared::new(editor));
             let run = (|| {
                 term.enter()?;
                 let size = term.size()?;
@@ -1092,7 +1096,12 @@ impl Interactive {
                 };
                 self.shell
                     .editor_hook("zle-line-init", &self.fds, term, &mut paint);
+                #[cfg(windows)]
+                self.shell.warm_prompt_substitution(&self.fds);
                 loop {
+                    let editor = self.shell.editor.as_mut().unwrap();
+                    editor.terminal_pending = term.pending_input();
+                    editor.queued = decoder.queued();
                     self.shell
                         .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
@@ -1123,12 +1132,8 @@ impl Interactive {
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
                 display.finish(term)
             })();
-            #[cfg(windows)]
-            {
-                self.shell.standby = None;
-            }
             let restore = term.restore();
-            let e = *self.shell.editor.take().unwrap();
+            let e = std::sync::Arc::unwrap_or_clone(self.shell.editor.take().unwrap().0);
             memory = e.memory;
             self.shell.buffer_stack.append(&mut memory.stack);
             run.and(restore)?;

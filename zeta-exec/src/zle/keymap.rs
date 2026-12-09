@@ -21,9 +21,9 @@ pub(super) type Map = BTreeMap<Vec<u8>, Binding>;
 
 #[derive(Clone)]
 pub(crate) struct Keymaps {
-    names: BTreeMap<String, usize>,
-    primary: BTreeMap<usize, String>,
-    maps: BTreeMap<usize, Arc<Map>>,
+    names: crate::Shared<BTreeMap<String, usize>>,
+    primary: crate::Shared<BTreeMap<usize, String>>,
+    maps: crate::Shared<BTreeMap<usize, Arc<Map>>>,
 }
 impl Default for Keymaps {
     fn default() -> Self {
@@ -37,9 +37,9 @@ impl Keymaps {
     }
     fn defaults() -> Self {
         let mut km = Self {
-            names: BTreeMap::new(),
-            primary: BTreeMap::new(),
-            maps: BTreeMap::new(),
+            names: Default::default(),
+            primary: Default::default(),
+            maps: Default::default(),
         };
         for (i, name) in [
             "emacs", "viins", "vicmd", "viopp", "visual", ".safe", "isearch", "command",
@@ -256,7 +256,8 @@ impl Keymaps {
         self.primary.retain(|k, _| self.maps.contains_key(k));
     }
     pub fn vi(&mut self) {
-        self.names.insert("main".into(), self.names["viins"]);
+        let viins = self.names["viins"];
+        self.names.insert("main".into(), viins);
     }
     pub(super) fn get(&self, name: &str) -> Option<&Map> {
         self.maps.get(self.names.get(name)?).map(Arc::as_ref)

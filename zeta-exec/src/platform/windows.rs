@@ -95,6 +95,131 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     ))
 }
 
+pub(crate) fn receive_fd(raw: usize) -> io::Result<File> {
+    use windows_sys::Win32::Foundation::DUPLICATE_CLOSE_SOURCE;
+    let mut dest = ptr::null_mut();
+    let process = unsafe { GetCurrentProcess() };
+    if unsafe {
+        DuplicateHandle(
+            process,
+            raw as HANDLE,
+            process,
+            &mut dest,
+            0,
+            0,
+            DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(dest) }))
+}
+
+struct ChangeHandle(usize);
+impl Drop for ChangeHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0 as HANDLE);
+        }
+    }
+}
+struct DirectoryIdentity {
+    path: PathBuf,
+    volume: u32,
+    index: u64,
+}
+impl DirectoryIdentity {
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        Some(Self {
+            path: path.into(),
+            volume: info.dwVolumeSerialNumber,
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
+    }
+}
+pub(crate) struct DirectoryWatch {
+    entries: ChangeHandle,
+    parents: Vec<ChangeHandle>,
+    check_identity: bool,
+    identity: DirectoryIdentity,
+}
+impl ChangeHandle {
+    fn new(path: &Path, filter: u32) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::FindFirstChangeNotificationW;
+        let name = wide(path.as_os_str()).ok()?;
+        let handle = unsafe { FindFirstChangeNotificationW(name.as_ptr(), 0, filter) };
+        (handle != INVALID_HANDLE_VALUE).then(|| Self(handle as usize))
+    }
+    fn changed(&self) -> bool {
+        unsafe {
+            WaitForSingleObject(self.0 as HANDLE, 0) != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        }
+    }
+}
+impl DirectoryWatch {
+    pub(crate) fn new(path: &Path) -> Option<Arc<Self>> {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let root = path.ancestors().last()?;
+        if !matches!(root.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+            || unsafe { GetDriveTypeW(wide(root.as_os_str()).ok()?.as_ptr()) } != 3
+        {
+            return None;
+        }
+        let mut parents = Vec::new();
+        let mut check_identity = false;
+        for dir in path.ancestors().skip(1) {
+            if let Some(watch) = ChangeHandle::new(dir, FILE_NOTIFY_CHANGE_DIR_NAME) {
+                parents.push(watch);
+            } else {
+                check_identity = true;
+            }
+            if dir.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
+        if path.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        let identity = DirectoryIdentity::read(path)?;
+        let entries = ChangeHandle::new(
+            path,
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES,
+        )?;
+        Some(Arc::new(Self {
+            entries,
+            parents,
+            check_identity,
+            identity,
+        }))
+    }
+    pub(crate) fn changed(&self) -> bool {
+        self.entries.changed()
+            || (self.check_identity || self.parents.iter().any(ChangeHandle::changed))
+                && DirectoryIdentity::read(&self.identity.path).is_none_or(|i| {
+                    i.volume != self.identity.volume || i.index != self.identity.index
+                })
+    }
+}
+
+pub(super) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Option<PathBuf> {
+    find_in_directory(dir, name, env, bare_command(name, env))
+}
+
 pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBuf> {
     let mut paths = vec![path.clone()];
     if path.extension().is_none() {
@@ -192,7 +317,8 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
 // Long interactive PATHs include network and redirected directories. Query
 // independent ranges concurrently, retaining PATH and PATHEXT precedence.
 type LookupReply = std::sync::mpsc::Sender<Option<(usize, PathBuf)>>;
-type LookupRequest = (Arc<OsStr>, LookupReply);
+type Exclude = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+type LookupRequest = (Arc<OsStr>, Exclude, LookupReply);
 
 #[derive(Clone)]
 pub(crate) struct PathLookup(Arc<Vec<std::sync::mpsc::Sender<LookupRequest>>>);
@@ -217,9 +343,12 @@ impl PathLookup {
             std::thread::Builder::new()
                 .name("zeta-path".into())
                 .spawn(move || {
-                    for (name, reply) in rx {
+                    for (name, exclude, reply) in rx {
                         let bare = bare_command(&name, &env);
                         let found = dirs.iter().find_map(|(rank, dir)| {
+                            if exclude(*rank) {
+                                return None;
+                            }
                             find_in_directory(dir, &name, &env, bare).map(|path| (*rank, path))
                         });
                         let _ = reply.send(found);
@@ -231,12 +360,12 @@ impl PathLookup {
         Some(Self(Arc::new(senders)))
     }
 
-    pub(crate) fn find(&self, name: &OsStr) -> io::Result<Option<PathBuf>> {
+    pub(crate) fn find(&self, name: &OsStr, exclude: Exclude) -> io::Result<Option<PathBuf>> {
         let name = Arc::<OsStr>::from(name);
         let (reply, results) = std::sync::mpsc::channel();
         for worker in self.0.iter() {
             worker
-                .send((name.clone(), reply.clone()))
+                .send((name.clone(), exclude.clone(), reply.clone()))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
         }
         drop(reply);
@@ -265,11 +394,11 @@ fn indexed_lookup_probes_live_files_in_path_then_suffix_order() {
     env.set("PATHEXT", OsStr::new(".CMD;.EXE"));
     let lookup = PathLookup::new(&dirs, &env).unwrap();
     let name = OsStr::new("lookup");
-    assert!(lookup.find(name).unwrap().is_none());
+    assert!(lookup.find(name, Arc::new(|_| false)).unwrap().is_none());
     for (rank, suffix) in [(8, "CMD"), (1, "EXE"), (1, "CMD")] {
         let path = dirs[rank].join(format!("lookup.{suffix}"));
         std::fs::write(&path, []).unwrap();
-        assert_eq!(lookup.find(name).unwrap(), Some(path));
+        assert_eq!(lookup.find(name, Arc::new(|_| false)).unwrap(), Some(path));
     }
 }
 #[cfg(test)]
@@ -596,30 +725,81 @@ pub(super) fn spawn(
         }
         let thread = OwnedHandle::from_raw_handle(process.hThread);
         let handle = OwnedHandle::from_raw_handle(process.hProcess);
-        if let Some(group) = &job
-            && (AssignProcessToJobObject(group.as_raw_handle(), handle.as_raw_handle()) == 0
-                || ResumeThread(thread.as_raw_handle()) == u32::MAX)
-        {
-            let error = io::Error::last_os_error();
-            TerminateProcess(handle.as_raw_handle(), 1);
-            return Err(error);
-        }
-        Ok(Child {
-            handle,
-            job,
+        let child = Child {
+            handle: Arc::new(handle),
+            job: job.map(Arc::new),
             pid: process.dwProcessId,
             wait_for_pty_job: pty.is_some(),
-        })
+        };
+        if let Some(group) = &child.job {
+            let result = check_group_launch(group, &child, &thread, environment);
+            if let Err(error) = result {
+                TerminateProcess(child.handle.as_raw_handle(), 1);
+                return Err(error);
+            }
+        }
+        Ok(child)
     }
 }
 
+fn check_group_launch(
+    group: &OwnedHandle,
+    child: &Child,
+    thread: &OwnedHandle,
+    env: &Environment,
+) -> io::Result<()> {
+    if unsafe { AssignProcessToJobObject(group.as_raw_handle(), child.handle.as_raw_handle()) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // Publish the signal target before the producer can print its PID.
+    if let Some(slot) = &env.launch_slot {
+        let _ = slot.set(child.clone());
+    }
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
 pub(crate) struct Child {
-    handle: OwnedHandle,
-    job: Option<OwnedHandle>,
+    handle: Arc<OwnedHandle>,
+    job: Option<Arc<OwnedHandle>>,
     pid: u32,
     wait_for_pty_job: bool,
 }
 impl Child {
+    #[cfg(test)]
+    pub(crate) fn test_process() -> Self {
+        let handle = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) }
+            .try_clone_to_owned()
+            .unwrap();
+        Self {
+            handle: Arc::new(handle),
+            job: None,
+            pid: std::process::id(),
+            wait_for_pty_job: false,
+        }
+    }
+    pub(crate) fn copy_fd(&self, file: &File) -> io::Result<usize> {
+        let mut dest = ptr::null_mut();
+        if unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                file.as_raw_handle(),
+                self.handle.as_raw_handle(),
+                &mut dest,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(dest as usize)
+    }
     pub(crate) fn wait(self) -> io::Result<i32> {
         match self.event(true)? {
             Some(JobState::Done(code)) => Ok(code),

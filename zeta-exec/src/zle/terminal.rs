@@ -19,6 +19,10 @@ pub trait Terminal {
     fn preparation_probe(&mut self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Buffered terminal bytes and a non-consuming query for newly arrived input.
+    fn pending_input(&self) -> (usize, fn() -> usize) {
+        (0, || 0)
+    }
     fn enter(&mut self) -> io::Result<()>;
     fn restore(&mut self) -> io::Result<()>;
     fn size(&self) -> io::Result<(usize, usize)>;
@@ -36,6 +40,13 @@ mod windows;
 pub use windows::{Console, performance_nanos};
 
 impl Terminal for Console {
+    fn pending_input(&self) -> (usize, fn() -> usize) {
+        #[cfg(windows)]
+        let buffered = self.buffered_bytes();
+        #[cfg(unix)]
+        let buffered = 0;
+        (buffered, Self::available_bytes)
+    }
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
         Some(self)
     }

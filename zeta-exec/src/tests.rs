@@ -4143,3 +4143,20 @@ fn multiline_eval_keeps_command_and_nested_function_line_numbers() {
     source.push_str("print $LINENO\nf() {\n  print $LINENO\n}\nf\nprint $LINENO");
     expect(&source, 0, "121\n1\n126\n");
 }
+
+#[test]
+fn subshell_shares_widget_bindings_and_detaches_on_redefinition() {
+    let mut session =
+        Interactive::with_io(std::env::current_dir().unwrap(), Descriptors::new(), false).unwrap();
+    let parent = &mut session.shell;
+    parent
+        .widgets
+        .insert("example".into(), b"original".to_vec());
+    let mut child = parent.subshell(false);
+    assert!(std::ptr::eq(
+        &parent.widgets["example"],
+        &child.widgets["example"]
+    ));
+    child.widgets.insert("example".into(), b"child".to_vec());
+    assert_eq!(parent.widgets["example"], b"original");
+}

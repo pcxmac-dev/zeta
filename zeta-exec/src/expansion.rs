@@ -1427,7 +1427,7 @@ impl Shell<'_> {
                 );
             }
         }
-        self.scopes.push(scope);
+        self.scopes.push(Shared::new(scope));
         self.eval_context.push("cmdsubst".into());
         let outer_line = self.line;
         let status =
@@ -1439,7 +1439,7 @@ impl Shell<'_> {
         } else {
             None
         };
-        let scope = self.scopes.pop().unwrap();
+        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
         self.restore(scope);
         self.substitution_status = Some(status?);
         match self.jump {

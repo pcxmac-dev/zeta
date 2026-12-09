@@ -43,7 +43,7 @@ pub(crate) use unix::{
     fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{PathLookup, pty_stdio};
+pub(crate) use windows::{PathLookup, pty_stdio, receive_fd};
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
@@ -288,7 +288,7 @@ impl FileOpen {
 
 #[cfg(test)]
 type WorkerProbe =
-    dyn Fn(&[&OsStr], &Descriptors, &Environment, Launch<'_>) -> io::Error + Send + Sync;
+    dyn Fn(&[&OsStr], &Descriptors, &Environment, Launch<'_>) -> io::Result<Child> + Send + Sync;
 
 // Subshells and upstream pipeline stages inherit a snapshot. Writes are local
 // to that shell until it passes the environment block to an external child.
@@ -298,6 +298,8 @@ pub(crate) struct Environment {
     pub(crate) substitution_tty: Option<bool>,
     #[cfg(test)]
     pub(crate) worker_probe: Option<Arc<WorkerProbe>>,
+    #[cfg(windows)]
+    pub(crate) launch_slot: Option<Arc<std::sync::OnceLock<Child>>>,
     pub clear_for_exec: bool,
     pub use_default_path: bool,
     pub preferred_command: Option<PathBuf>,
@@ -333,6 +335,8 @@ impl Environment {
             worker_probe: None,
             #[cfg(test)]
             substitution_tty: None,
+            #[cfg(windows)]
+            launch_slot: None,
             clear_for_exec: false,
             use_default_path: false,
             preferred_command: None,
@@ -576,7 +580,7 @@ pub(crate) fn spawn(
 ) -> io::Result<Child> {
     #[cfg(test)]
     if let Some(probe) = &environment.worker_probe {
-        return Err(probe(args, fds, environment, launch));
+        return probe(args, fds, environment, launch);
     }
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -718,6 +722,37 @@ fn bare_commands_require_a_search_path() {
     assert!(paths(name, cwd, &env).contains(&bin.join(filename)));
     env.set("PATH", OsStr::new("."));
     assert!(paths(name, cwd, &env).contains(&cwd.join(filename)));
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static PATH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+pub(crate) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Option<PathBuf> {
+    #[cfg(test)]
+    PATH_PROBES.set(PATH_PROBES.get() + 1);
+    #[cfg(windows)]
+    {
+        windows::probe_directory(dir, name, env)
+    }
+    #[cfg(unix)]
+    {
+        let path = dir.join(name);
+        (path.is_file() && executable(&path, env)).then_some(path)
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use os::DirectoryWatch;
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) struct DirectoryWatch;
+#[cfg(not(any(windows, target_os = "linux")))]
+impl DirectoryWatch {
+    pub(crate) fn new(_: &Path) -> Option<Arc<Self>> {
+        None
+    }
+    pub(crate) fn changed(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) fn hash_executable(name: &OsStr, env: &Environment) -> Option<PathBuf> {

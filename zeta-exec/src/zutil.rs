@@ -35,7 +35,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<Option<Vec<Vec<u8>>>> {
         let mut found = None;
-        for s in &self.styles {
+        for s in self.styles.iter() {
             if s.name == name
                 && self
                     .compile_pattern(s.context.as_bytes())?
@@ -77,7 +77,7 @@ impl Shell<'_> {
                 return Err(Fault::error("parameter required"));
             };
             let mut values = vec![];
-            for s in &self.styles {
+            for s in self.styles.iter() {
                 match filter {
                     [] => values.push(s.context.as_bytes().to_vec()),
                     [ctx] if ctx == s.context.as_bytes() => values.push(s.name.as_bytes().to_vec()),
@@ -97,7 +97,7 @@ impl Shell<'_> {
         if mode == "-L" || args.is_empty() && mode.is_empty() {
             let mut previous = "";
             let mut out = platform::file(fds, 1)?;
-            for s in &self.styles {
+            for s in self.styles.iter() {
                 if args.first().is_some_and(|c| c != s.context.as_bytes())
                     || args.get(1).is_some_and(|n| n != s.name.as_bytes())
                 {

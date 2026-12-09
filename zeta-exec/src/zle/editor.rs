@@ -104,6 +104,8 @@ pub(crate) struct Editor {
     pub(super) last: String,
     pub(super) widget: String,
     pub(super) keys: Vec<u8>,
+    pub(super) terminal_pending: (usize, fn() -> usize),
+    pub(super) queued: usize,
     pub(super) pushed_keys: Vec<Vec<u8>>,
     pub(super) prebuffer: String,
     pub(super) numeric: Option<i32>,
@@ -189,6 +191,8 @@ impl Editor {
             widget: String::new(),
             keys: vec![],
             prebuffer: prebuffer.into(),
+            terminal_pending: (0, || 0),
+            queued: 0,
             pushed_keys: vec![],
             numeric: None,
             result: Outcome::Editing,
@@ -317,7 +321,10 @@ impl Editor {
         let l = &self.line;
         let s: String = match name {
             "POSTDISPLAY" => self.postdisplay.clone(),
-            "PENDING" | "KEYS_QUEUED_COUNT" => "0".into(),
+            "PENDING" => (self.terminal_pending.0 + (self.terminal_pending.1)()).to_string(),
+            "KEYS_QUEUED_COUNT" => {
+                (self.queued + self.pushed_keys.iter().map(Vec::len).sum::<usize>()).to_string()
+            }
             "region_highlight" => {
                 return Some(Parameter {
                     data: Data::Array(self.regions.clone()),

@@ -1638,7 +1638,7 @@ impl Shell<'_> {
             group.explanation =
                 explanation.and_then(|(s, always)| (always || status == 0).then_some(s));
             let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-            let editor = self.editor.as_mut().unwrap();
+            let editor = self.editor.as_deref_mut().unwrap();
             let m = editor.matches.as_mut().unwrap();
             m.add(group);
             let n = m.words().count();

@@ -12,6 +12,7 @@ use tempfile::{tempdir, tempfile};
 struct Scripted {
     size: Option<(usize, usize)>,
     events: VecDeque<Input>,
+    on_paint: Option<Box<dyn Fn() + Send>>,
     output: Vec<u8>,
     transcript: Option<fs::File>,
     direct: bool,
@@ -26,6 +27,15 @@ impl Scripted {
     }
 }
 impl Terminal for Scripted {
+    fn pending_input(&self) -> (usize, fn() -> usize) {
+        (
+            self.events
+                .iter()
+                .take_while(|e| matches!(e, Input::Byte(_)))
+                .count(),
+            || 0,
+        )
+    }
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
         if self.direct { Some(self) } else { None }
     }
@@ -44,6 +54,9 @@ impl Terminal for Scripted {
         Ok(self.size.unwrap_or((40, 8)))
     }
     fn write(&mut self, b: &[u8]) -> io::Result<()> {
+        if let Some(check) = &self.on_paint {
+            check();
+        }
         if let Some(transcript) = &mut self.transcript {
             transcript.write_all(b)?;
         }
@@ -95,7 +108,7 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
         vi,
         s.shell.options.contains("overstrike"),
     );
-    s.shell.editor = Some(Box::new(e));
+    s.shell.editor = Some(crate::Shared::new(e));
     let mut decoder = Decoder::default();
     loop {
         perform(
@@ -493,7 +506,9 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
                 r#"unset ZSH_AUTOSUGGEST_USE_ASYNC; save_suggestion() { shown=$POSTDISPLAY }; zle -N save_suggestion; bindkey '^Xq' save_suggestion"#,
             );
             let mut t = Scripted::default();
-            t.keys(b"echo he\x18q");
+            t.keys(b"echo he");
+            t.events.push_back(Input::Timeout);
+            t.keys(b"\x18q");
             let _ = play(&mut s, &mut t, false);
             assert_eq!(
                 s.shell.get("shown").unwrap_or_default().scalar(),
@@ -505,7 +520,9 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
         if plugin == "zsh-syntax-highlighting" {
             let mut t = Scripted::default();
             eval(&mut s, "PS1='> '");
-            t.keys(b"print\x03\x04");
+            t.keys(b"print");
+            t.events.push_back(Input::Timeout);
+            t.keys(b"\x03\x04");
             s.edit(&mut t).unwrap();
             assert!(
                 t.output.windows(5).any(|s| s == b"\x1b[32m"),
@@ -1195,7 +1212,7 @@ fn queued_input_refills_standby_while_an_fd_handler_is_pending() {
     let mut term = Scripted::default();
     term.keys(b"x\r");
     assert_eq!(play(&mut session, &mut term, false).0, "x");
-    assert!(session.shell.standby.is_some());
+    assert!(!session.shell.standby.is_empty());
 }
 
 #[cfg(windows)]
@@ -1209,7 +1226,7 @@ fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
     let mut session = session();
     session.fds.clear();
     let sh = &mut session.shell;
-    sh.editor = Some(Box::new(Editor::new(
+    sh.editor = Some(crate::Shared::new(Editor::new(
         "",
         "",
         1,
@@ -1241,7 +1258,7 @@ fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
                 .write_all(b"fallback")
                 .unwrap();
         }
-        io::Error::other("simulated launch failure")
+        Err(io::Error::other("simulated launch failure"))
     }));
     sh.prepare_substitution(&session.fds);
     entered.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1250,4 +1267,49 @@ fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
     let mut output = Vec::new();
     pipe.read_to_end(&mut output).unwrap();
     assert_eq!(output, b"fallback");
+}
+
+#[test]
+fn widgets_observe_terminal_and_pushed_input_separately() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"sample() { counts+=("$PENDING,$KEYS_QUEUED_COUNT"); zle .self-insert; }; zle -N sample; bindkey x sample; bindkey -s q xx"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"qx\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "xxx");
+    assert_eq!(
+        s.shell.get("counts").unwrap().fields(),
+        [b"2,1".to_vec(), b"2,0".to_vec(), b"1,0".to_vec()]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn prompt_has_an_acknowledged_worker_and_keeps_it_across_commands() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut s = session();
+    s.fds.clear();
+    s.shell.worker = Some("simulated".into());
+    s.shell.owns_process = true;
+    let acknowledged = Arc::new(AtomicUsize::new(0));
+    let count = acknowledged.clone();
+    s.shell.environment.worker_probe = Some(Arc::new(move |args, fds, _, _| {
+        assert_eq!(args[1], "11");
+        std::thread::sleep(Duration::from_millis(8));
+        count.fetch_add(1, Ordering::SeqCst);
+        platform::file(fds, 12)?.write_all(&[1])?;
+        Ok(platform::Child::test_process())
+    }));
+    let count = acknowledged.clone();
+    let mut t = Scripted {
+        on_paint: Some(Box::new(move || assert!(count.load(Ordering::SeqCst) > 0))),
+        ..Default::default()
+    };
+    t.keys(b":\r:\r\x04");
+    s.edit(&mut t).unwrap();
+    assert!(t.entries >= 3);
+    assert_eq!(s.shell.standby.len(), 2);
+    assert!(acknowledged.load(Ordering::SeqCst) <= 2);
 }

@@ -12,6 +12,10 @@ type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 struct Directory {
     path: PathBuf,
     scanned: bool,
+    watch: Option<Arc<platform::DirectoryWatch>>,
+    // Candidates excluded by HASH_EXECUTABLES_ONLY or a dangling symlink can
+    // become executable through changes outside this directory.
+    uncertain: Arc<HashSet<Vec<u8>>>,
     relative: Option<PathBuf>,
     entries: Arc<Entries>,
     #[cfg(windows)]
@@ -34,14 +38,33 @@ impl Directory {
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_start_matches('.'))
             .collect::<Vec<_>>();
+        let mut uncertain = HashSet::new();
+        let mut watch = self
+            .relative
+            .is_none()
+            .then(|| platform::DirectoryWatch::new(&self.path))
+            .flatten();
+        #[cfg(windows)]
+        if extensions
+            .iter()
+            .any(|ext| ext.contains(['/', '\\', ':', '.']))
+        {
+            watch = None;
+        }
         let listing = self.path.read_dir();
         if let Ok(files) = listing {
-            for file in files.flatten() {
+            for file in files {
+                let Ok(file) = file else {
+                    watch = None;
+                    continue;
+                };
+
                 let path = file.path();
                 #[cfg(unix)]
                 if shell.options.contains("hashexecutablesonly")
                     && !(path.is_file() && platform::executable(&path, &shell.environment))
                 {
+                    uncertain.insert(file.file_name().as_encoded_bytes().into());
                     continue;
                 }
                 #[cfg(windows)]
@@ -53,6 +76,12 @@ impl Directory {
                         && file
                             .file_type()
                             .is_ok_and(|t| t.is_file() || t.is_symlink() && path.is_file());
+                    if rank.is_some() && !runnable {
+                        uncertain.insert(fold(file.file_name().as_encoded_bytes()));
+                        if let Some(stem) = path.file_stem() {
+                            uncertain.insert(fold(stem.as_encoded_bytes()));
+                        }
+                    }
                     if shell.options.contains("hashexecutablesonly") && !runnable {
                         continue;
                     }
@@ -71,7 +100,11 @@ impl Directory {
                     word::directory_bytes(&path),
                 );
             }
+        } else {
+            watch = None;
         }
+        self.watch = watch;
+        self.uncertain = Arc::new(uncertain);
         #[cfg(windows)]
         {
             for (_, (_, stem, path)) in stems {
@@ -81,6 +114,21 @@ impl Directory {
         }
         self.entries = Arc::new(entries);
     }
+    fn can_exclude(&self, key: &[u8]) -> bool {
+        // Windows accepts short names and normalizes some filename spellings.
+        #[cfg(windows)]
+        if !key
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+            || key.ends_with(b".")
+        {
+            return false;
+        }
+        self.lookup(key).is_none()
+            && !self.uncertain.contains(key)
+            && self.watch.as_ref().is_some_and(|w| !w.changed())
+    }
+
     fn lookup(&self, key: &[u8]) -> Option<&Vec<u8>> {
         #[cfg(windows)]
         {
@@ -106,14 +154,14 @@ struct Table {
     extensions: Option<OsString>,
     relative_to: Option<PathBuf>,
     executables_only: bool,
-    directories: Vec<Directory>,
+    directories: Shared<Vec<Directory>>,
     #[cfg(windows)]
     lookup: Option<platform::PathLookup>,
     // Indexing a directory and publishing it in the hash are separate operations.
     visible: usize,
     named: Arc<Entries>,
     found: Arc<Entries>,
-    removed: Arc<HashSet<Vec<u8>>>,
+    removed: Arc<BTreeMap<Vec<u8>, usize>>,
 }
 #[derive(Default)]
 pub(super) struct CommandTable(Mutex<Option<Table>>);
@@ -140,8 +188,6 @@ impl Table {
             let relative = path.is_relative().then(|| path.to_owned());
             if relative.is_some() {
                 table.relative_to = Some(sh.cwd.clone());
-                #[cfg(unix)]
-                continue;
             }
             if seen.insert(path.to_owned()) {
                 table.directories.push(Directory {
@@ -154,9 +200,11 @@ impl Table {
         table
     }
     fn index_visible(&mut self, sh: &Shell<'_>) {
-        for dir in &mut self.directories[..self.visible] {
-            if !dir.scanned {
-                dir.scan(sh);
+        for i in 0..self.visible {
+            if !self.directories[i].scanned
+                && !(cfg!(unix) && self.directories[i].relative.is_some())
+            {
+                self.directories[i].scan(sh);
             }
         }
     }
@@ -167,7 +215,9 @@ impl Table {
             .iter()
             .position(|d| Some(d.path.as_path()) == path.parent())
         {
-            if sh.options.contains("hashdirs") {
+            if sh.options.contains("hashdirs")
+                && !(cfg!(unix) && self.directories[i].relative.is_some())
+            {
                 self.visible = self.visible.max(i + 1);
             }
             if self.directories[i].relative.is_none() {
@@ -180,28 +230,51 @@ impl Table {
         #[cfg(windows)]
         if Path::new(name).file_name() == Some(name)
             && let Some(lookup) = &self.lookup
-            && let Ok(path) = lookup.find(name)
         {
-            return path;
+            let directories = self.directories.clone();
+            let key = fold(name.as_encoded_bytes());
+            if let Ok(result) =
+                lookup.find(name, Arc::new(move |i| directories[i].can_exclude(&key)))
+            {
+                return result;
+            }
+        }
+        if Path::new(name).file_name() == Some(name)
+            && self.directories.iter().any(|d| d.watch.is_some())
+        {
+            #[cfg(windows)]
+            let folded = fold(name.as_encoded_bytes());
+            #[cfg(windows)]
+            let key = folded.as_slice();
+            #[cfg(not(windows))]
+            let key = name.as_encoded_bytes();
+            return self.directories.iter().find_map(|dir| {
+                if dir.can_exclude(key) {
+                    return None;
+                }
+                platform::probe_directory(&dir.path, name, &sh.environment)
+            });
         }
         platform::find_executable(name, &sh.cwd, &sh.environment)
     }
     fn indexed(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let start = self.removed.get(key).copied().unwrap_or(0);
         #[cfg(windows)]
         let folded = fold(key);
         #[cfg(windows)]
         let key = folded.as_slice();
         self.directories[..self.visible]
             .iter()
+            .skip(start)
             .find_map(|d| d.lookup(key).cloned())
     }
     fn list(&self) -> Entries {
         let mut entries = Entries::new();
-        for dir in self.directories[..self.visible].iter().rev() {
+        for (i, dir) in self.directories[..self.visible].iter().enumerate().rev() {
             entries.extend(
                 dir.entries
                     .iter()
-                    .filter(|(k, _)| !self.removed.contains(*k))
+                    .filter(|(k, _)| self.removed.get(*k).is_none_or(|&start| i >= start))
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
         }
@@ -226,7 +299,7 @@ impl Shell<'_> {
         }
         let t = table.as_mut().unwrap();
         if t.relative_to.as_ref().is_some_and(|cwd| cwd != &self.cwd) {
-            for d in &mut t.directories {
+            for d in t.directories.iter_mut() {
                 if let Some(relative) = d.relative.take() {
                     *d = Directory {
                         path: self.cwd.join(&relative),
@@ -256,9 +329,11 @@ impl Shell<'_> {
                     .collect::<Vec<_>>();
                 table.lookup = platform::PathLookup::new(&dirs, &self.environment);
             }
-            for dir in &mut table.directories {
-                if !dir.scanned {
-                    dir.scan(self);
+            for i in 0..table.directories.len() {
+                if !table.directories[i].scanned
+                    && !(cfg!(unix) && table.directories[i].relative.is_some())
+                {
+                    table.directories[i].scan(self);
                 }
             }
         }
@@ -275,9 +350,6 @@ impl Shell<'_> {
     pub(super) fn command_parameter(&self, key: &[u8]) -> Option<Vec<u8>> {
         let mut guard = self.command_table();
         let t = guard.as_mut().unwrap();
-        if self.options.contains("hashlistall") && t.removed.contains(key) {
-            return None;
-        }
         if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
             return Some(p.clone());
         }
@@ -305,12 +377,27 @@ impl Shell<'_> {
         let mut guard = self.command_table();
         let t = guard.as_mut().unwrap();
         let key = name.as_encoded_bytes();
-        if let Some(value) = t
-            .named
-            .get(key)
-            .or_else(|| t.found.get(key).filter(|_| t.relative_to.is_none()))
-        {
+        if let Some(value) = t.named.get(key) {
             let path = self.cwd.join(word::native(value).ok()?);
+            if path.is_file() && platform::executable(&path, &self.environment) {
+                return Some(path);
+            }
+        } else if let Some(value) = t.found.get(key).cloned().or_else(|| t.indexed(key)) {
+            let path = self.cwd.join(word::native(&value).ok()?);
+            if t.relative_to.is_some() {
+                for dir in t
+                    .directories
+                    .iter()
+                    .take_while(|dir| Some(dir.path.as_path()) != path.parent())
+                {
+                    if dir.relative.is_some()
+                        && let Some(hit) =
+                            platform::probe_directory(&dir.path, name, &self.environment)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
             if path.is_file() && platform::executable(&path, &self.environment) {
                 return Some(path);
             }
@@ -383,7 +470,7 @@ impl Shell<'_> {
                     if remove {
                         Arc::make_mut(&mut table.named).remove(&k);
                         Arc::make_mut(&mut table.found).remove(&k);
-                        Arc::make_mut(&mut table.removed).insert(k);
+                        Arc::make_mut(&mut table.removed).insert(k, table.visible);
                     } else {
                         show(&k, &v)?;
                     }
@@ -394,6 +481,14 @@ impl Shell<'_> {
                     Arc::make_mut(&mut table.named).insert(key.to_vec(), value.clone());
                     Arc::make_mut(&mut table.removed).remove(key);
                     (key, value)
+                } else if let Some(value) = table
+                    .named
+                    .get(arg)
+                    .or_else(|| table.found.get(arg))
+                    .cloned()
+                    .or_else(|| table.indexed(arg))
+                {
+                    (arg.as_slice(), value)
                 } else if let Some(path) =
                     platform::hash_executable(word::native(arg)?, &self.environment)
                 {
@@ -431,6 +526,115 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn filled_hash_keeps_priority_until_the_selected_file_stops_working() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["early", "late", "relative"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let path = |d: &str| dir.path().join(d).join("sample.EXE");
+        tool(&path("late"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"path=(relative $PWD/early $PWD/late); hash -f",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        tool(&path("early"));
+        let resolve = || sh.find_command(OsStr::new("sample.EXE"), false);
+        assert_eq!(resolve(), Some(path("late")));
+        tool(&path("relative"));
+        assert_eq!(resolve(), Some(path("relative")));
+        fs::remove_file(path("relative")).unwrap();
+        fs::remove_file(path("late")).unwrap();
+        assert_eq!(resolve(), Some(path("early")));
+    }
+
+    #[test]
+    fn fill_after_unhash_publishes_only_previously_unchecked_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("later")).unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        tool(&dir.path().join("later/sample.EXE"));
+        for (option, expected) in [("setopt", "later/sample.EXE"), ("unsetopt", "sample.EXE")] {
+            let fds = Descriptors::new();
+            let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+            let sh = &mut session.shell;
+            sh.evaluate(
+                format!(
+                    "path=($PWD $PWD/later); {option} hashdirs; hash sample.EXE; unhash sample.EXE"
+                )
+                .as_bytes(),
+                "test",
+                &fds,
+            )
+            .unwrap();
+            let want = word::directory_bytes(&dir.path().join(expected));
+            assert_eq!(sh.command_parameter(b"sample.EXE"), Some(want.clone()));
+            assert_eq!(
+                sh.command_paths().get(b"sample.EXE".as_slice()),
+                Some(&want)
+            );
+        }
+    }
+
+    #[test]
+    fn hash_name_leaves_existing_nodes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        assert_eq!(
+            sh.evaluate(
+                b"path=($PWD); hash sample.EXE=absent; hash sample.EXE",
+                "test",
+                &fds
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(sh.command_parameter(b"sample.EXE").unwrap(), b"absent");
+        tool(&dir.path().join("other.EXE"));
+        sh.evaluate(b"hash -f", "test", &fds).unwrap();
+        fs::remove_file(dir.path().join("other.EXE")).unwrap();
+        assert_eq!(sh.evaluate(b"hash other.EXE", "test", &fds).unwrap(), 0);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn validated_misses_skip_probes_until_a_name_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD $PWD/missing); hash -f", "test", &fds)
+            .unwrap();
+        let check = |expected| {
+            let guard = sh.command_table();
+            let dirs = &guard.as_ref().unwrap().directories;
+            assert_eq!(dirs[0].can_exclude(b"new"), expected);
+            assert!(!dirs[1].can_exclude(b"new"));
+        };
+        check(true);
+        platform::PATH_PROBES.set(0);
+        assert!(sh.find_command(OsStr::new("new"), false).is_none());
+        assert_eq!(
+            platform::PATH_PROBES.get(),
+            1,
+            "only the missing directory needs a live probe"
+        );
+        let name = if cfg!(windows) { "new.EXE" } else { "new" };
+        tool(&dir.path().join(name));
+        assert_eq!(
+            sh.find_command(OsStr::new("new"), false),
+            Some(dir.path().join(name))
+        );
+        check(false);
     }
 
     #[test]

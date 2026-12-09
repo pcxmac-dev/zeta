@@ -19,6 +19,9 @@ pub(super) enum Key {
     Eof,
 }
 impl Decoder {
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
     pub fn push(&mut self, s: &[u8]) {
         for &b in s.iter().rev() {
             self.queue.push_front(b);

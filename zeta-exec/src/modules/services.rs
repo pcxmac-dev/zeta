@@ -331,10 +331,10 @@ impl Shell<'_> {
                 let mut map: BTreeMap<_, _> = zle::builtin_widgets()
                     .map(|n| (n.as_bytes().to_vec(), b"builtin".to_vec()))
                     .collect();
-                for (n, f) in &self.widgets {
+                for (n, f) in self.widgets.iter() {
                     map.insert(n.as_bytes().into(), [b"user:".as_slice(), f].concat());
                 }
-                for (n, (base, f)) in &self.completion_widgets {
+                for (n, (base, f)) in self.completion_widgets.iter() {
                     map.insert(
                         n.as_bytes().into(),
                         [b"completion:".as_slice(), base.as_bytes(), b":", f].concat(),

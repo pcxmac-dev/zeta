@@ -16,6 +16,14 @@ fn check(ret: libc::c_int) -> io::Result<()> {
     }
 }
 impl Console {
+    pub(super) fn available_bytes() -> usize {
+        let mut count: libc::c_int = 0;
+        if unsafe { libc::ioctl(0, libc::FIONREAD, &mut count) } < 0 {
+            return 0;
+        }
+        count.max(0) as usize
+    }
+
     pub(super) fn raw(&mut self) -> io::Result<()> {
         use std::io::IsTerminal;
         if !io::stderr().is_terminal() && self.output.is_none() {

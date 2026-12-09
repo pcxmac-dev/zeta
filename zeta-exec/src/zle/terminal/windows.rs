@@ -45,6 +45,31 @@ pub fn performance_nanos() -> u64 {
 }
 
 impl Console {
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.pending.len()
+    }
+    pub(super) fn available_bytes() -> usize {
+        let input = handle(STD_INPUT_HANDLE);
+        let mut count = 0;
+        if unsafe { GetNumberOfConsoleInputEvents(input, &mut count) } == 0 || count == 0 {
+            return 0;
+        }
+        let mut records = vec![INPUT_RECORD::default(); count as usize];
+        if unsafe { PeekConsoleInputW(input, records.as_mut_ptr(), count, &mut count) } == 0 {
+            return 0;
+        }
+        let mut length = 0;
+        let mut surrogate = None;
+        for event in &records[..count as usize] {
+            if event.EventType as u32 == KEY_EVENT {
+                decode_key(unsafe { event.Event.KeyEvent }, &mut surrogate, |bytes| {
+                    length += bytes.len()
+                });
+            }
+        }
+        length
+    }
+
     pub(super) fn record_write(&mut self) {
         if let Some((_, times)) = &mut self.stamps {
             times.push(performance_nanos());
@@ -191,47 +216,50 @@ impl Console {
             if event.EventType as u32 != KEY_EVENT {
                 continue;
             }
-            let key = unsafe { event.Event.KeyEvent };
-            let unit = unsafe { key.uChar.UnicodeChar };
-            if !text_event(key.bKeyDown != 0, key.wVirtualKeyCode, unit) {
-                continue;
-            }
-            if unit == 0 {
-                let bytes: &[u8] = match key.wVirtualKeyCode {
-                    0x25 => b"\x1b[D",
-                    0x26 => b"\x1b[A",
-                    0x27 => b"\x1b[C",
-                    0x28 => b"\x1b[B",
-                    0x24 => b"\x1b[H",
-                    0x23 => b"\x1b[F",
-                    0x2e => b"\x1b[3~",
-                    0x20 if key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)
-                        != 0 =>
-                    {
-                        b"\0"
-                    }
-                    _ => continue,
-                };
-                for _ in 0..key.wRepeatCount.max(1) {
-                    self.pending.extend(bytes);
-                }
-                continue;
-            }
-            if (0xd800..=0xdbff).contains(&unit) {
-                self.surrogate = Some(unit);
-                continue;
-            }
-            let units = self.surrogate.take().into_iter().chain(Some(unit));
-            for c in char::decode_utf16(units) {
-                let mut buf = [0; 4];
-                let bytes = c
-                    .unwrap_or(char::REPLACEMENT_CHARACTER)
-                    .encode_utf8(&mut buf)
-                    .as_bytes();
-                for _ in 0..key.wRepeatCount.max(1) {
-                    self.pending.extend(bytes);
-                }
-            }
+            decode_key(
+                unsafe { event.Event.KeyEvent },
+                &mut self.surrogate,
+                |bytes| self.pending.extend(bytes),
+            );
+        }
+    }
+}
+
+fn decode_key(key: KEY_EVENT_RECORD, surrogate: &mut Option<u16>, mut emit: impl FnMut(&[u8])) {
+    let unit = unsafe { key.uChar.UnicodeChar };
+    if !text_event(key.bKeyDown != 0, key.wVirtualKeyCode, unit) {
+        return;
+    }
+    if unit == 0 {
+        let bytes: &[u8] = match key.wVirtualKeyCode {
+            0x25 => b"\x1b[D",
+            0x26 => b"\x1b[A",
+            0x27 => b"\x1b[C",
+            0x28 => b"\x1b[B",
+            0x24 => b"\x1b[H",
+            0x23 => b"\x1b[F",
+            0x2e => b"\x1b[3~",
+            0x20 if key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0 => b"\0",
+            _ => return,
+        };
+        for _ in 0..key.wRepeatCount.max(1) {
+            emit(bytes);
+        }
+        return;
+    }
+    if (0xd800..=0xdbff).contains(&unit) {
+        *surrogate = Some(unit);
+        return;
+    }
+    let units = surrogate.take().into_iter().chain(Some(unit));
+    for c in char::decode_utf16(units) {
+        let mut buf = [0; 4];
+        let bytes = c
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+            .encode_utf8(&mut buf)
+            .as_bytes();
+        for _ in 0..key.wRepeatCount.max(1) {
+            emit(bytes);
         }
     }
 }

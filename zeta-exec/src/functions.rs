@@ -644,7 +644,7 @@ impl Shell<'_> {
             }
             let Some((name, bounds)) = args.split_first() else {
                 let mut out = platform::file(fds, 1)?;
-                for (name, f) in &self.math_functions {
+                for (name, f) in self.math_functions.iter() {
                     writeln!(
                         out,
                         "functions -M{} {name} {} {} {}",
