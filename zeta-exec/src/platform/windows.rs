@@ -916,7 +916,7 @@ impl SignalHandlers {
         self.set(sig, true)
     }
     pub(crate) fn unwatch(&mut self, sig: i32) {
-        if self.0 & (1 << sig) == 0 {
+        if !matches!(sig, 2 | 3) || self.0 & (1 << sig) == 0 {
             return;
         }
         self.0 &= !((1 << sig) | (1 << (16 + sig)));
@@ -949,6 +949,19 @@ impl SignalHandlers {
         }
         CONSOLE_SIGNALS.store(self.0, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+}
+#[cfg(test)]
+#[test]
+fn resetting_other_signals_preserves_ignored_console_events() {
+    let mask = (1 << 2) | (1 << 3) | (1 << 18) | (1 << 19);
+    // This local mask has no registered process-wide handler.
+    let mut handlers = std::mem::ManuallyDrop::new(SignalHandlers(mask));
+    for sig in 1..32 {
+        if !matches!(sig, 2 | 3) {
+            handlers.unwatch(sig);
+            assert_eq!(handlers.0, mask);
+        }
     }
 }
 impl Drop for SignalHandlers {
