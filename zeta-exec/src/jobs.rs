@@ -1927,8 +1927,7 @@ mod substitution_routes {
         assert_eq!(output, EXPECTED);
     }
 
-    #[test]
-    fn spawned_substitution_carries_the_launch_dispositions_and_worker_mode() {
+    fn check_spawned_route(editor: bool) {
         let mut shell = parent();
         let sh = &mut shell.shell;
         sh.owns_process = false; // Select the spawn route on Unix too.
@@ -1950,10 +1949,31 @@ mod substitution_routes {
             assert_eq!(execute_worker_with(fd, fds.clone(), false).unwrap(), 0);
             io::Error::other("simulated worker launch")
         }));
-        let error = sh.substitution_reader(SCRIPT, &fds).unwrap_err();
-        assert!(error.message.contains("simulated worker launch"));
+        if editor {
+            #[cfg(windows)]
+            {
+                // Closing the writer at the simulated process boundary also
+                // synchronizes the capture with the launcher's completion.
+                let mut reader = sh.editor_substitution(SCRIPT, &fds).unwrap();
+                reader.read_to_end(&mut Vec::new()).unwrap();
+            }
+        } else {
+            let error = sh.substitution_reader(SCRIPT, &fds).unwrap_err();
+            assert!(error.message.contains("simulated worker launch"));
+        }
         check_output(&capture);
         assert!(sh.functions.contains_key(b"TRAPINT".as_slice()));
+    }
+
+    #[test]
+    fn spawned_substitution_carries_the_launch_dispositions_and_worker_mode() {
+        check_spawned_route(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_editor_launch_carries_the_async_worker_mode_and_null_input() {
+        check_spawned_route(true);
     }
 
     #[cfg(windows)]
