@@ -397,7 +397,7 @@ impl Shell<'_> {
             command.extend(expansion::quote_bytes(
                 temp.path().as_os_str().as_encoded_bytes(),
             ));
-            let status = self.evaluate(&command, self.name, fds, None)?;
+            let status = self.evaluate(&command, self.name, fds)?;
             if status != 0 {
                 return Ok(status);
             }
@@ -415,7 +415,7 @@ impl Shell<'_> {
             return Err(Fault::error("history recursion limit exceeded"));
         }
         self.calls += 1;
-        let result = self.evaluate(&code, self.name, fds, None);
+        let result = self.evaluate(&code, self.name, fds);
         self.calls -= 1;
         result
     }

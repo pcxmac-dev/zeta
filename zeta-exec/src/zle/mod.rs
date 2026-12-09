@@ -82,6 +82,7 @@ impl Redisplay {
         left: &str,
         right: &str,
     ) -> io::Result<()> {
+        key_span!("paint", b"");
         if self.redraw {
             term.write(if self.clear_screen {
                 b"\x1b[2J\x1b[H"
@@ -101,7 +102,10 @@ impl Redisplay {
             term.write(b"\r\n")?;
             *display = Display::default();
         }
-        display.set_regions(&self.regions);
+        {
+            key_span!("regions", b"");
+            display.set_regions(&self.regions);
+        }
         display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
     }
 }
@@ -528,6 +532,7 @@ impl Shell<'_> {
         })
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        key_span!("widget", w.as_bytes());
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
         let result = if let Some(f) = self.widgets.get(w).cloned() {
             self.call_function(&f, args, fds)
@@ -598,16 +603,17 @@ fn perform<T: Terminal>(
     decoder: &mut Decoder,
     wait: Option<Duration>,
     mut paint: impl FnMut(&mut T, &Redisplay) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     decoder.signal_aware = shell.host.is_some();
+    let signal = crate::signals::pending();
     shell.pending_signals(fds);
     if shell.jump == Some(Jump::Return) {
         shell.jump = None;
         shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
-        return Ok(());
+        return Ok(true);
     }
     if shell.jump == Some(Jump::Exit) {
-        return Ok(());
+        return Ok(true);
     }
     if shell.options.contains("notify") {
         shell.notify_jobs(fds);
@@ -674,7 +680,7 @@ fn perform<T: Terminal>(
         } else {
             shell.editor.as_mut().unwrap().result = Outcome::Eof;
         }
-        return Ok(());
+        return Ok(true);
     }
     let local = if e.menu.as_ref().is_some_and(|menu| menu.selecting()) {
         Some("menuselect")
@@ -698,31 +704,43 @@ fn perform<T: Terminal>(
         })
         .or_else(|| maps.get(".safe"))
         .unwrap();
+    #[cfg(feature = "trace-keys")]
+    crate::keytrace::flush();
     let key = decoder.key(
         t,
         base,
         local.and_then(|s| maps.get(s)),
         wait,
-        dispatched || !shell.fd_handlers.is_empty() || shell.host.is_some(),
+        if dispatched || signal {
+            Some(Duration::ZERO)
+        } else if !shell.fd_handlers.is_empty() {
+            Some(Duration::from_millis(1))
+        } else {
+            shell.host.as_ref().map(|_| Duration::from_millis(25))
+        },
     )?;
     let (keys, binding) = match key {
+        Key::Poll => return Ok(dispatched || signal),
         Key::Resize => {
             shell.editor_dimensions(t.size()?);
-            return Ok(());
+            return Ok(true);
         }
         Key::Eof => {
             shell.editor.as_mut().unwrap().result = Outcome::Eof;
-            return Ok(());
+            return Ok(true);
         }
         Key::Bound(k, b) => (k, b),
     };
+    {
+        key_span!("read", &keys);
+    }
     let mut w = match binding {
         Binding::Widget(w) => w,
         Binding::String(s) => {
             if !decoder.expand(&s) {
                 bell(t)?;
             }
-            return Ok(());
+            return Ok(true);
         }
     };
     let e = shell.editor.as_mut().unwrap();
@@ -732,7 +750,7 @@ fn perform<T: Terminal>(
         e.menu = None;
     }
     if e.menu_key(&w) {
-        return Ok(());
+        return Ok(true);
     }
     if let Some(mut name) = e.named.take() {
         match w.as_str() {
@@ -740,16 +758,16 @@ fn perform<T: Terminal>(
                 w = name.clone();
                 e.last_named = name;
             }
-            "send-break" => return Ok(()),
+            "send-break" => return Ok(true),
             "backward-delete-char" => {
                 name.pop();
                 e.named = Some(name);
-                return Ok(());
+                return Ok(true);
             }
             _ => {
                 name.push_str(&String::from_utf8_lossy(&e.keys));
                 e.named = Some(name);
-                return Ok(());
+                return Ok(true);
             }
         }
     } else if w == "execute-last-named-cmd" {
@@ -799,7 +817,7 @@ fn perform<T: Terminal>(
                 {
                     bell(t)?;
                 }
-                return Ok(());
+                return Ok(true);
             }
             "vi-repeat-search" | "vi-rev-repeat-search" => {
                 search.forward = search.original_direction != (w == "vi-rev-repeat-search");
@@ -815,7 +833,7 @@ fn perform<T: Terminal>(
                 {
                     search.forward = forward;
                     e.line.cursor = if forward { range.end } else { range.start };
-                    return Ok(());
+                    return Ok(true);
                 }
                 search.forward = forward;
                 if search.query.is_empty() {
@@ -827,14 +845,14 @@ fn perform<T: Terminal>(
                 bell(t)?;
                 e.line = search.origin.clone();
                 e.search = None;
-                return Ok(());
+                return Ok(true);
             }
             "accept-search" | "vi-cmd-mode" => {
                 if !search.query.is_empty() {
                     e.memory.last_search = search.query.clone();
                 }
                 e.search = None;
-                return Ok(());
+                return Ok(true);
             }
             _ => {
                 if failed {
@@ -848,13 +866,13 @@ fn perform<T: Terminal>(
         }
         if e.search.is_some() {
             if e.search.as_ref().is_some_and(|s| s.vi) {
-                return Ok(());
+                return Ok(true);
             }
             let s = &mut *shell.state;
             if !s.editor.as_mut().unwrap().search(&s.history, repeat) && !failed {
                 bell(t)?;
             }
-            return Ok(());
+            return Ok(true);
         }
     }
     let repeat_change = w == "vi-repeat-change" && !shell.widgets.contains_key(&w);
@@ -868,7 +886,7 @@ fn perform<T: Terminal>(
         && matches!(w.as_str(), "list-choices" | "delete-char-or-list")
     {
         e.result = Outcome::Eof;
-        return Ok(());
+        return Ok(true);
     }
     let old = e.line.clone();
     if let Some((at, suffix)) = e.auto_suffix.take()
@@ -896,7 +914,7 @@ fn perform<T: Terminal>(
         } else {
             bell(t)?;
         }
-        return Ok(());
+        return Ok(true);
     }
     e.record_keys(&w);
     if w == "send-break" && e.keys == [3] {
@@ -941,12 +959,14 @@ fn perform<T: Terminal>(
         e.numeric = None;
     }
     e.last = w;
-    Ok(())
+    Ok(true)
 }
 impl Interactive {
     /// Run one interactive shell on the provided terminal; restore cooked modes
     /// before submitting every command so child processes inherit normal input.
     pub fn edit(&mut self, term: &mut impl Terminal) -> io::Result<()> {
+        #[cfg(feature = "trace-keys")]
+        crate::keytrace::enable();
         let mut pre = String::new();
         let mut initial = String::new();
         let mut memory = Memory::default();
@@ -1027,16 +1047,20 @@ impl Interactive {
                         break;
                     }
                     self.shell.update_descriptors(0, &mut self.fds);
-                    if let Err(e) = perform(
-                        &mut self.shell,
-                        &self.fds,
-                        term,
-                        &mut decoder,
-                        wait,
-                        &mut paint,
-                    ) && e.kind() != io::ErrorKind::Interrupted
-                    {
-                        return Err(e);
+                    loop {
+                        match perform(
+                            &mut self.shell,
+                            &self.fds,
+                            term,
+                            &mut decoder,
+                            wait,
+                            &mut paint,
+                        ) {
+                            Ok(false) => continue,
+                            Ok(true) => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 self.shell

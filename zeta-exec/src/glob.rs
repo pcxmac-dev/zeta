@@ -634,7 +634,7 @@ impl Shell<'_> {
             let last = self.last;
             let jump = self.jump.take();
             self.eval_context.push("globqual".into());
-            let result = self.evaluate(code, self.name, fds, None);
+            let result = self.evaluate(code, self.name, fds);
             self.eval_context.pop();
             self.last = last;
             if self.jump.is_none() || self.jump.is_some_and(super::Jump::is_expansion_error) {

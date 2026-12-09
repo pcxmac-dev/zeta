@@ -236,6 +236,7 @@ impl Shell<'_> {
         {
             return cached.paths.clone();
         }
+        key_span!("scan", b"PATH");
         let paths = Arc::new(self.scan_command_paths());
         *cache = Some(CommandCache {
             path: path.map(OsString::from),
@@ -268,22 +269,43 @@ impl Shell<'_> {
             };
             for e in entries.flatten() {
                 let p = e.path();
-                if p.is_file() && platform::executable(&p, &self.environment) {
-                    #[cfg(windows)]
-                    if let (Some(stem), Some(ext)) =
-                        (p.file_stem(), p.extension().and_then(|e| e.to_str()))
-                        && let Some(rank) =
-                            extensions.iter().position(|e| ext.eq_ignore_ascii_case(e))
+                #[cfg(windows)]
+                {
+                    let Some(rank) = p.extension().and_then(|ext| ext.to_str()).and_then(|ext| {
+                        extensions
+                            .iter()
+                            .position(|candidate| ext.eq_ignore_ascii_case(candidate))
+                    }) else {
+                        continue;
+                    };
+                    // FindFirstFile already returned the type. Follow links before
+                    // accepting a target, just as command lookup does.
+                    if !e
+                        .file_type()
+                        .is_ok_and(|t| t.is_file() || t.is_symlink() && p.is_file())
                     {
-                        let candidate = stems.entry(stem.to_owned()).or_insert((rank, p.clone()));
+                        continue;
+                    }
+                    if let Some(stem) = p.file_stem() {
+                        let candidate = stems
+                            .entry(stem.to_owned())
+                            .or_insert_with(|| (rank, p.clone()));
                         if rank < candidate.0 {
                             *candidate = (rank, p.clone());
                         }
                     }
-                    paths
-                        .entry(e.file_name().as_encoded_bytes().into())
-                        .or_insert_with(|| p.as_os_str().as_encoded_bytes().into());
                 }
+                #[cfg(unix)]
+                if !e
+                    .file_type()
+                    .is_ok_and(|t| t.is_file() || t.is_symlink() && p.is_file())
+                    || !platform::executable(&p, &self.environment)
+                {
+                    continue;
+                }
+                paths
+                    .entry(e.file_name().as_encoded_bytes().into())
+                    .or_insert_with(|| p.as_os_str().as_encoded_bytes().into());
             }
             #[cfg(windows)]
             for (stem, (_, path)) in stems {
@@ -339,6 +361,7 @@ impl Shell<'_> {
     }
 
     pub(crate) fn module_parameter(&self, name: &str) -> Option<Data> {
+        key_span!("module parameter", name.as_bytes());
         Some(match name {
             "EPOCHSECONDS" => scalar(now().as_secs()),
             "EPOCHREALTIME" => {

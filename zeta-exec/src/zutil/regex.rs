@@ -231,7 +231,7 @@ impl Shell<'_> {
                 let value = subject.slice(pos..after).to_vec();
                 self.assign("match", Data::Array(vec![value.clone()]), false, fds)?;
                 if let Some(g) = guard
-                    && self.evaluate(g, "zregexparse-guard", fds, None)? != 0
+                    && self.evaluate(g, "zregexparse-guard", fds)? != 0
                 {
                     continue;
                 }
@@ -239,7 +239,7 @@ impl Shell<'_> {
                     self.assign("match", Data::Array(vec![old]), false, fds)?;
                 }
                 for a in actions {
-                    self.evaluate(a, "zregexparse-action", fds, None)?;
+                    self.evaluate(a, "zregexparse-action", fds)?;
                 }
                 self.assign("match", Data::Array(vec![value.clone()]), false, fds)?;
                 previous = Some(value);
@@ -264,12 +264,12 @@ impl Shell<'_> {
                 && let Some(actions) = accept
             {
                 for a in actions {
-                    self.evaluate(a, "zregexparse-action", fds, None)?;
+                    self.evaluate(a, "zregexparse-action", fds)?;
                 }
                 return Ok(0);
             }
             for f in failures {
-                self.evaluate(f, "zregexparse-action", fds, None)?;
+                self.evaluate(f, "zregexparse-action", fds)?;
             }
             return Ok(if terminal { 1 } else { 2 });
         }

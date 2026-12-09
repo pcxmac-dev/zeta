@@ -8,7 +8,13 @@ license-file.workspace = true
 [lints.rust]
 unsafe_code = "deny"
 
+[features]
+trace-keys = []
+pty-driver = []
+
 [dependencies]
+# self_cell is used under its Apache-2.0 licence (see LICENSE.md).
+self_cell = "1.3.0"
 zeta-lex = { path = "../zeta-lex" }
 zeta-parse = { path = "../zeta-parse" }
 tempfile = { version = "3", default-features = false }

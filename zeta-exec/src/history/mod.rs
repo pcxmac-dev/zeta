@@ -85,6 +85,84 @@ pub(super) fn now() -> u64 {
 }
 
 impl History {
+    // A spawned subshell inherits the history list, including event numbers
+    // and word boundaries. Replaying print -s would tokenize each event and
+    // truncate the list using the worker's initial HISTSIZE.
+    pub(crate) fn encode_entries(&self) -> std::io::Result<Vec<u8>> {
+        let mut out = (self.number as u64).to_le_bytes().to_vec();
+        for e in &self.entries {
+            out.extend((e.number as u64).to_le_bytes());
+            out.extend(e.start.to_le_bytes());
+            out.extend(e.elapsed.to_le_bytes());
+            out.push(
+                u8::from(e.imported)
+                    | (u8::from(e.foreign) << 1)
+                    | (u8::from(e.written) << 2)
+                    | (u8::from(e.temporary) << 3)
+                    | (u8::from(e.injected_words.is_some()) << 4),
+            );
+            super::jobs::write_field(&mut out, &e.command)?;
+            if let Some(words) = &e.injected_words {
+                out.extend((words.len() as u64).to_le_bytes());
+                for range in words {
+                    out.extend((range.start as u64).to_le_bytes());
+                    out.extend((range.end as u64).to_le_bytes());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn restore_entries(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{self, Read};
+        fn read_time(bytes: &mut &[u8]) -> io::Result<u64> {
+            let mut raw = [0; 8];
+            bytes.read_exact(&mut raw)?;
+            Ok(u64::from_le_bytes(raw))
+        }
+        fn index(bytes: &mut &[u8]) -> io::Result<usize> {
+            usize::try_from(read_time(bytes)?).map_err(io::Error::other)
+        }
+        let last = index(&mut bytes)?;
+        let mut entries = Vec::new();
+        while !bytes.is_empty() {
+            let number = index(&mut bytes)?;
+            let start = read_time(&mut bytes)?;
+            let elapsed = read_time(&mut bytes)?;
+            let mut flags = [0];
+            bytes.read_exact(&mut flags)?;
+            let flags = flags[0];
+            let command = super::jobs::read_field(&mut bytes)?.to_vec();
+            let injected_words = if flags & 16 != 0 {
+                let mut words = Vec::new();
+                for _ in 0..index(&mut bytes)? {
+                    let range = index(&mut bytes)?..index(&mut bytes)?;
+                    if command.get(range.clone()).is_none() {
+                        return Err(io::Error::other("invalid worker history word boundary"));
+                    }
+                    words.push(range);
+                }
+                Some(words)
+            } else {
+                None
+            };
+            entries.push(Entry {
+                number,
+                command,
+                start,
+                elapsed,
+                injected_words,
+                imported: flags & 1 != 0,
+                foreign: flags & 2 != 0,
+                written: flags & 4 != 0,
+                temporary: flags & 8 != 0,
+            });
+        }
+        self.entries = entries;
+        self.number = last;
+        Ok(())
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -336,4 +414,23 @@ mod tests {
         assert!(h.get(1).is_some());
         assert!(h.get(2).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn worker_receives_history_gaps_times_and_injected_word_boundaries() {
+    let mut parent = History::default();
+    parent.settings.size = 400;
+    for n in 1..=400 {
+        parent.record(format!("echo {n}").as_bytes(), 1000 + n);
+    }
+    parent.settings.size = 39;
+    parent.resize();
+    parent.inject_words(&[b"one word".to_vec(), Vec::new(), b"three".to_vec()]);
+    let mut child = History::default();
+    child
+        .restore_entries(&parent.encode_entries().unwrap())
+        .unwrap();
+    assert_eq!(child.entries(), parent.entries());
+    assert_eq!(child.number, parent.number);
 }

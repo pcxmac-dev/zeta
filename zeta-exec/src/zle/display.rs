@@ -490,7 +490,17 @@ fn styled_spans(mut row: &str) -> Option<Vec<(&str, usize)>> {
 
 // A stationary suffix keeps its old cells if the changed spans leave the
 // same attributes in force. Replay just its final styling for the next row.
-fn styled_suffix<'a>(old: &str, new: &'a str) -> Option<(usize, usize, String)> {
+fn styled_suffix(prefix: &str, old: &str, new: &str) -> Option<(usize, usize, String)> {
+    fn apply(state: &mut String, spans: &[(&str, usize)]) {
+        for &(s, width) in spans {
+            if matches!(s, "\x1b[m" | "\x1b[0m") {
+                state.clear();
+            } else if width == 0 {
+                state.push_str(s);
+            }
+        }
+    }
+
     let old = styled_spans(old)?;
     let new = styled_spans(new)?;
     let count = old
@@ -499,22 +509,40 @@ fn styled_suffix<'a>(old: &str, new: &'a str) -> Option<(usize, usize, String)> 
         .zip(new.iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
+    if count == 0 {
+        return None;
+    }
     let (before, mut suffix) = new.split_at(new.len() - count);
-    let attributes = |&(s, width): &(&'a str, usize)| (width == 0).then_some(s);
-    if old[..old.len() - count]
-        .iter()
-        .filter(|(_, w)| *w == 0)
-        .map(|(s, _)| s)
-        .ne(before.iter().filter(|(_, w)| *w == 0).map(|(s, _)| s))
-    {
-        suffix = &suffix[suffix
+    // Keep inherited terminal attributes distinct from an explicit reset.
+    let mut prior = String::from("inherited");
+    apply(&mut prior, &styled_spans(prefix)?);
+    let mut next = prior.clone();
+    apply(&mut prior, &old[..old.len() - count]);
+    apply(&mut next, before);
+    if prior != next {
+        let reset = suffix
             .iter()
-            .position(|(s, _)| matches!(*s, "\x1b[m" | "\x1b[0m"))?..];
+            .position(|(s, _)| matches!(*s, "\x1b[m" | "\x1b[0m"))?;
+        apply(&mut next, &suffix[..reset]);
+        suffix = &suffix[reset..];
+    }
+    let mut final_state = next.clone();
+    apply(&mut final_state, suffix);
+    let mut trailing = String::new();
+    if final_state != next {
+        for &(s, width) in suffix {
+            if matches!(s, "\x1b[m" | "\x1b[0m") {
+                trailing.clear();
+            }
+            if width == 0 {
+                trailing.push_str(s);
+            }
+        }
     }
     Some((
         suffix.iter().map(|(s, _)| s.len()).sum(),
         suffix.iter().map(|(_, w)| w).sum(),
-        suffix.iter().filter_map(attributes).collect(),
+        trailing,
     ))
 }
 
@@ -653,6 +681,9 @@ impl Frame {
         let mut grid = Layout::new(width);
         grid.prompt(left);
         let mut pos = grid.pos();
+        // A colored prompt may leave attributes active. After a highlighted
+        // glyph the explicit reset makes a following "none" region redundant.
+        let mut default_attributes = !left.contains('\x1b');
         for (i, c) in buf.iter().enumerate() {
             if i == cursor {
                 pos = grid.pos();
@@ -661,12 +692,15 @@ impl Frame {
             let row = grid.rows.len() - 1;
             let offset = grid.rows[row].len();
             grid.glyph(*c);
-            if let Some(region) = highlighted {
+            if let Some(region) = highlighted
+                && !(default_attributes && matches!(region.sgr.as_str(), "\x1b[0m" | "\x1b[m"))
+            {
                 for (j, line) in grid.rows[row..].iter_mut().enumerate() {
                     let begin = if j == 0 { offset } else { 0 };
                     if line.len() > begin {
                         line.insert_str(begin, &region.sgr);
                         line.push_str("\x1b[0m");
+                        default_attributes = true;
                     }
                 }
             }
@@ -815,7 +849,7 @@ impl Display {
                 attributes.insert_str(0, "\x1b[0m");
                 if old_width == end_col
                     && let Some((bytes, cols, trailing)) =
-                        styled_suffix(&old[prefix..], &line[prefix..])
+                        styled_suffix(&line[..prefix], &old[prefix..], &line[prefix..])
                 {
                     end -= bytes;
                     end_col -= cols;
@@ -861,6 +895,7 @@ impl Display {
         self.go(&mut out, next.cursor);
         self.last = next;
         if !out.is_empty() {
+            key_span!("write", b"");
             term.write(out.as_bytes())?;
         }
         Ok(())
@@ -871,4 +906,31 @@ impl Display {
         out.push_str("\r\n");
         term.write(out.as_bytes())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn default_highlight_preserves_cells_and_resets_an_active_prompt() {
+    let plain = |left, regions: &[Region]| {
+        Frame::build(left, "", &['a', 'b'], 2, "", (20, 2), regions).rows
+    };
+    let red = || Region::parse(b"0 1 fg=red").unwrap();
+    let none = || Region::parse(b"1 2 none").unwrap();
+    assert_eq!(plain("", &[red(), none()]), plain("", &[red()]));
+    assert_ne!(plain("\x1b[31m", &[none()]), plain("\x1b[31m", &[]));
+}
+
+#[cfg(test)]
+#[test]
+fn repainting_one_suggested_letter_leaves_the_styled_tail_in_place() {
+    let gray = "\x1b[38;5;8m";
+    let reset = "\x1b[0m";
+    let tail = format!("{gray}t{reset}{gray}o{reset}");
+    let old = format!("{gray}s{reset}{tail}");
+    let new = format!("s{tail}");
+    assert_eq!(
+        styled_suffix(reset, &old, &new),
+        Some((tail.len(), 2, String::new()))
+    );
+    assert_eq!(styled_suffix("\x1b[4m", &old, &new).unwrap().1, 1);
 }

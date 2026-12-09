@@ -54,7 +54,7 @@ impl Shell<'_> {
         }
         let saved = self.snapshot("reply");
         self.variables.remove("reply");
-        let result = self.evaluate(&s.values.join(&b' '), "(zstyle)", fds, None);
+        let result = self.evaluate(&s.values.join(&b' '), "(zstyle)", fds);
         let reply = self.get("reply").map(Data::fields).unwrap_or_default();
         self.restore(HashMap::from([("reply".into(), saved)]));
         result?;

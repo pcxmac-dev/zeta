@@ -4,7 +4,7 @@ use std::{collections::HashSet, ops::Range};
 
 pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 enum Case {
     #[default]
     Exact,
@@ -12,7 +12,7 @@ enum Case {
     Lower,
     Filesystem,
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct Flags {
     case: Case,
     capture: bool,
@@ -78,8 +78,9 @@ enum Node {
     Group(Box<Node>, Option<usize>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Pattern {
-    root: Node,
+    root: std::sync::Arc<Node>,
     captures: usize,
     pub(super) flags: Flags,
 }
@@ -426,7 +427,7 @@ fn unique(states: &mut Vec<State>) {
 #[test]
 fn compdump_indexes_distinct_literal_branches() {
     let p = Pattern::compile(b"_a|_ab|_abc|_b|_c|_d|_e|_f", true, Flags::default()).unwrap();
-    assert!(matches!(p.root, Node::LiteralChoices { ref words, .. } if words.len() == 8));
+    assert!(matches!(*p.root, Node::LiteralChoices { ref words, .. } if words.len() == 8));
     assert!(p.matches(b"_ab") && !p.matches(b"_abcd"));
 }
 
@@ -749,6 +750,12 @@ pub(super) enum End {
     Shortest,
 }
 
+#[derive(Default)]
+pub(super) struct Cache {
+    groups: std::collections::HashMap<(bool, Flags), std::collections::HashMap<Vec<u8>, Pattern>>,
+    count: usize,
+}
+
 impl Pattern {
     pub fn compile(source: &[u8], extended: bool, flags: Flags) -> Result<Self> {
         Self::compile_in(source, extended, flags, None)
@@ -759,6 +766,33 @@ impl Pattern {
         flags: Flags,
         shell: Option<&Runtime>,
     ) -> Result<Self> {
+        // Dynamic character classes embed the current IFS or WORDCHARS. Avoid
+        // caching bracket classes containing a named class when a shell is present.
+        let Some(shell) =
+            shell.filter(|_| source.len() <= 1024 && !source.windows(2).any(|s| s == b"[:"))
+        else {
+            return Self::parse(source, extended, flags, shell);
+        };
+        let mut cache = shell.pattern_cache.lock().unwrap();
+        let group = (extended, flags);
+        if let Some(pat) = cache.groups.get(&group).and_then(|m| m.get(source)) {
+            return Ok(pat.clone());
+        }
+        let pat = Self::parse(source, extended, flags, Some(shell))?;
+        if cache.count >= 256 {
+            cache.groups.clear();
+            cache.count = 0;
+        }
+        cache
+            .groups
+            .entry(group)
+            .or_default()
+            .insert(source.into(), pat.clone());
+        cache.count += 1;
+        Ok(pat)
+    }
+    fn parse(source: &[u8], extended: bool, flags: Flags, shell: Option<&Runtime>) -> Result<Self> {
+        key_span!("pattern compile", b"");
         let mut parser = Parser {
             shell,
             chars: chars(source),
@@ -774,7 +808,7 @@ impl Pattern {
                 Fault::error(format!("bad pattern: {}", String::from_utf8_lossy(source)))
             })?;
         Ok(Self {
-            root,
+            root: root.into(),
             captures: parser.captures.min(9),
             flags: parser.end_flags,
         })
@@ -824,6 +858,7 @@ impl Pattern {
 
 impl Shell<'_> {
     pub fn compile_pattern(&self, pat: &[u8]) -> Result<Pattern> {
+        key_span!("pattern", b"");
         Pattern::compile_in(
             pat,
             self.options.contains("extendedglob"),
@@ -891,4 +926,25 @@ impl Shell<'_> {
         }
         Ok(Some(state.pos))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_patterns_follow_lexical_options_and_live_character_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    let a = sh.compile_pattern(b"^abc").unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &a.root,
+        &sh.compile_pattern(b"^abc").unwrap().root
+    ));
+    assert!(!a.matches(b"xyz"));
+    sh.options.insert("extendedglob".into());
+    assert!(sh.compile_pattern(b"^abc").unwrap().matches(b"xyz"));
+    sh.evaluate(b"IFS=:", "test", &fds).unwrap();
+    assert!(sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));
+    sh.evaluate(b"IFS=,", "test", &fds).unwrap();
+    assert!(!sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));
 }

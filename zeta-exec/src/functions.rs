@@ -2,6 +2,96 @@
 // Paul Falstad's zsh notice applies. See LICENSE.md.
 use super::*;
 
+pub(super) struct FunctionSource {
+    text: Box<str>,
+    encoding: SourceEncoding,
+}
+impl ParseSource for FunctionSource {
+    fn source(&self) -> (&str, SourceEncoding) {
+        (&self.text, self.encoding)
+    }
+}
+self_cell::self_cell! {
+    pub(super) struct FunctionTree {
+        owner: FunctionSource,
+        #[covariant]
+        dependent: Script,
+    }
+}
+impl FunctionTree {
+    pub(super) fn compile(
+        text: &str,
+        encoding: SourceEncoding,
+        options: zeta_parse::Options,
+        documents: Option<&[zeta_lex::heredoc::HereDoc]>,
+    ) -> zeta_parse::Result<Arc<Self>> {
+        key_span!("compile", b"function");
+        Self::try_new(
+            FunctionSource {
+                text: text.into(),
+                encoding,
+            },
+            |source| {
+                let mut script = zeta_parse::parse_with(source, options)?;
+                if let Some(documents) = documents {
+                    script.documents = documents.to_vec();
+                }
+                Ok(script)
+            },
+        )
+        .map(Arc::new)
+    }
+}
+
+// A worker receives validated definition text in its private launch packet.
+// Materialize only the functions that process actually inspects or executes.
+#[derive(Clone)]
+pub(super) enum FunctionCode {
+    Parsed(Arc<FunctionTree>),
+    Inherited(Arc<std::sync::OnceLock<zeta_parse::Result<Arc<FunctionTree>>>>),
+}
+impl Definition {
+    pub(super) fn tree(&self) -> Result<&Arc<FunctionTree>> {
+        match &self.tree {
+            FunctionCode::Parsed(tree) => Ok(tree),
+            FunctionCode::Inherited(slot) => slot
+                .get_or_init(|| {
+                    let decoded = zeta_parse::decode_source(&self.definition);
+                    let tree = FunctionTree::compile(
+                        &decoded,
+                        decoded.encoding(),
+                        self.parse_options,
+                        None,
+                    )?;
+                    if !tree
+                        .borrow_dependent()
+                        .list
+                        .first()
+                        .and_then(|item| item.first.commands.first())
+                        .is_some_and(|cmd| matches!(cmd.form, Form::Function { .. }))
+                    {
+                        return Err(zeta_parse::Error::new(
+                            0,
+                            "invalid worker function definition",
+                        ));
+                    }
+                    Ok(tree)
+                })
+                .as_ref()
+                .map_err(|e| Fault::error(e.message.clone())),
+        }
+    }
+    pub(super) fn plain_worker_definition(&self) -> bool {
+        self.parse_options == zeta_parse::Options::default()
+            && match &self.tree {
+                FunctionCode::Inherited(_) => true,
+                FunctionCode::Parsed(tree) => {
+                    tree.borrow_dependent().documents.is_empty()
+                        && tree.borrow_owner().encoding == SourceEncoding::Utf8
+                }
+            }
+    }
+}
 #[derive(PartialEq, Eq)]
 pub(super) struct Emulation {
     pub mode: String,
@@ -52,6 +142,8 @@ pub(super) enum FunctionKind {
     Body {
         location: SourceLocation,
         source: Arc<[u8]>,
+        tree: Arc<FunctionTree>,
+        options: zeta_parse::Options,
         ksh: bool,
         no_alias: bool,
     },
@@ -65,10 +157,8 @@ impl Function {
         out: &mut impl Write,
     ) -> Result<()> {
         if let FunctionKind::Defined(def) = &self.kind {
-            let source = zeta_parse::decode_source(&def.definition);
-            let options = def.parse_options;
-            let script =
-                zeta_parse::parse_with(&source, options).map_err(|e| Fault::error(e.message))?;
+            let tree = def.tree()?;
+            let script = tree.borrow_dependent();
             let command = &script.list[0].first.commands[0];
             if let Form::Function { body, .. } = &command.form
                 && command.redirections.is_empty()
@@ -81,9 +171,9 @@ impl Function {
                     text.push_str(indent);
                     text.push_str("# traced");
                 }
-                let mut documents: Vec<_> = def.documents.iter().map(Some).collect();
+                let mut documents: Vec<_> = script.documents.iter().map(Some).collect();
                 list_text(body, indent, 1, &mut documents, &mut text);
-                out.write_all(&word::bytes(&text, source.encoding()))?;
+                out.write_all(&word::bytes(&text, tree.borrow_owner().encoding))?;
                 out.write_all(b"\n}")?;
             } else {
                 out.write_all(&def.definition)?;
@@ -319,21 +409,30 @@ impl Shell<'_> {
         };
         let bytes = zeta_lex::read_script_from(file)
             .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
-        let source = zeta_parse::decode_source(&bytes);
+        let input = if no_alias {
+            bytes.as_slice().into()
+        } else {
+            self.alias_input(&bytes)?
+        };
+        let source = zeta_parse::decode_source(&input);
         let options = self.parser_options();
-        let script = zeta_parse::parse_with(&source, options).map_err(|e| {
-            Fault::error(format!(
-                "{}:{}: {}",
-                path.display(),
-                source[..e.offset].lines().count(),
-                e.message
-            ))
-        })?;
+        let tree =
+            FunctionTree::compile(&source, source.encoding(), options, None).map_err(|e| {
+                Fault::error(format!(
+                    "{}:{}: {}",
+                    path.display(),
+                    source[..e.offset].lines().count(),
+                    e.message
+                ))
+            })?;
         // A file containing just its own definition is accepted in both styles.
         let file = String::from_utf8_lossy(&word::directory_bytes(&path)).into_owned();
+        let script = tree.borrow_dependent();
         let mut loaded = FunctionKind::Body {
             location: (file.clone(), 0),
-            source: bytes.as_slice().into(),
+            source: bytes.into(),
+            tree: tree.clone(),
+            options,
             no_alias,
             ksh,
         };
@@ -341,10 +440,7 @@ impl Shell<'_> {
             && script.list[0].rest.is_empty()
             && let [cmd] = script.list[0].first.commands.as_slice()
             && let Form::Function {
-                names,
-                definition,
-                documents,
-                ..
+                names, definition, ..
             } = &cmd.form
             && names.len() == 1
             && names[0].as_bytes() == name
@@ -352,15 +448,16 @@ impl Shell<'_> {
             loaded = FunctionKind::Defined(Definition {
                 location: (
                     file,
-                    1 + source[..definition.as_ptr() as usize - source.as_ptr() as usize]
+                    1 + tree.borrow_owner().text[..definition.as_ptr() as usize
+                        - tree.borrow_owner().text.as_ptr() as usize]
                         .bytes()
                         .filter(|&b| b == b'\n')
                         .count(),
                 ),
                 no_alias,
                 parse_options: options,
-                definition: word::bytes(definition, source.encoding()).into(),
-                documents: script.documents[documents.clone()].to_vec(),
+                definition: word::bytes(definition, tree.borrow_owner().encoding).into(),
+                tree: FunctionCode::Parsed(tree.clone()),
             });
         }
         let loaded = Function {
@@ -387,6 +484,7 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
+        key_span!("function", handler);
         let mut saved_mode = None;
         if let Some(sticky) = self.functions.get(handler).and_then(|f| f.sticky.clone())
             && self.sticky.as_ref() != Some(&sticky)
@@ -426,9 +524,13 @@ impl Shell<'_> {
     fn run_function(&mut self, name: &[u8], function: Function, fds: &Descriptors) -> Result<i32> {
         let label = String::from_utf8_lossy(name);
         match function.kind {
-            FunctionKind::Defined(def) => self.evaluate(&def.definition, &label, fds, Some(&def)),
-            FunctionKind::Body { source, ksh, .. } => {
-                let status = self.evaluate(&source, &label, fds, None)?;
+            FunctionKind::Defined(def) => {
+                self.run_tree(def.tree()?, def.parse_options, &label, fds, None)
+            }
+            FunctionKind::Body {
+                tree, options, ksh, ..
+            } => {
+                let status = self.run_tree(&tree, options, &label, fds, Some(1))?;
                 if ksh {
                     let Some(FunctionKind::Defined(def)) =
                         self.functions.get(name).cloned().map(|f| f.kind)
@@ -437,12 +539,33 @@ impl Shell<'_> {
                             "{label}: function not defined by file"
                         )));
                     };
-                    return self.evaluate(&def.definition, &label, fds, Some(&def));
+                    return self.run_tree(def.tree()?, def.parse_options, &label, fds, None);
                 }
                 Ok(status)
             }
             FunctionKind::Pending { .. } => unreachable!(),
         }
+    }
+
+    fn run_tree(
+        &mut self,
+        tree: &FunctionTree,
+        options: zeta_parse::Options,
+        label: &str,
+        fds: &Descriptors,
+        start: Option<usize>,
+    ) -> Result<i32> {
+        let line = self.line;
+        let result = self.evaluate_script(
+            tree.borrow_dependent(),
+            tree.borrow_owner(),
+            label,
+            fds,
+            start,
+            options,
+        );
+        self.line = line;
+        result
     }
 
     pub(super) fn function_builtin(
@@ -717,7 +840,7 @@ impl Shell<'_> {
         }
         if let (Some(code), Some((options, mode, sticky))) = (command, saved) {
             self.sticky = Some(spec);
-            let result = self.evaluate(code, "(eval)", fds, None);
+            let result = self.evaluate(code, "(eval)", fds);
             self.options = options;
             self.emulation = mode;
             self.sticky = sticky;

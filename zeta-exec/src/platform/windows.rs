@@ -116,6 +116,65 @@ pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBu
     paths
 }
 
+// For a bare command, a single directory query can rule out every PATHEXT
+// suffix. A possible match still goes through the ordinary ranked lookup.
+pub(crate) fn find_executable(name: &OsStr, cwd: &Path, env: &Environment) -> Option<PathBuf> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+    let bare = Path::new(name).extension().is_none()
+        && !name.is_empty()
+        && name
+            .as_encoded_bytes()
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
+        && env
+            .get("PATHEXT")
+            .is_none_or(|v| !v.as_encoded_bytes().iter().any(|b| b"/\\:".contains(b)));
+    command_directories(name, cwd, env)
+        .into_iter()
+        .find_map(|dir| {
+            let path = dir.join(name);
+            if bare {
+                let mut query = path.as_os_str().to_owned();
+                query.push(".*");
+                if let Ok(query) = wide(&query) {
+                    let mut entry = WIN32_FIND_DATAW::default();
+                    // SAFETY: the nul-terminated query and result outlive this call.
+                    let handle = unsafe { FindFirstFileW(query.as_ptr(), &mut entry) };
+                    if handle != INVALID_HANDLE_VALUE {
+                        unsafe { FindClose(handle) };
+                    } else if matches!(
+                        io::Error::last_os_error().raw_os_error().map(|n| n as u32),
+                        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            candidates(path, env)
+                .into_iter()
+                .find(|p| p.is_file() && executable(p, env))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn command_lookup_sees_new_files_and_preserves_search_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut env = Environment::default();
+    env.set("PATH", tmp.path().as_os_str());
+    env.set("PATHEXT", OsStr::new(".CMD;.EXE"));
+    let lookup = || find_executable(OsStr::new("tool"), tmp.path(), &env);
+    assert_eq!(lookup(), None);
+    for suffix in ["EXE", "CMD"] {
+        let path = tmp.path().join(format!("tool.{suffix}"));
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(lookup(), Some(path));
+    }
+}
+
 // Quote one argv[1..] element for CommandLineToArgvW/MSVCRT. Backslashes
 // double only before a quote and at the end of a quoted argument.
 fn quote(s: &str) -> String {
@@ -373,7 +432,7 @@ pub(super) fn spawn(
     };
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = if pty.is_none() {
+    startup.StartupInfo.dwFlags = if pty.is_none() || fds.is_empty() {
         STARTF_USESTDHANDLES
     } else {
         0
@@ -383,8 +442,10 @@ pub(super) fn spawn(
         startup.StartupInfo.hStdOutput,
         startup.StartupInfo.hStdError,
     ] = standard;
-    startup.StartupInfo.cbReserved2 = len;
-    startup.StartupInfo.lpReserved2 = block.as_mut_ptr();
+    if pty.is_none() || !fds.is_empty() {
+        startup.StartupInfo.cbReserved2 = len;
+        startup.StartupInfo.lpReserved2 = block.as_mut_ptr();
+    }
     startup.lpAttributeList = attrs.as_mut().map_or(ptr::null_mut(), Attributes::ptr);
     let mut process = PROCESS_INFORMATION::default();
     // SAFETY: all pointers refer to live NUL-terminated buffers or the
@@ -645,6 +706,9 @@ impl Pty {
         self.echo
     }
     pub(crate) fn open(echo: bool) -> io::Result<(Self, File, File)> {
+        Self::open_sized(echo, 80, 24)
+    }
+    pub(super) fn open_sized(echo: bool, cols: u16, rows: u16) -> io::Result<(Self, File, File)> {
         use windows_sys::Win32::System::Console::{COORD, CreatePseudoConsole};
         let (input, write) = pipe()?;
         let (read, output) = pipe()?;
@@ -652,7 +716,10 @@ impl Pty {
         let mut console = 0;
         let result = unsafe {
             CreatePseudoConsole(
-                COORD { X: 80, Y: 24 },
+                COORD {
+                    X: cols as i16,
+                    Y: rows as i16,
+                },
                 input.as_raw_handle(),
                 output.as_raw_handle(),
                 0,

@@ -290,7 +290,7 @@ pub(crate) struct Environment {
     pub use_default_path: bool,
     #[cfg(unix)]
     pub replace_process: bool,
-    values: Arc<BTreeMap<OsString, OsString>>,
+    values: Arc<BTreeMap<OsString, (OsString, OsString)>>,
     #[cfg(target_os = "linux")]
     pub ignore_interrupt: bool,
     #[cfg(target_os = "linux")]
@@ -306,7 +306,7 @@ pub(crate) struct Environment {
 }
 impl Environment {
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.values.keys().filter_map(|k| k.to_str())
+        self.values.values().filter_map(|(name, _)| name.to_str())
     }
     pub fn inherited() -> Self {
         Self {
@@ -314,7 +314,11 @@ impl Environment {
             use_default_path: false,
             #[cfg(unix)]
             replace_process: false,
-            values: Arc::new(env::vars_os().collect()),
+            values: Arc::new(
+                env::vars_os()
+                    .map(|(name, value)| (Self::key(&name), (name, value)))
+                    .collect(),
+            ),
             #[cfg(target_os = "linux")]
             ignore_interrupt: false,
             #[cfg(target_os = "linux")]
@@ -349,19 +353,24 @@ impl Environment {
         }
         operation(None)
     }
-    fn key(&self, name: &str) -> OsString {
+    fn key(name: &OsStr) -> OsString {
         #[cfg(windows)]
-        if let Some(key) = self
-            .values
-            .keys()
-            .find(|k| k.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes()))
         {
-            return key.clone();
+            name.to_ascii_uppercase()
         }
-        name.into()
+        #[cfg(unix)]
+        {
+            name.into()
+        }
     }
     pub fn get(&self, name: &str) -> Option<&OsStr> {
-        self.values.get(&self.key(name)).map(OsString::as_os_str)
+        #[cfg(windows)]
+        let key = Self::key(OsStr::new(name));
+        #[cfg(unix)]
+        let key = OsStr::new(name);
+        self.values
+            .get(key.as_ref() as &OsStr)
+            .map(|(_, v)| v.as_os_str())
     }
     pub(crate) fn search_path(&self) -> impl Iterator<Item = PathBuf> {
         self.get("PATH")
@@ -370,16 +379,14 @@ impl Environment {
             .flat_map(env::split_paths)
     }
     pub fn set(&mut self, name: &str, value: &OsStr) {
-        let key = self.key(name);
-        let values = Arc::make_mut(&mut self.values);
-        if key != name {
-            values.remove(&key);
-        }
-        values.insert(name.into(), value.into());
+        let key = Self::key(OsStr::new(name));
+        Arc::make_mut(&mut self.values).insert(key, (name.into(), value.into()));
     }
     pub fn remove(&mut self, name: &str) {
-        let key = self.key(name);
-        Arc::make_mut(&mut self.values).remove(&key);
+        let key = Self::key(OsStr::new(name));
+        if self.values.contains_key(&key) {
+            Arc::make_mut(&mut self.values).remove(&key);
+        }
     }
     // ARGV0 changes the child's first argument without changing lookup.
     // zsh consumes it before the child sees the exported environment.
@@ -393,13 +400,30 @@ impl Environment {
         (self.get("ARGV0").unwrap_or(name), child)
     }
     fn entries(&self) -> impl Iterator<Item = OsString> + '_ {
-        self.values.iter().map(|(k, v)| {
+        self.values.values().map(|(k, v)| {
             let mut entry = k.clone();
             entry.push("=");
             entry.push(v);
             entry
         })
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_environment_uses_one_binding_for_case_variants() {
+    let mut parent = Environment::default();
+    parent.set("Path", OsStr::new("old"));
+    let mut child = parent.clone();
+    child.set("PATH", OsStr::new("new"));
+    assert_eq!(child.get("path"), Some(OsStr::new("new")));
+    assert_eq!(
+        child.entries().collect::<Vec<_>>(),
+        [OsString::from("PATH=new")]
+    );
+    child.remove("pAtH");
+    assert!(child.get("PATH").is_none());
+    assert_eq!(parent.get("PATH"), Some(OsStr::new("old")));
 }
 
 #[cfg(test)]
@@ -463,6 +487,57 @@ pub(crate) fn file(fds: &Descriptors, fd: i32) -> io::Result<&File> {
     fds.get(&fd)
         .and_then(Option::as_deref)
         .ok_or_else(|| io::Error::other(format!("bad file descriptor: {fd}")))
+}
+
+/// Launch an interactive executable using the same PTY backend as zpty.
+#[cfg(feature = "pty-driver")]
+pub fn drive_pty<T>(
+    exe: &OsStr,
+    cwd: &Path,
+    variables: &[(&str, Option<&OsStr>)],
+    drive: impl FnOnce(File, &mut File) -> io::Result<T>,
+) -> io::Result<T> {
+    let (console, reader, mut writer) = Pty::open_sized(true, 120, 30)?;
+    let mut environment = Environment::inherited();
+    for &(key, value) in variables {
+        if let Some(v) = value {
+            environment.set(key, v);
+        } else {
+            environment.remove(key);
+        }
+    }
+    let child = spawn(
+        exe,
+        &[OsStr::new("-i")],
+        cwd,
+        &Descriptors::new(),
+        &environment,
+        Launch::Pty(&console),
+    )?;
+    let result = drive(reader, &mut writer);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.event(false)?.and_then(JobState::exit_status) {
+            return result.and_then(|value| {
+                if status == 0 {
+                    Ok(value)
+                } else {
+                    Err(io::Error::other(format!(
+                        "shell exited with status {status}"
+                    )))
+                }
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            child.signal(9)?;
+            child.wait()?;
+            return result.and(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "shell did not exit",
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 pub(crate) fn spawn(
@@ -554,9 +629,9 @@ pub(crate) fn spawn(
     Err(denied.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
-pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
+fn command_directories(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
     let path = Path::new(name);
-    let dirs = if path.components().count() > 1
+    if path.components().count() > 1
         || name.as_encoded_bytes().contains(&b'/')
         || cfg!(windows) && name.as_encoded_bytes().contains(&b'\\')
     {
@@ -575,9 +650,13 @@ pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf
         } else {
             environment.search_path().map(|dir| cwd.join(dir)).collect()
         }
-    };
-    dirs.into_iter()
-        .flat_map(|dir| os::candidates(dir.join(path), environment))
+    }
+}
+
+pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
+    command_directories(name, cwd, environment)
+        .into_iter()
+        .flat_map(|dir| os::candidates(dir.join(name), environment))
         .collect()
 }
 
@@ -603,6 +682,23 @@ fn bare_commands_require_a_search_path() {
     assert!(paths(name, cwd, &env).contains(&bin.join(filename)));
     env.set("PATH", OsStr::new("."));
     assert!(paths(name, cwd, &env).contains(&cwd.join(filename)));
+}
+
+pub(crate) fn find_executable(
+    name: &OsStr,
+    cwd: &Path,
+    environment: &Environment,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows::find_executable(name, cwd, environment)
+    }
+    #[cfg(unix)]
+    {
+        paths(name, cwd, environment)
+            .into_iter()
+            .find(|p| p.is_file() && executable(p, environment))
+    }
 }
 
 pub fn executable(path: &Path, _environment: &Environment) -> bool {

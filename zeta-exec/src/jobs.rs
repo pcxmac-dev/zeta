@@ -335,6 +335,8 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     let argzero = read_field(&mut bytes)?;
     let options = read_field(&mut bytes)?;
     let automatic_fpath = read_field(&mut bytes)?;
+    let history = read_field(&mut bytes)?;
+    let definitions = read_field(&mut bytes)?;
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
@@ -356,8 +358,10 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         widget_refresh: None,
     };
     shell
-        .evaluate(prelude, "zsh", &fds, None)
+        .evaluate(prelude, "zsh", &fds)
         .map_err(|e| io::Error::other(e.message))?;
+    shell.history.restore_entries(history)?;
+    restore_worker_functions(&mut shell, definitions)?;
     shell.options = options
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -382,7 +386,7 @@ fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
     bytes.read_exact(&mut n)?;
     Ok(u32::from_le_bytes(n))
 }
-fn read_field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+pub(super) fn read_field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     let size = read_number(bytes)? as usize;
     let (field, rest) = bytes
         .split_at_checked(size)
@@ -390,6 +394,91 @@ fn read_field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     *bytes = rest;
     Ok(field)
 }
+pub(super) fn write_field(out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+    let size = u32::try_from(data.len()).map_err(|_| io::Error::other("worker field too large"))?;
+    out.extend(size.to_le_bytes());
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+// Carry ordinary definitions by name without executing an eval or autoload
+// command for each inherited entry. The prelude handles sticky modes, traces,
+// traps, non-default parser options and attached here-documents.
+fn write_worker_function(
+    out: &mut Vec<u8>,
+    name: &[u8],
+    function: &functions::Function,
+) -> io::Result<bool> {
+    use functions::FunctionKind;
+    if name.starts_with(b"TRAP")
+        || function.sticky.is_some()
+        || function.trace.local
+        || function.trace.nested
+    {
+        return Ok(false);
+    }
+    match &function.kind {
+        FunctionKind::Defined(d) if d.plain_worker_definition() => {
+            out.push(u8::from(d.no_alias));
+            write_field(out, name)?;
+            write_field(out, d.location.0.as_bytes())?;
+            out.extend((d.location.1 as u64).to_le_bytes());
+            write_field(out, &d.definition)?;
+        }
+        FunctionKind::Pending {
+            path: None,
+            ksh,
+            no_alias,
+        } => {
+            out.push(2 + u8::from(*no_alias) + 2 * u8::from(*ksh));
+            write_field(out, name)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) -> io::Result<()> {
+    use functions::{Function, FunctionCode, FunctionKind};
+    while let Some((&tag, rest)) = input.split_first() {
+        input = rest;
+        let name = read_field(&mut input)?;
+        let no_alias = tag & 1 != 0;
+        let kind = match tag {
+            0..=1 => {
+                let file =
+                    std::str::from_utf8(read_field(&mut input)?).map_err(io::Error::other)?;
+                let mut line = [0; 8];
+                input.read_exact(&mut line)?;
+                FunctionKind::Defined(Definition {
+                    location: (
+                        file.into(),
+                        usize::try_from(u64::from_le_bytes(line)).map_err(io::Error::other)?,
+                    ),
+                    no_alias,
+                    parse_options: Default::default(),
+                    definition: read_field(&mut input)?.into(),
+                    tree: FunctionCode::Inherited(Default::default()),
+                })
+            }
+            2..=5 => FunctionKind::Pending {
+                path: None,
+                ksh: tag >= 4,
+                no_alias,
+            },
+            _ => return Err(io::Error::other("invalid worker function record")),
+        };
+        shell.functions.insert(
+            name.into(),
+            Function {
+                kind,
+                sticky: None,
+                trace: Default::default(),
+            },
+        );
+    }
+    Ok(())
+}
+
 fn literal(buf: &mut Vec<u8>, value: &[u8]) {
     buf.push(b'\'');
     for &c in value {
@@ -487,7 +576,8 @@ impl Shell<'_> {
             }
         }
     }
-    pub(super) fn worker_source(&self) -> Vec<u8> {
+    pub(super) fn worker_source(&self, definitions: &mut Vec<u8>) -> Result<Vec<u8>> {
+        key_span!("worker", b"encode shell state");
         let mut src = vec![];
         if self.traps.get("INT").is_some_and(Vec::is_empty) {
             src.extend(b"trap '' INT\n");
@@ -495,11 +585,6 @@ impl Shell<'_> {
         for (name, dir) in &self.named_dirs {
             src.extend(b"hash -d -- ");
             literal(&mut src, &[name.as_slice(), b"=", dir.as_slice()].concat());
-            src.push(b'\n');
-        }
-        for entry in self.history.entries() {
-            src.extend(b"print -rs -- ");
-            literal(&mut src, &entry.command);
             src.push(b'\n');
         }
         for (name, p) in &self.variables {
@@ -510,7 +595,7 @@ impl Shell<'_> {
             src.push(b'\n');
         }
         for (name, func) in &self.functions {
-            if name == b"TRAPEXIT" {
+            if name == b"TRAPEXIT" || write_worker_function(definitions, name, func)? {
                 continue;
             }
             let start = src.len();
@@ -593,7 +678,7 @@ impl Shell<'_> {
             literal(&mut src, &[key.as_slice(), b"=", val].concat());
             src.push(b'\n');
         }
-        src
+        Ok(src)
     }
     pub(super) fn spawn_worker(
         &self,
@@ -652,13 +737,18 @@ impl Shell<'_> {
             .join(&0);
         let automatic_fpath = env::join_paths(self.automatic_fpath.iter())
             .map_err(|e| Fault::error(e.to_string()))?;
+        let history = self.history.encode_entries()?;
+        let mut definitions = Vec::new();
+        let prelude = self.worker_source(&mut definitions)?;
         for field in [
             &self.eval_context.join(":").into_bytes(),
             &self.invocation_name,
             &self.argzero,
             &options,
             automatic_fpath.as_encoded_bytes(),
-            &self.worker_source(),
+            &history,
+            &definitions,
+            &prelude,
         ] {
             let length =
                 u32::try_from(field.len()).map_err(|_| Fault::error("worker state too large"))?;
@@ -670,6 +760,7 @@ impl Shell<'_> {
         let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
         child_fds.insert(fd, Some(Arc::new(file)));
         let num = fd.to_string();
+        key_span!("worker", b"launch process");
         let child = platform::spawn(
             exe.as_os_str(),
             &[OsStr::new("--zeta-worker"), OsStr::new(&num)],

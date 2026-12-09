@@ -6,27 +6,80 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn function_copies_keep_their_tree_until_the_last_name_is_removed() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    let tree = |sh: &Shell<'_>, name: &[u8]| match &sh.functions[name].kind {
+        functions::FunctionKind::Defined(d) => Arc::downgrade(d.tree().unwrap()),
+        _ => panic!("expected a definition"),
+    };
+    sh.evaluate(b"f() { return 3; }; functions -c f g", "test", &fds)
+        .unwrap();
+    let original = tree(sh, b"f");
+    assert!(original.ptr_eq(&tree(sh, b"g")));
+    assert_eq!(sh.evaluate(b"f; f", "test", &fds).unwrap(), 3);
+    assert!(original.ptr_eq(&tree(sh, b"f")));
+    sh.evaluate(b"f() { return 4; }; unfunction g", "test", &fds)
+        .unwrap();
+    assert!(original.upgrade().is_none());
+    assert_eq!(sh.evaluate(b"f", "test", &fds).unwrap(), 4);
+}
+
+#[test]
+fn autoload_compiles_once_until_the_name_is_removed() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    let file = dir.path().join("sample");
+    fs::write(&file, "return 3").unwrap();
+    assert_eq!(
+        sh.evaluate(b"fpath=(.); autoload -Uz sample; sample", "test", &fds)
+            .unwrap(),
+        3
+    );
+    fs::write(&file, "return 7").unwrap();
+    assert_eq!(sh.evaluate(b"sample", "test", &fds).unwrap(), 3);
+    assert_eq!(
+        sh.evaluate(
+            b"unfunction sample; autoload -Uz sample; sample",
+            "test",
+            &fds
+        )
+        .unwrap(),
+        7
+    );
+}
+
+#[test]
 fn nested_scripts_reuse_the_callers_unmodified_bindings() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     let shell = &mut session.shell;
     shell
-        .evaluate(
-            b"untouched=payload; f() { changed=yes; }",
-            "setup",
-            &fds,
-            None,
-        )
+        .evaluate(b"untouched=payload; f() { changed=yes; }", "setup", &fds)
         .unwrap();
     let storage = |sh: &Shell<'_>| match &sh.variables["untouched"].data {
         Data::Scalar(v) => v.as_ptr(),
         _ => unreachable!(),
     };
     let before = storage(shell);
-    shell.evaluate(b"f", "test", &fds, None).unwrap();
+    shell.evaluate(b"f", "test", &fds).unwrap();
     assert_eq!(before, storage(shell));
     assert_eq!(shell.get("changed").unwrap().scalar(), b"yes");
+}
+
+#[test]
+fn history_pattern_selects_the_newest_matching_entry() {
+    expect(
+        r#"zmodload zsh/parameter; print -rs -- 'echo one'; print -rs -- 'echo two'
+        print -r -- "${history[(r)echo *]}" "${history[(r)missing]:-absent}""#,
+        0,
+        "echo two absent\n",
+    );
 }
 
 #[test]
@@ -154,7 +207,7 @@ fn command_table_caches_misses_until_rehash_or_path_change() {
     let shell = &mut session.shell;
     let fds = Descriptors::new();
     let evaluate =
-        |s: &mut Shell<'_>, code: &str| s.evaluate(code.as_bytes(), "test", &fds, None).unwrap();
+        |s: &mut Shell<'_>, code: &str| s.evaluate(code.as_bytes(), "test", &fds).unwrap();
     assert_eq!(
         evaluate(shell, "path=(first); [[ -z ${commands[tool.EXE]} ]]"),
         0
@@ -535,14 +588,37 @@ fn sticky_autoload_parses_and_runs_under_registration_options() {
 }
 
 #[test]
+fn worker_inherits_callable_copies_and_pending_functions() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    parent
+        .shell
+        .evaluate(
+            b"f() { return 7 }; functions -c f g; autoload -Uz future",
+            "setup",
+            &fds,
+        )
+        .unwrap();
+    let mut packet = Vec::new();
+    parent.shell.worker_source(&mut packet).unwrap();
+    let mut child = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    jobs::restore_worker_functions(&mut child.shell, &packet).unwrap();
+    assert_eq!(child.shell.evaluate(b"g; f", "worker", &fds).unwrap(), 7);
+    assert!(matches!(
+        child.shell.functions[b"future".as_slice()].kind,
+        functions::FunctionKind::Pending { no_alias: true, .. }
+    ));
+}
+#[test]
 fn worker_preamble_preserves_sticky_and_trace_attributes() {
     let dir = tempdir().unwrap();
     let fds: Descriptors = (0..3)
         .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
-    session.shell.evaluate(b"emulate zsh -o extendedglob -c 'f() { [[ -o extendedglob ]] && print sticky; }'; functions -t f", "parent", &fds, None).unwrap();
-    let mut preamble = session.shell.worker_source();
+    session.shell.evaluate(b"emulate zsh -o extendedglob -c 'f() { [[ -o extendedglob ]] && print sticky; }'; functions -t f", "parent", &fds).unwrap();
+    let mut preamble = session.shell.worker_source(&mut Vec::new()).unwrap();
     preamble.extend(b"PS4='+%N> '; f");
     let (status, out, err) = eval_at(std::str::from_utf8(&preamble).unwrap(), dir.path());
     assert_eq!(status.last, 0);
@@ -3209,7 +3285,6 @@ fn compound_foreground_tails_only_copy_back_supported_state() {
             b"consume() { read value; echo \"$value\"; }; recurse() { recurse; };",
             "test",
             &s.fds,
-            None,
         )
         .unwrap();
     for (code, supported) in [
@@ -3249,7 +3324,6 @@ fn pipeline_assignments_survive_the_worker_boundary() {
             b"value=one; read -A list <<< 'x y'; ( value=private ); final=$value",
             "test",
             &parent.fds,
-            None,
         )
         .unwrap();
     packet.as_ref().write_all(&80u32.to_le_bytes()).unwrap();

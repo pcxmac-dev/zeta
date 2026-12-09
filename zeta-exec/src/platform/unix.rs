@@ -718,6 +718,9 @@ impl Pty {
         self.1
     }
     pub(crate) fn open(echo: bool) -> io::Result<(Self, File, File)> {
+        Self::open_sized(echo, 80, 24)
+    }
+    pub(super) fn open_sized(echo: bool, cols: u16, rows: u16) -> io::Result<(Self, File, File)> {
         // Open the slave in the new session via spawn file actions. Opening it
         // in the parent would not make it the child's controlling terminal.
         unsafe {
@@ -743,8 +746,8 @@ impl Pty {
                 return Err(io::Error::last_os_error());
             }
             let size = libc::winsize {
-                ws_col: 80,
-                ws_row: 24,
+                ws_col: cols,
+                ws_row: rows,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };

@@ -219,8 +219,7 @@ impl Shell<'_> {
             let functions::FunctionKind::Defined(def) = &function.kind else {
                 return None;
             };
-            let source = zeta_parse::decode_source(&def.definition);
-            let script = zeta_parse::parse(&source).ok()?;
+            let script = def.tree().ok()?.borrow_dependent();
             let [item] = script.list.as_slice() else {
                 return None;
             };

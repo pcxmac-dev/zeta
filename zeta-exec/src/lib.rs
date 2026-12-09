@@ -1,5 +1,13 @@
 // Follows zsh Src/exec.c (execlist, execpline, execpline2) and Src/jobs.c
 // (storepipestats). Paul Falstad's zsh notice applies; see LICENSE.md.
+#[cfg(feature = "trace-keys")]
+mod keytrace;
+macro_rules! key_span {
+    ($category:expr, $label:expr) => {
+        #[cfg(feature = "trace-keys")]
+        let _span = crate::keytrace::span($category, $label);
+    };
+}
 mod arithmetic;
 mod builtins;
 mod expansion;
@@ -24,6 +32,8 @@ pub use noexec::check_noexec;
 mod params;
 mod pattern;
 mod platform;
+#[cfg(feature = "pty-driver")]
+pub use platform::drive_pty;
 mod redirect;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;
@@ -188,11 +198,12 @@ struct Definition {
     no_alias: bool,
     parse_options: zeta_parse::Options,
     definition: Arc<[u8]>,
-    documents: Vec<zeta_lex::heredoc::HereDoc>,
+    tree: functions::FunctionCode,
 }
 
 #[derive(Clone)]
 struct Runtime {
+    pattern_cache: Arc<std::sync::Mutex<pattern::Cache>>,
     command_cache: Arc<std::sync::Mutex<Option<modules::CommandCache>>>,
     automatic_fpath: Arc<HashSet<PathBuf>>,
     source_trace_fd: Option<Arc<std::fs::File>>,
@@ -231,7 +242,7 @@ struct Runtime {
     buffer_stack: Vec<(Vec<u8>, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
-    functions: HashMap<Vec<u8>, functions::Function>,
+    functions: BTreeMap<Vec<u8>, functions::Function>,
     callstack: Vec<CallFrame>,
     aliases: BTreeMap<Vec<u8>, Vec<u8>>,
     global_aliases: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -297,6 +308,12 @@ enum ErrorSuppression {
 }
 
 impl Runtime {
+    fn trap_functions(&self) -> impl Iterator<Item = (&Vec<u8>, &functions::Function)> {
+        use std::ops::Bound::{Excluded, Included};
+        self.functions
+            .range::<[u8], _>((Included(b"TRAP".as_slice()), Excluded(b"TRAQ".as_slice())))
+    }
+
     fn parser_options(&self) -> zeta_parse::Options {
         zeta_parse::Options {
             ksh_glob: self.options.contains("kshglob"),
@@ -660,6 +677,7 @@ fn runtime_from_environment(
         );
     }
     Runtime {
+        pattern_cache: Default::default(),
         command_cache: Default::default(),
         automatic_fpath: Arc::new(automatic_fpath),
         named_dirs: BTreeMap::new(),
@@ -701,7 +719,7 @@ fn runtime_from_environment(
         active_event: None,
         cwd,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
-        functions: HashMap::new(),
+        functions: BTreeMap::new(),
         callstack: vec![],
         aliases: BTreeMap::new(),
         global_aliases: BTreeMap::new(),
@@ -837,7 +855,7 @@ impl<'a> Shell<'a> {
         }
         self.push_frame(path.as_bytes(), (path.into(), 0));
         self.eval_context.push("file".into());
-        let result = self.evaluate(source, path, fds, None);
+        let result = self.evaluate(source, path, fds);
         self.eval_context.pop();
         self.callstack.pop();
         self.argzero = saved;
@@ -847,21 +865,15 @@ impl<'a> Shell<'a> {
         }
         result
     }
-    fn evaluate(
-        &mut self,
-        bytes: &[u8],
-        name: &str,
-        fds: &Descriptors,
-        function: Option<&Definition>,
-    ) -> Result<i32> {
-        let bytes = if function.is_none() {
-            self.alias_input(bytes)?
-        } else {
-            bytes.into()
-        };
+    fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
+        let bytes = self.alias_input(bytes)?;
         let source = zeta_parse::decode_source(&bytes);
-        let options = function.map_or_else(|| self.parser_options(), |def| def.parse_options);
-        let mut script = match zeta_parse::parse_with(&source, options) {
+        let options = self.parser_options();
+        let parsed = {
+            key_span!("parse", name.as_bytes());
+            zeta_parse::parse_with(&source, options)
+        };
+        let script = match parsed {
             Ok(script) => script,
             Err(error) => {
                 let line = 1 + source[..error.offset]
@@ -872,41 +884,32 @@ impl<'a> Shell<'a> {
                 return Ok(1);
             }
         };
-        if let Some(def) = function {
-            script.documents.clone_from(&def.documents);
-        }
         let line = self.line;
         let start = if self.in_trap && self.eval_context.last().is_some_and(|s| s == "trap") {
             self.line
         } else {
             1
         };
-        let result = self.evaluate_script(
-            &script,
-            &source,
-            name,
-            fds,
-            function.is_none().then_some(start),
-            options,
-        );
+        let result = self.evaluate_script(&script, &source, name, fds, Some(start), options);
         self.line = line;
         result
     }
     fn evaluate_script(
         &mut self,
         script: &Script<'_>,
-        source: &zeta_parse::DecodedSource<'_>,
+        source: &impl ParseSource,
         name: &str,
         fds: &Descriptors,
         start_line: Option<usize>,
         parse_options: zeta_parse::Options,
     ) -> Result<i32> {
+        let (source, encoding) = source.source();
         let mut nested = Shell {
             script,
             source,
             first_line: start_line.unwrap_or(0),
             parse_options,
-            encoding: source.encoding(),
+            encoding,
             name,
             state: ShellState::Borrowed(&mut self.state),
             widget_refresh: self.widget_refresh.clone(),
@@ -915,9 +918,13 @@ impl<'a> Shell<'a> {
         let result = (|| {
             if start_line.is_none() {
                 let cmd = &script.list[0].first.commands[0];
-                let Form::Function { body, .. } = &cmd.form else {
+                let Form::Function {
+                    definition, body, ..
+                } = &cmd.form
+                else {
                     return Err(Fault::error("invalid function definition"));
                 };
+                nested.source = definition;
                 let mut io = Redirections::new(fds.clone(), Connected::new());
                 let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
                     let owner = nested.owns_process;
@@ -1666,20 +1673,29 @@ impl<'a> Shell<'a> {
                     self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
-                for key in self.expand_words(names, fds)? {
-                    let saved = Definition {
-                        location: location.clone(),
-                        no_alias: self.no_alias,
-                        parse_options: self.parse_options,
-                        definition: word::bytes(definition, self.encoding).into(),
-                        documents: self.script.documents[documents.clone()].to_vec(),
-                    };
+                let keys = self.expand_words(names, fds)?;
+                let saved = Definition {
+                    location,
+                    no_alias: self.no_alias,
+                    parse_options: self.parse_options,
+                    definition: word::bytes(definition, self.encoding).into(),
+                    tree: functions::FunctionCode::Parsed(
+                        functions::FunctionTree::compile(
+                            definition,
+                            self.encoding,
+                            self.parse_options,
+                            Some(&self.script.documents[documents.clone()]),
+                        )
+                        .map_err(|e| Fault::error(e.message))?,
+                    ),
+                };
+                for key in keys {
                     let mut attrs = self.functions.get(&key).map_or(trace, |f| f.trace);
                     attrs.local |= trace.local;
                     self.define_function(
                         key,
                         functions::Function {
-                            kind: functions::FunctionKind::Defined(saved),
+                            kind: functions::FunctionKind::Defined(saved.clone()),
                             sticky: self.sticky.clone(),
                             trace: attrs,
                         },
@@ -1929,9 +1945,7 @@ impl<'a> Shell<'a> {
         }
         let saved_traps = self.traps.clone();
         let saved_funcs = self
-            .functions
-            .iter()
-            .filter(|(k, _)| k.starts_with(b"TRAP"))
+            .trap_functions()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect::<Vec<_>>();
         let exit = self.traps.remove("EXIT");
@@ -1949,7 +1963,13 @@ impl<'a> Shell<'a> {
         let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
         if self.options.contains("localtraps") {
             self.traps = saved_traps;
-            self.functions.retain(|k, _| !k.starts_with(b"TRAP"));
+            let local: Vec<_> = self
+                .trap_functions()
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in local {
+                self.functions.remove(&name);
+            }
             self.functions.extend(saved_funcs);
             if self.host.is_some() {
                 for &sig in signals::NAMES {

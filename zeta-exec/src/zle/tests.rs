@@ -63,7 +63,7 @@ fn session() -> Interactive {
 fn eval(s: &mut Interactive, source: &str) {
     let result = s
         .shell
-        .evaluate(source.as_bytes(), "test", &s.fds, None)
+        .evaluate(source.as_bytes(), "test", &s.fds)
         .unwrap_or_else(|err| panic!("{source}: {err:?}"));
     assert_eq!(result, 0, "{source}: {}", output(s, 2));
 }
@@ -148,6 +148,7 @@ fn readable_fd_dispatches_without_typing_and_can_unregister_itself() {
     play(&mut s, &mut term, false);
     assert_eq!(s.shell.get("result").unwrap().scalar(), b"hello");
     assert!(s.shell.fd_handlers.is_empty());
+    assert_eq!(term.waits.first(), Some(&Some(Duration::ZERO)));
     assert_eq!(output(&s, 2), "");
 }
 #[test]

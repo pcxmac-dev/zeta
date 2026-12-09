@@ -15,6 +15,7 @@ pub(super) struct Decoder {
 pub(super) enum Key {
     Bound(Vec<u8>, Binding),
     Resize,
+    Poll,
     Eof,
 }
 impl Decoder {
@@ -126,14 +127,14 @@ impl Decoder {
         base: &Map,
         local: Option<&Map>,
         wait: Option<Duration>,
-        poll: bool,
+        poll: Option<Duration>,
     ) -> io::Result<Key> {
         let b = loop {
-            match self.read(t, poll.then_some(Duration::from_millis(25)))? {
+            match self.read(t, poll)? {
                 Input::Byte(b) => break b,
                 Input::Eof => return Ok(Key::Eof),
                 Input::Resize => return Ok(Key::Resize),
-                Input::Timeout if poll => return Ok(Key::Resize),
+                Input::Timeout if poll.is_some() => return Ok(Key::Poll),
                 Input::Timeout => {}
             }
         };

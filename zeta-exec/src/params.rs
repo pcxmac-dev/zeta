@@ -27,11 +27,14 @@ impl Data {
         }
     }
     pub fn scalar(self) -> Vec<u8> {
-        self.fields().join(&b' ')
+        match self {
+            Self::Scalar(bytes) => bytes,
+            other => other.fields().join(&b' '),
+        }
     }
     pub fn length(&self) -> usize {
         match self {
-            Self::Scalar(s) => characters(s).len(),
+            Self::Scalar(s) => std::str::from_utf8(s).map_or(s.len(), |text| text.chars().count()),
             Self::Array(a) => a.len(),
             Self::Association(h) => h.len(),
         }
@@ -182,7 +185,7 @@ pub(crate) fn identifier(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_ascii_digit()) && zeta_lex::base_identifier(name)
 }
 
-fn subscript_range(sub: &str) -> Option<(&str, &str)> {
+pub(super) fn subscript_range(sub: &str) -> Option<(&str, &str)> {
     if !sub.contains(',') {
         return None;
     }

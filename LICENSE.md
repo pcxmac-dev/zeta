@@ -328,3 +328,8 @@ The software provided hereunder is on an "as is" basis, and Sven
 Wishnowsky, Clint Adams and the Zsh Development Group have no obligation
 to provide maintenance, support, updates, enhancements, or modifications.
 ~~~
+
+## self_cell
+
+The function cache uses self_cell by Lukas Bergdoll under the Apache License, Version 2.0.
+The licence is included in [LICENSE-self_cell](LICENSE-self_cell).

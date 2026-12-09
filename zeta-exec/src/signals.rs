@@ -207,7 +207,7 @@ impl Shell<'_> {
         self.in_trap = true;
         self.eval_context.push("trap".into());
         let result = if let Some(body) = body {
-            self.evaluate(&body, self.name, fds, None)
+            self.evaluate(&body, self.name, fds)
         } else {
             let n = NAMES
                 .iter()

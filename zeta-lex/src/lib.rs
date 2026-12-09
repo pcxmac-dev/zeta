@@ -2,7 +2,7 @@
 pub mod heredoc;
 mod word;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub interactive: bool,
     pub interactive_comments: bool,

@@ -786,7 +786,7 @@ impl Shell<'_> {
             output.insert(1, Some(Arc::new(file)));
             let mut child = self.subshell(false);
             child.eval_context.push("equalsubst".into());
-            child.last = child.evaluate(code, self.name, &output, None)?;
+            child.last = child.evaluate(code, self.name, &output)?;
             child.dispatch_trap("EXIT", &output);
             child.close_redirections()?;
             let name = word::directory_bytes(&path);
@@ -829,7 +829,7 @@ impl Shell<'_> {
             }
             child.options.remove("cshnullcmd");
         }
-        child.last = child.evaluate(code, self.name, &cloned, None)?;
+        child.last = child.evaluate(code, self.name, &cloned)?;
         child.dispatch_trap("EXIT", &cloned);
         child.close_redirections()?;
         let status = child.last;
@@ -1657,13 +1657,44 @@ impl Shell<'_> {
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
         let mut target = name;
-        let mut value = if keyed_table {
+        let history_lookup = name == "history"
+            && rest.starts_with("[(r)")
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name);
+        let mut value = if history_lookup {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];
-            if sub.starts_with('(') || matches!(sub, "*" | "@") {
+            target = &expr[..n + end];
+            rest = &rest[end..];
+            if params::subscript_range(&sub[3..]).is_some() {
+                let values = self
+                    .history
+                    .entries()
+                    .iter()
+                    .rev()
+                    .map(|e| e.command.clone())
+                    .collect();
+                self.subscript(Data::Array(values), sub, fds)?
+            } else {
+                let pattern = self
+                    .parameter_pattern(&sub[3..], fds, PatternUse::Subscript)?
+                    .0;
+                let pat = self.compile_pattern(&pattern)?;
+                self.history
+                    .entries()
+                    .iter()
+                    .rev()
+                    .find(|e| pat.matches(&e.command))
+                    .map(|e| Data::Scalar(e.command.clone()))
+            }
+        } else if keyed_table {
+            let end = balanced(rest, '[', ']')?;
+            let sub = &rest[1..end - 1];
+            let literal = sub.strip_prefix("(e)").filter(|_| !flags.contains('k'));
+            if literal.is_none() && (sub.starts_with('(') || matches!(sub, "*" | "@")) {
                 self.get(name)
             } else {
-                let key = self.association_key(sub, fds)?;
+                let key = self.association_key(literal.unwrap_or(sub), fds)?;
                 let entry = match name {
                     "commands" => self.command_paths().get(&key).cloned(),
                     "aliases" => self.aliases.get(&key).cloned(),
@@ -1712,20 +1743,6 @@ impl Shell<'_> {
             let sub = &rest[1..end - 1];
             separate |= sub == "@";
             rest = &rest[end..];
-            if target == "history"
-                && sub.starts_with("(r)")
-                && !self.variables.contains_key(name)
-                && value.is_some()
-            {
-                value = Some(Data::Array(
-                    self.history
-                        .entries()
-                        .iter()
-                        .rev()
-                        .map(|e| e.command.clone())
-                        .collect(),
-                ));
-            }
             target = &expr[..expr.len() - rest.len()];
             value = if sub == "*" || sub == "@" {
                 value

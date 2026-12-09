@@ -895,9 +895,7 @@ impl Shell<'_> {
                 source.extend(expansion::dollar_quote(arg, false));
             }
             self.active_aliases.insert(alias.clone());
-            let result = self
-                .evaluate(&source, self.name, fds, None)
-                .map(Stage::Finished);
+            let result = self.evaluate(&source, self.name, fds).map(Stage::Finished);
             self.active_aliases.remove(&alias);
             result
         } else {
@@ -1655,7 +1653,7 @@ impl Shell<'_> {
                 } else {
                     "(eval)"
                 };
-                let result = self.evaluate(&args.join(&b' '), name, fds, None);
+                let result = self.evaluate(&args.join(&b' '), name, fds);
                 self.eval_line = saved_line;
                 self.eval_context.pop();
                 self.in_eval = outer;
@@ -2223,11 +2221,10 @@ impl Shell<'_> {
         name: &std::ffi::OsStr,
         default_path: bool,
     ) -> Option<PathBuf> {
+        key_span!("find command", name.as_encoded_bytes());
         let mut env = self.environment.clone();
         env.use_default_path = default_path;
-        platform::paths(name, &self.cwd, &env)
-            .into_iter()
-            .find(|p| p.is_file() && platform::executable(p, &self.environment))
+        platform::find_executable(name, &self.cwd, &env)
     }
     fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut args = args;

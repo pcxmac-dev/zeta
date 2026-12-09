@@ -200,6 +200,7 @@ impl Redirections {
                 let (read, write) = platform::pipe()?;
                 let mut fds = self.fds.clone();
                 fds.insert(1, Some(Arc::new(write)));
+                key_span!("spawn", b"process substitution");
                 let child = shell.spawn_worker(
                     &word::bytes(code, shell.encoding),
                     fds,
