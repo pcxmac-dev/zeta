@@ -113,18 +113,24 @@ pub(crate) fn locale_info(env: &Environment) -> BTreeMap<Vec<u8>, Vec<u8>> {
     result
 }
 
-pub(super) fn inherited() -> io::Result<Descriptors> {
-    let mut table = Descriptors::new();
-    // Linux exposes inherited shell descriptors as well as standard streams.
-    // Ignore CLOEXEC handles belonging to the interpreter (including read_dir).
+fn open_descriptors() -> io::Result<Vec<i32>> {
+    let mut open = Vec::new();
     for entry in std::fs::read_dir("/proc/self/fd")? {
-        let Some(fd) = entry?
+        if let Some(fd) = entry?
             .file_name()
             .to_str()
             .and_then(|s| s.parse::<i32>().ok())
-        else {
-            continue;
-        };
+        {
+            open.push(fd);
+        }
+    }
+    Ok(open)
+}
+
+pub(super) fn inherited() -> io::Result<Descriptors> {
+    let mut table = Descriptors::new();
+    // Ignore CLOEXEC handles belonging to the interpreter (including read_dir).
+    for fd in open_descriptors()? {
         // SAFETY: fcntl returns EBADF if a descriptor is no longer live.
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
             continue;
@@ -600,10 +606,61 @@ pub(crate) fn single_threaded() -> bool {
         .is_ok_and(|mut tasks| matches!(tasks.next(), Some(Ok(_))) && tasks.next().is_none())
 }
 
+// Only in the single-threaded fork child. The interrupted interpreter and its
+// File owners stay on the parent stack until _exit. Start the evaluator with
+// fresh owners at the logical redirection numbers (which can overlap sources).
+unsafe fn substitution_fds(
+    fds: &Descriptors,
+    inventory: impl FnOnce() -> io::Result<Vec<i32>>,
+) -> io::Result<Descriptors> {
+    let mut copies = Vec::new();
+    let mut reserved = Vec::new();
+    for (&fd, file) in fds {
+        if let Some(file) = file {
+            loop {
+                let copy = duplicate(file.as_raw_fd(), 3)?;
+                if !matches!(fds.get(&copy.as_raw_fd()), Some(Some(_))) {
+                    copies.push((fd, copy));
+                    break;
+                }
+                // Reserve a vacant target until all source copies are safe.
+                // A valid user fd can already be at the process's upper limit.
+                reserved.push(copy);
+            }
+        }
+    }
+    drop(reserved);
+    for (fd, source) in &copies {
+        if unsafe { libc::dup2(source.as_raw_fd(), *fd) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if *fd > 2 && unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    drop(copies);
+    for fd in inventory()? {
+        if !matches!(fds.get(&fd), Some(Some(_))) {
+            unsafe { libc::close(fd) };
+        }
+    }
+    Ok(fds
+        .iter()
+        .map(|(&fd, file)| {
+            (
+                fd,
+                file.as_ref()
+                    .map(|_| Arc::new(unsafe { File::from_raw_fd(fd) })),
+            )
+        })
+        .collect())
+}
+
 pub(crate) fn fork_substitution(
     reader: File,
+    output: &Descriptors,
     group: bool,
-    run: impl FnOnce(BlockedSignals) -> i32,
+    run: impl FnOnce(BlockedSignals, &Descriptors) -> i32,
 ) -> io::Result<(Child, File)> {
     // Caller owns the process and has checked that no other thread exists.
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
@@ -612,7 +669,7 @@ pub(crate) fn fork_substitution(
         // Exercise the real child continuation in an isolated Shell with no
         // host signal handlers. Stop at the native process boundary.
         assert!(!group);
-        assert_eq!(run(blocked), 0);
+        assert_eq!(run(blocked, output), 0);
         return Err(io::Error::other("simulated substitution fork"));
     }
     let pid = unsafe { libc::fork() };
@@ -630,8 +687,16 @@ pub(crate) fn fork_substitution(
                 libc::signal(libc::SIGQUIT, libc::SIG_IGN);
             }
         }
-        let status =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(blocked))).unwrap_or(1);
+        let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let isolate = || unsafe { substitution_fds(output, open_descriptors) };
+            #[cfg(feature = "trace-keys")]
+            let isolate = || crate::keytrace::isolate_fork(isolate);
+            match isolate() {
+                Ok(fds) => run(blocked, &fds),
+                Err(_) => 1,
+            }
+        }))
+        .unwrap_or(1);
         unsafe { libc::_exit(status) };
     }
     if group {
@@ -639,6 +704,46 @@ pub(crate) fn fork_substitution(
         unsafe { libc::setpgid(pid, pid) };
     }
     Ok((Child(pid), reader))
+}
+
+#[cfg(test)]
+#[test]
+fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
+    use std::{
+        io::{Read, Write},
+        os::fd::IntoRawFd,
+    };
+    let (mut coproc, writer) = pipe().unwrap();
+    let (mut output, producer) = pipe().unwrap();
+    let unused = writer.into_raw_fd();
+    // Reserve real target numbers owned only by this test. Scope the inventory
+    // to them so the same remap and sweep can run inside the Rust test process.
+    let target = duplicate(producer.as_raw_fd(), 10).unwrap().into_raw_fd();
+    let closed = duplicate(producer.as_raw_fd(), 10).unwrap().into_raw_fd();
+    let fds = Descriptors::from([
+        (target, Some(Arc::new(producer))),
+        (closed, None),
+        (i32::MAX, None),
+    ]);
+    let child = unsafe { substitution_fds(&fds, || Ok(vec![unused, target, closed])) }.unwrap();
+    assert!(
+        ready(&coproc, std::time::Duration::ZERO).unwrap(),
+        "coproc still has a writer"
+    );
+    assert_eq!(coproc.read(&mut [0]).unwrap(), 0);
+    assert!(child[&closed].is_none());
+    child[&target].as_deref().unwrap().write_all(b"x").unwrap();
+    let mut byte = [0];
+    assert!(ready(&output, std::time::Duration::ZERO).unwrap());
+    output.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"x");
+    drop(child);
+    drop(fds);
+    assert!(
+        ready(&output, std::time::Duration::ZERO).unwrap(),
+        "closed redirection survived"
+    );
+    assert_eq!(output.read(&mut byte).unwrap(), 0);
 }
 
 pub(crate) struct Child(libc::pid_t);

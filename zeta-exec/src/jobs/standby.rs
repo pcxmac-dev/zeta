@@ -248,7 +248,7 @@ impl Shell<'_> {
         let (reader, writer) = platform::pipe()?;
         let group = self.options.contains("monitor");
         let slot = Arc::new(LaunchingSubstitution::new());
-        let mut launch = WorkerLaunch::capture(self, !group)?;
+        let mut launch = WorkerLaunch::capture(self, true)?;
         launch.env.launch_slot = Some(slot.clone());
         let mut inherited = fds.clone();
         inherited.insert(1, Some(Arc::new(writer)));

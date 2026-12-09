@@ -337,7 +337,6 @@ impl Shell<'_> {
                         effective,
                         launch,
                         pipeline_result.filter(|_| link.is_none()),
-                        false,
                     );
                 }
                 let mut shell = self.clone();
