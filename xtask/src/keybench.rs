@@ -68,13 +68,88 @@ struct Sample {
     child: Option<Vec<Duration>>,
 }
 
+#[derive(Clone, Copy)]
+struct Trial {
+    gap_ms: u64,
+    long_path: bool,
+    overlap: bool,
+}
+
+// Three reference sessions, the Windows preparation race, two typing rates,
+// and a long-PATH stress case at the faster rate.
+fn trials() -> impl Iterator<Item = Trial> {
+    [(150, false, false); 3]
+        .into_iter()
+        .chain(cfg!(windows).then_some((150, false, true)))
+        .chain([(50, false, false), (20, false, false), (20, true, false)])
+        .map(|(gap_ms, long_path, overlap)| Trial {
+            gap_ms,
+            long_path,
+            overlap,
+        })
+}
+
+fn bench_path(home: &Path, long_path: bool) -> io::Result<std::ffi::OsString> {
+    let mut paths = Vec::new();
+    if long_path {
+        for index in 0..64 {
+            let dir = home.join(format!("bin-{index}"));
+            fs::create_dir(&dir)?;
+            paths.push(dir);
+        }
+        #[cfg(unix)]
+        if Path::new("/mnt/c/Windows").is_dir() {
+            paths.extend(
+                [
+                    "/mnt/c/Windows",
+                    "/mnt/c/Windows/System32",
+                    "/mnt/c/Program Files",
+                ]
+                .map(PathBuf::from),
+            );
+        }
+    }
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+    env::join_paths(paths).map_err(io::Error::other)
+}
+
+fn fast_reader_times(rx: &Receiver<Packet>, sends: &[Instant]) -> io::Result<Vec<Duration>> {
+    let last_key = *sends.last().unwrap();
+    let deadline = last_key + Duration::from_secs(5);
+    let mut keys = vec![Duration::MAX; sends.len()];
+    let mut quiet_end = deadline;
+    loop {
+        match rx.recv_timeout(
+            quiet_end
+                .min(deadline)
+                .saturating_duration_since(Instant::now()),
+        ) {
+            Ok((when, _)) => {
+                let index = sends
+                    .partition_point(|&sent| sent <= when)
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("unsolicited output before fast typing"))?;
+                keys[index] = when - sends[index];
+                if when >= last_key {
+                    quiet_end = when + Duration::from_millis(150);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if quiet_end < deadline => return Ok(keys),
+            Err(_) => return Err(io::Error::other("missing or unsettled final key output")),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("terminal did not settle"));
+        }
+    }
+}
+
 fn measure(
     shell: &OsStr,
     reference: &Path,
     forks: &Path,
     powerline: bool,
     child_clock: bool,
-    overlap: bool,
+    trial: Trial,
 ) -> io::Result<Sample> {
     let home = tempfile::tempdir()?;
     for rc in ["zshrc", "zshenv"] {
@@ -100,8 +175,13 @@ fn measure(
         fs::File::create(&stamps)?;
     }
     let ready = home.path().join("preparing");
+    let path = bench_path(home.path(), trial.long_path)?;
     let env = [
-        ("ZETA_KEYBENCH_PREPARE", overlap.then(|| ready.as_os_str())),
+        ("PATH", Some(path.as_os_str())),
+        (
+            "ZETA_KEYBENCH_PREPARE",
+            trial.overlap.then(|| ready.as_os_str()),
+        ),
         (
             "ZETA_KEYBENCH_STAMPS",
             child_clock.then(|| stamps.as_os_str()),
@@ -132,7 +212,7 @@ fn measure(
         });
         let result = (|| {
             let start = settled(&rx, input, start, true)?;
-            if overlap {
+            if trial.overlap {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while !ready.is_file() {
                     if Instant::now() >= deadline {
@@ -142,15 +222,31 @@ fn measure(
                 }
             }
             let mut keys = Vec::new();
-            for &key in KEYS {
+            let mut sends = Vec::new();
+            for (index, &key) in KEYS.iter().enumerate() {
                 let sent = Instant::now();
                 #[cfg(windows)]
                 let begin = zeta_exec::zle::performance_nanos();
                 input.write_all(&[key])?;
-                keys.push(settled(&rx, input, sent, false)?);
+                sends.push(sent);
+                if trial.gap_ms == 150 {
+                    keys.push(settled(&rx, input, sent, false)?);
+                } else if index + 1 < KEYS.len() {
+                    thread::sleep(
+                        (sent + Duration::from_millis(trial.gap_ms))
+                            .saturating_duration_since(Instant::now()),
+                    );
+                }
                 #[cfg(windows)]
-                windows.push((begin, zeta_exec::zle::performance_nanos()));
+                windows.push(begin);
             }
+            if trial.gap_ms != 150 {
+                // Attribute output using the reader timestamps, even if ConPTY
+                // delivers several writes together. An empty window fails the gate.
+                keys = fast_reader_times(&rx, &sends)?;
+            }
+            #[cfg(windows)]
+            windows.push(zeta_exec::zle::performance_nanos());
             Ok(Sample {
                 start,
                 keys,
@@ -181,7 +277,13 @@ fn measure(
     #[cfg(windows)]
     let sample = if child_clock {
         Sample {
-            child: Some(child_latencies(&fs::read(stamps)?, &windows)?),
+            child: Some(child_latencies(
+                &fs::read(stamps)?,
+                &windows
+                    .windows(2)
+                    .map(|w| (w[0], w[1] - 1))
+                    .collect::<Vec<_>>(),
+            )?),
             ..sample
         }
     } else {
@@ -284,17 +386,18 @@ pub(super) fn run() -> io::Result<bool> {
     for powerline in [false, true] {
         let mut worst = vec![Duration::ZERO; KEYS.len()];
         let mut slowest_start = Duration::ZERO;
-        for run in 1..=if cfg!(windows) { 4 } else { 3 } {
-            let overlap = run == 4;
+        for (index, trial) in trials().enumerate() {
+            let run = index + 1;
+            println!("gap={} ms long_path={}", trial.gap_ms, trial.long_path);
             let sample = measure(
                 binary.as_os_str(),
                 &reference,
                 &forks,
                 powerline,
                 cfg!(windows),
-                overlap,
+                trial,
             )?;
-            if overlap {
+            if trial.overlap {
                 println!("Standby preparation overlap trial");
             }
             println!(
@@ -306,7 +409,11 @@ pub(super) fn run() -> io::Result<bool> {
                 sample
                     .keys
                     .iter()
-                    .map(|t| format!("{:.3}", t.as_secs_f64() * 1000.))
+                    .map(|t| if *t == Duration::MAX {
+                        "missing".into()
+                    } else {
+                        format!("{:.3}", t.as_secs_f64() * 1000.)
+                    })
                     .collect::<Vec<_>>()
                     .join(" ")
             );
@@ -335,8 +442,17 @@ pub(super) fn run() -> io::Result<bool> {
         if let Some(zsh) = &zsh {
             let mut native = Duration::ZERO;
             for _ in 0..3 {
-                native =
-                    native.max(measure(zsh, &reference, &forks, powerline, false, false)?.start);
+                native = native.max(
+                    measure(
+                        zsh,
+                        &reference,
+                        &forks,
+                        powerline,
+                        false,
+                        trials().next().unwrap(),
+                    )?
+                    .start,
+                );
             }
             println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
             pass &= slowest_start <= native;
@@ -395,4 +511,47 @@ fn gate_uses_the_platform_clock_and_keeps_the_worst_sample() {
     } else {
         assert_eq!(worst, [LIMIT * 4, LIMIT * 5]);
     }
+}
+
+#[test]
+fn gate_exercises_fast_keys_and_long_path() {
+    let cases: Vec<_> = trials().map(|t| (t.gap_ms, t.long_path)).collect();
+    for expected in [(20, false), (50, false), (150, false), (20, true)] {
+        assert!(cases.contains(&expected));
+    }
+}
+
+#[test]
+fn long_path_trial_searches_real_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = bench_path(tmp.path(), true).unwrap();
+    let dirs: Vec<_> = env::split_paths(&path).take(64).collect();
+    assert_eq!(dirs.len(), 64);
+    for (i, dir) in dirs.iter().enumerate() {
+        assert_eq!(dir, &tmp.path().join(format!("bin-{i}")));
+        assert!(dir.is_dir());
+    }
+}
+
+#[test]
+fn fast_gate_keeps_late_output_and_exposes_a_missing_key_window() {
+    let start = Instant::now() - Duration::from_secs(1);
+    let sends = [
+        start,
+        start + Duration::from_millis(20),
+        start + Duration::from_millis(40),
+    ];
+    let (tx, rx) = mpsc::channel();
+    for millis in [1, 41, 55] {
+        tx.send((start + Duration::from_millis(millis), vec![b'x']))
+            .unwrap();
+    }
+    assert_eq!(
+        fast_reader_times(&rx, &sends).unwrap(),
+        [
+            Duration::from_millis(1),
+            Duration::MAX,
+            Duration::from_millis(15)
+        ]
+    );
 }
