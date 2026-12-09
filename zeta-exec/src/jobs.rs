@@ -13,7 +13,7 @@ mod pipeline;
 #[cfg(windows)]
 mod standby;
 #[cfg(windows)]
-pub(super) use standby::Standby;
+pub(super) use standby::{LaunchingSubstitution, Standby};
 
 const ASYNC_SUBSTITUTION: u8 = 5;
 #[cfg(windows)]
@@ -34,12 +34,87 @@ struct WorkerState {
     invocation_name: Vec<u8>,
     argzero: Vec<u8>,
     positional: Vec<Vec<u8>>,
-    variables: SharedMap<String, Parameter>,
+    variables: params::Variables,
     functions: functions::Functions,
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
     global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
 }
+struct WorkerLaunch {
+    state: WorkerState,
+    cwd: PathBuf,
+    exe: PathBuf,
+    env: platform::Environment,
+    async_substitution: bool,
+}
+
+impl WorkerLaunch {
+    fn capture(sh: &Shell<'_>, async_substitution: bool) -> Result<Self> {
+        #[allow(unused_mut)]
+        let mut env = sh.child_environment();
+        #[cfg(unix)]
+        if async_substitution {
+            env.ignore_interrupt = true;
+            env.ignore_quit = true;
+        }
+        Ok(Self {
+            state: WorkerState::capture(sh),
+            cwd: sh.cwd.clone(),
+            exe: sh
+                .worker
+                .clone()
+                .ok_or_else(|| Fault::error("no zeta worker executable configured"))?,
+            env,
+            async_substitution,
+        })
+    }
+
+    fn spawn(
+        self,
+        source: &[u8],
+        mut child_fds: Descriptors,
+        launch: platform::Launch<'_>,
+        pipeline_result: Option<&Arc<std::fs::File>>,
+    ) -> Result<platform::Child> {
+        let async_substitution = self.async_substitution;
+        let mut file = tempfile::tempfile()?;
+        if let Some(result) = pipeline_result {
+            let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+            child_fds.insert(fd, Some(result.clone()));
+            file.write_all(&[3])?;
+            file.write_all(&fd.to_le_bytes())?;
+        } else {
+            file.write_all(&[match launch {
+                platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
+                _ if async_substitution => ASYNC_SUBSTITUTION,
+                _ => 0,
+            }])?;
+            #[cfg(windows)]
+            if let platform::Launch::Pty(pty) = launch {
+                let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+                child_fds.insert(fd, Some(pty.stop_reader.clone()));
+                file.write_all(&fd.to_le_bytes())?;
+            }
+        }
+        self.state.write(&mut file, async_substitution)?;
+        file.write_all(source)?;
+        file.rewind()?;
+        let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+        child_fds.insert(fd, Some(Arc::new(file)));
+        let num = fd.to_string();
+        key_span!("worker", b"launch process");
+        let child = platform::spawn(
+            self.exe.as_os_str(),
+            &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
+            &self.cwd,
+            &child_fds,
+            &self.env,
+            launch,
+        )?;
+        Ok(child)
+    }
+}
+
 impl WorkerState {
     fn capture(sh: &Shell<'_>) -> Self {
         Self {
@@ -63,7 +138,12 @@ impl WorkerState {
             named_dirs: sh.named_dirs.clone(),
         }
     }
-    fn source(&self, definitions: &mut Vec<u8>, associations: &mut Vec<u8>) -> Result<Vec<u8>> {
+    fn source(
+        &self,
+        async_signals: bool,
+        definitions: &mut Vec<u8>,
+        associations: &mut Vec<u8>,
+    ) -> Result<Vec<u8>> {
         key_span!("worker", b"encode shell state");
         let mut src = vec![];
         if self.ignore_interrupt {
@@ -103,7 +183,10 @@ impl WorkerState {
             src.push(b'\n');
         }
         for (name, func) in self.functions.iter() {
-            if name == b"TRAPEXIT" || write_worker_function(definitions, name, func)? {
+            if name == b"TRAPEXIT"
+                || async_signals && matches!(name.as_slice(), b"TRAPINT" | b"TRAPQUIT")
+                || write_worker_function(definitions, name, func)?
+            {
                 continue;
             }
             let start = src.len();
@@ -188,7 +271,7 @@ impl WorkerState {
         }
         Ok(src)
     }
-    fn write(&self, file: &mut impl Write) -> Result<()> {
+    fn write(&self, file: &mut impl Write, async_signals: bool) -> Result<()> {
         for n in [
             self.shell_pid,
             self.last_pid,
@@ -209,7 +292,7 @@ impl WorkerState {
         let history = self.history.encode_entries()?;
         let mut definitions = Vec::new();
         let mut associations = Vec::new();
-        let prelude = self.source(&mut definitions, &mut associations)?;
+        let prelude = self.source(async_signals, &mut definitions, &mut associations)?;
         for field in [
             &self.eval_context.join(":").into_bytes(),
             &self.invocation_name,
@@ -248,11 +331,12 @@ mod worker_associations {
         sh.variables.insert("attributed_assoc".into(), p);
         let mut associations = Vec::new();
         let prelude = WorkerState::capture(sh)
-            .source(&mut Vec::new(), &mut associations)
+            .source(false, &mut Vec::new(), &mut associations)
             .unwrap();
         assert!(!prelude.windows(11).any(|s| s == b"plain_assoc"));
         assert!(prelude.windows(16).any(|s| s == b"attributed_assoc"));
-        let expected = sh.variables.remove("plain_assoc").unwrap();
+        let expected = sh.variables.get("plain_assoc").unwrap().clone();
+        sh.variables.remove("plain_assoc");
         restore_worker_associations(sh, &associations).unwrap();
         assert!(sh.variables["plain_assoc"] == expected);
     }
@@ -260,6 +344,14 @@ mod worker_associations {
 
 // A terminal belongs to the foreground shell. A redirected input stays available
 // to a producer (including an explicitly closed descriptor).
+fn substitution_terminal(fds: &Descriptors, _env: &platform::Environment) -> bool {
+    #[cfg(test)]
+    if let Some(terminal) = _env.substitution_tty {
+        return terminal;
+    }
+    platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal)
+}
+
 fn substitution_stdin(fds: &mut Descriptors, monitored: bool, terminal: bool) -> io::Result<()> {
     if !monitored && terminal {
         let null = std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })?;
@@ -550,9 +642,13 @@ fn state_name(state: JobState) -> String {
 pub fn execute_worker(fd: i32) -> io::Result<i32> {
     #[cfg(feature = "trace-keys")]
     crate::keytrace::enable();
-    let mut fds = platform::inherited()?;
+    let fds = platform::inherited()?;
     #[cfg(unix)]
     platform::release_worker_descriptors(&fds);
+    execute_worker_with(fd, fds, true)
+}
+
+fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) -> io::Result<i32> {
     let mut bytes = vec![];
     let file = fds
         .remove(&fd)
@@ -617,7 +713,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         state.automatic_fpath = Arc::new(env::split_paths(paths).collect());
     }
     state.worker = Some(env::current_exe()?);
-    state.host = Some(Default::default());
+    state.host = install_handlers.then(Default::default);
     let mut shell = Shell {
         script: &script,
         source: &source,
@@ -692,7 +788,63 @@ pub(super) fn write_field(out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
 
 // Carry ordinary definitions by name without executing an eval or autoload
 // command for each inherited entry. The prelude handles sticky modes, traces,
-// traps, non-default parser options and attached here-documents.
+// traps and attached here-documents.
+fn write_parser_options(out: &mut Vec<u8>, opts: zeta_parse::Options) {
+    out.extend(
+        [
+            opts.interactive,
+            opts.interactive_comments,
+            opts.sh_glob,
+            opts.ksh_glob,
+            opts.ignore_braces,
+            opts.ignore_close_braces,
+            opts.csh_junkie_quotes,
+            opts.csh_junkie_loops,
+            opts.rc_quotes,
+            opts.posix_identifiers,
+            opts.short_loops,
+            opts.short_repeat,
+            opts.multi_func_def,
+        ]
+        .map(u8::from),
+    );
+}
+
+fn read_parser_options(input: &mut &[u8]) -> io::Result<zeta_parse::Options> {
+    let mut flags = [0; 13];
+    input.read_exact(&mut flags)?;
+    let [
+        interactive,
+        interactive_comments,
+        sh_glob,
+        ksh_glob,
+        ignore_braces,
+        ignore_close_braces,
+        csh_junkie_quotes,
+        csh_junkie_loops,
+        rc_quotes,
+        posix_identifiers,
+        short_loops,
+        short_repeat,
+        multi_func_def,
+    ] = flags.map(|v| v != 0);
+    Ok(zeta_parse::Options {
+        interactive,
+        interactive_comments,
+        sh_glob,
+        ksh_glob,
+        ignore_braces,
+        ignore_close_braces,
+        csh_junkie_quotes,
+        csh_junkie_loops,
+        rc_quotes,
+        posix_identifiers,
+        short_loops,
+        short_repeat,
+        multi_func_def,
+    })
+}
+
 fn write_worker_function(
     out: &mut Vec<u8>,
     name: &[u8],
@@ -712,6 +864,7 @@ fn write_worker_function(
             write_field(out, name)?;
             write_field(out, d.location.0.as_bytes())?;
             out.extend((d.location.1 as u64).to_le_bytes());
+            write_parser_options(out, d.parse_options);
             write_field(out, &d.definition)?;
         }
         FunctionKind::Pending {
@@ -766,7 +919,7 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
                         usize::try_from(u64::from_le_bytes(line)).map_err(io::Error::other)?,
                     ),
                     no_alias,
-                    parse_options: Default::default(),
+                    parse_options: read_parser_options(&mut input)?,
                     definition: read_field(&mut input)?.into(),
                     tree: FunctionCode::Inherited(Default::default()),
                 })
@@ -814,6 +967,7 @@ impl Shell<'_> {
     }
     fn ignore_substitution_signals(&mut self) -> Result<()> {
         for sig in ["INT", "QUIT"] {
+            self.functions.remove(format!("TRAP{sig}").as_bytes());
             self.traps.insert(sig.into(), Vec::new());
             self.sync_trap(sig)?;
         }
@@ -826,17 +980,14 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<std::fs::File> {
         #[cfg(windows)]
-        if let Some(standby) = self.standby.take()
-            && let Some((child, reader)) = standby.dispatch(self, code, fds)
-        {
-            self.substitution_child(child);
-            return Ok(reader);
+        if self.editor.is_some() {
+            return self.editor_substitution(code, fds);
         }
         let (reader, writer) = platform::pipe()?;
         let mut output = fds.clone();
         output.insert(1, Some(Arc::new(writer)));
         let group = self.options.contains("monitor");
-        let terminal = platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal);
+        let terminal = substitution_terminal(fds, &self.environment);
         substitution_stdin(&mut output, group, terminal)?;
         #[cfg(unix)]
         if self.owns_process && platform::single_threaded() {
@@ -969,7 +1120,7 @@ impl Shell<'_> {
     }
     #[cfg(test)]
     pub(super) fn worker_source(&self, definitions: &mut Vec<u8>) -> Result<Vec<u8>> {
-        WorkerState::capture(self).source(definitions, &mut Vec::new())
+        WorkerState::capture(self).source(false, definitions, &mut Vec::new())
     }
     pub(super) fn spawn_worker(
         &self,
@@ -983,59 +1134,19 @@ impl Shell<'_> {
     fn spawn_stage(
         &self,
         source: &[u8],
-        mut child_fds: Descriptors,
+        #[allow(unused_mut)] mut child_fds: Descriptors,
         launch: platform::Launch<'_>,
         pipeline_result: Option<&Arc<std::fs::File>>,
         async_substitution: bool,
     ) -> Result<platform::Child> {
         #[cfg(unix)]
         self.inherit_substitution_pipes(&mut child_fds)?;
-        let exe = self
-            .worker
-            .as_ref()
-            .ok_or_else(|| Fault::error("no zeta worker executable configured"))?;
-        let mut file = tempfile::tempfile()?;
-        if let Some(result) = pipeline_result {
-            let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
-            child_fds.insert(fd, Some(result.clone()));
-            file.write_all(&[3])?;
-            file.write_all(&fd.to_le_bytes())?;
-        } else {
-            file.write_all(&[match launch {
-                platform::Launch::Pty(pty) => 1 + u8::from(pty.echo()),
-                _ if async_substitution => ASYNC_SUBSTITUTION,
-                _ => 0,
-            }])?;
-            #[cfg(windows)]
-            if let platform::Launch::Pty(pty) = launch {
-                let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
-                child_fds.insert(fd, Some(pty.stop_reader.clone()));
-                file.write_all(&fd.to_le_bytes())?;
-            }
-        }
-        WorkerState::capture(self).write(&mut file)?;
-        file.write_all(source)?;
-        file.rewind()?;
-        let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
-        child_fds.insert(fd, Some(Arc::new(file)));
-        let num = fd.to_string();
-        key_span!("worker", b"launch process");
-        #[allow(unused_mut)]
-        let mut env = self.child_environment();
-        #[cfg(unix)]
-        if async_substitution {
-            env.ignore_interrupt = true;
-            env.ignore_quit = true;
-        }
-        let child = platform::spawn(
-            exe.as_os_str(),
-            &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
-            &self.cwd,
-            &child_fds,
-            &env,
+        WorkerLaunch::capture(self, async_substitution)?.spawn(
+            source,
+            child_fds,
             launch,
-        )?;
-        Ok(child)
+            pipeline_result,
+        )
     }
     pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
         if item.rest.is_empty()
@@ -1552,6 +1663,14 @@ impl Shell<'_> {
                     }
                     continue;
                 }
+                #[cfg(windows)]
+                if let Some(result) = self.signal_editor_substitution(pid.unsigned_abs(), sig) {
+                    if let Err(error) = result {
+                        self.kill_error(error.to_string(), fds);
+                        errors += 1;
+                    }
+                    continue;
+                }
                 if let Some(job) = self
                     .jobs
                     .entries
@@ -1753,8 +1872,12 @@ fn asynchronous_substitution_ignores_terminal_signals_and_only_detaches_a_tty() 
     let mut session = Interactive::with_io(dir.path().into(), fds, false).unwrap();
     session
         .shell
-        .traps
-        .insert("INT".into(), b"echo parent".into());
+        .evaluate(
+            b"TRAPINT() { :; }; TRAPQUIT() { :; }",
+            "test",
+            &Descriptors::new(),
+        )
+        .unwrap();
     let mut child = session.shell.subshell(false);
     child.ignore_substitution_signals().unwrap();
     for sig in ["INT", "QUIT"] {
@@ -1768,5 +1891,121 @@ fn asynchronous_substitution_ignores_terminal_signals_and_only_detaches_a_tty() 
         let env = child.child_environment();
         assert!(env.ignore_interrupt && env.ignore_quit);
     }
-    assert_eq!(session.shell.traps["INT"], b"echo parent");
+    for sig in [b"TRAPINT".as_slice(), b"TRAPQUIT"] {
+        assert!(!child.functions.contains_key(sig));
+        assert!(session.shell.functions.contains_key(sig));
+    }
+}
+
+#[cfg(test)]
+mod substitution_routes {
+    use super::*;
+    const SCRIPT: &[u8] = b"true <&0 || exit 17; trap >&9; print -r -- ${+functions[TRAPINT]}:${+functions[TRAPQUIT]} >&9";
+    const EXPECTED: &str = "trap -- '' INT\ntrap -- '' QUIT\n0:0\n";
+
+    fn parent() -> Interactive {
+        let mut session =
+            Interactive::with_io(env::current_dir().unwrap(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.host = None;
+        sh.options.remove("monitor");
+        sh.worker = Some("unused".into());
+        sh.environment.substitution_tty = Some(true);
+        sh.evaluate(
+            b"TRAPINT() { :; }; TRAPQUIT() { :; }",
+            "test",
+            &Descriptors::new(),
+        )
+        .unwrap();
+        session
+    }
+
+    fn check_output(mut file: &std::fs::File) {
+        file.rewind().unwrap();
+        let mut output = String::new();
+        file.read_to_string(&mut output).unwrap();
+        assert_eq!(output, EXPECTED);
+    }
+
+    #[test]
+    fn spawned_substitution_carries_the_launch_dispositions_and_worker_mode() {
+        let mut shell = parent();
+        let sh = &mut shell.shell;
+        sh.owns_process = false; // Select the spawn route on Unix too.
+        let capture = Arc::new(tempfile::tempfile().unwrap());
+        let fds = Descriptors::from([(9, Some(capture.clone()))]);
+        sh.environment.worker_probe = Some(Arc::new(|args, fds, env, launch| {
+            #[cfg(unix)]
+            {
+                assert!(env.ignore_interrupt && env.ignore_quit);
+                assert!(matches!(launch, platform::Launch::Inherited));
+            }
+            #[cfg(windows)]
+            {
+                let _ = env;
+                assert!(matches!(launch, platform::Launch::Group));
+            }
+            assert_eq!(platform::file(fds, 0).unwrap().read(&mut [0]).unwrap(), 0);
+            let fd = args[1].to_str().unwrap().parse().unwrap();
+            assert_eq!(execute_worker_with(fd, fds.clone(), false).unwrap(), 0);
+            io::Error::other("simulated worker launch")
+        }));
+        let error = sh.substitution_reader(SCRIPT, &fds).unwrap_err();
+        assert!(error.message.contains("simulated worker launch"));
+        check_output(&capture);
+        assert!(sh.functions.contains_key(b"TRAPINT".as_slice()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn standby_substitution_carries_the_async_worker_mode_through_restore() {
+        let mut shell = parent();
+        let sh = &mut shell.shell;
+        sh.owns_process = true;
+        let capture = Arc::new(tempfile::tempfile().unwrap());
+        let output = capture.clone();
+        let job = standby::Baseline::capture(sh)
+            .job(sh, SCRIPT)
+            .unwrap()
+            .unwrap();
+        sh.environment.worker_probe = Some(Arc::new(move |args, fds, _, launch| {
+            assert!(matches!(launch, platform::Launch::Group));
+            let mut fds = fds.clone();
+            let mut control = tempfile::tempfile().unwrap();
+            write_field_to_file(&mut control, &job);
+            fds.insert(10, Some(Arc::new(control)));
+            fds.insert(9, Some(output.clone()));
+            assert_eq!(platform::file(&fds, 0).unwrap().read(&mut [0]).unwrap(), 0);
+            let fd = args[1].to_str().unwrap().parse().unwrap();
+            assert_eq!(execute_worker_with(fd, fds, false).unwrap(), 0);
+            io::Error::other("simulated standby launch")
+        }));
+        let (_standby, launch) = sh.plan_standby(&Descriptors::new()).unwrap();
+        assert_eq!(
+            launch().unwrap_err().to_string(),
+            "simulated standby launch"
+        );
+        check_output(&capture);
+    }
+
+    #[cfg(windows)]
+    fn write_field_to_file(file: &mut std::fs::File, job: &[u8]) {
+        file.write_all(&(job.len() as u32).to_le_bytes()).unwrap();
+        file.write_all(job).unwrap();
+        file.rewind().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forked_substitution_removes_inherited_trap_functions() {
+        let mut shell = parent();
+        let sh = &mut shell.shell;
+        sh.owns_process = true;
+        let output = Arc::new(tempfile::tempfile().unwrap());
+        let fds = Descriptors::from([(9, Some(output.clone()))]);
+        platform::SIMULATE_FORK.set(true);
+        let error = sh.substitution_reader(SCRIPT, &fds).unwrap_err();
+        assert!(error.message.contains("simulated substitution fork"));
+        check_output(&output);
+    }
 }

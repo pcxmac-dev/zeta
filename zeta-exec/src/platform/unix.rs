@@ -586,9 +586,16 @@ fn signal_is_ignored(sig: i32) -> io::Result<bool> {
     }
 }
 
+#[cfg(test)]
+thread_local!(pub(crate) static SIMULATE_FORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 // Only the standalone interpreter can establish that it is the sole thread.
 // Embedded sessions and concurrent pipeline/relay evaluation use spawn+exec.
 pub(crate) fn single_threaded() -> bool {
+    #[cfg(test)]
+    if SIMULATE_FORK.get() {
+        return true;
+    }
     std::fs::read_dir("/proc/self/task")
         .is_ok_and(|mut tasks| matches!(tasks.next(), Some(Ok(_))) && tasks.next().is_none())
 }
@@ -600,6 +607,14 @@ pub(crate) fn fork_substitution(
 ) -> io::Result<(Child, File)> {
     // Caller owns the process and has checked that no other thread exists.
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
+    #[cfg(test)]
+    if SIMULATE_FORK.replace(false) {
+        // Exercise the real child continuation in an isolated Shell with no
+        // host signal handlers. Stop at the native process boundary.
+        assert!(!group);
+        assert_eq!(run(blocked), 0);
+        return Err(io::Error::other("simulated substitution fork"));
+    }
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(io::Error::last_os_error());

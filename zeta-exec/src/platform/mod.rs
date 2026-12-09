@@ -24,6 +24,8 @@ use windows as os;
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
 pub(crate) use os::{cpu_times, resource_counters};
+#[cfg(all(unix, test))]
+pub(crate) use unix::SIMULATE_FORK;
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{get_limit, set_limit};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
@@ -41,7 +43,7 @@ pub(crate) use unix::{
     fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{DirectoryWatch, PathLookup, pty_stdio};
+pub(crate) use windows::{PathLookup, pty_stdio};
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
@@ -284,10 +286,18 @@ impl FileOpen {
     }
 }
 
+#[cfg(test)]
+type WorkerProbe =
+    dyn Fn(&[&OsStr], &Descriptors, &Environment, Launch<'_>) -> io::Error + Send + Sync;
+
 // Subshells and upstream pipeline stages inherit a snapshot. Writes are local
 // to that shell until it passes the environment block to an external child.
 #[derive(Clone, Default)]
 pub(crate) struct Environment {
+    #[cfg(test)]
+    pub(crate) substitution_tty: Option<bool>,
+    #[cfg(test)]
+    pub(crate) worker_probe: Option<Arc<WorkerProbe>>,
     pub clear_for_exec: bool,
     pub use_default_path: bool,
     pub preferred_command: Option<PathBuf>,
@@ -319,6 +329,10 @@ impl Environment {
     }
     pub fn inherited() -> Self {
         Self {
+            #[cfg(test)]
+            worker_probe: None,
+            #[cfg(test)]
+            substitution_tty: None,
             clear_for_exec: false,
             use_default_path: false,
             preferred_command: None,
@@ -560,6 +574,10 @@ pub(crate) fn spawn(
     environment: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
+    #[cfg(test)]
+    if let Some(probe) = &environment.worker_probe {
+        return Err(probe(args, fds, environment, launch));
+    }
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -702,6 +720,13 @@ fn bare_commands_require_a_search_path() {
     assert!(paths(name, cwd, &env).contains(&cwd.join(filename)));
 }
 
+pub(crate) fn hash_executable(name: &OsStr, env: &Environment) -> Option<PathBuf> {
+    env.search_path()
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| os::candidates(dir.join(name), env))
+        .find(|path| path.is_file() && executable(path, env))
+}
+
 pub(crate) fn find_executable(
     name: &OsStr,
     cwd: &Path,
@@ -713,6 +738,12 @@ pub(crate) fn find_executable(
     }
     #[cfg(unix)]
     {
+        if !environment.use_default_path && Path::new(name).file_name() == Some(name) {
+            return environment
+                .search_path()
+                .map(|dir| cwd.join(dir).join(name))
+                .find(|path| path.is_file() && executable(path, environment));
+        }
         paths(name, cwd, environment)
             .into_iter()
             .find(|p| p.is_file() && executable(p, environment))

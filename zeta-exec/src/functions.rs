@@ -88,14 +88,13 @@ impl Definition {
         }
     }
     pub(super) fn plain_worker_definition(&self) -> bool {
-        self.parse_options == zeta_parse::Options::default()
-            && match &self.tree {
-                FunctionCode::Inherited(_) => true,
-                FunctionCode::Parsed(tree) => {
-                    tree.borrow_dependent().documents.is_empty()
-                        && tree.borrow_owner().encoding == SourceEncoding::Utf8
-                }
+        match &self.tree {
+            FunctionCode::Inherited(_) => true,
+            FunctionCode::Parsed(tree) => {
+                tree.borrow_dependent().documents.is_empty()
+                    && tree.borrow_owner().encoding == SourceEncoding::Utf8
             }
+        }
     }
 }
 #[derive(PartialEq, Eq)]

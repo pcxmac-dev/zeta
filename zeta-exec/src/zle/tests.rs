@@ -1173,3 +1173,81 @@ fn transferable_widget_writer_evaluates_on_the_editor_thread() {
         )
         .unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn queued_input_refills_standby_while_an_fd_handler_is_pending() {
+    let mut session = session();
+    session.fds.clear();
+    let (reader, _writer) = platform::pipe().unwrap();
+    session.fds.insert(17, Some(Arc::new(reader)));
+    session
+        .shell
+        .fd_handlers
+        .insert(17, (b"callback".to_vec(), false));
+    session.shell.owns_process = true;
+    session.shell.worker = Some("unused".into());
+    // Fail encoding before the launch syscall.
+    session.shell.automatic_fpath =
+        Arc::new(std::collections::HashSet::from([std::path::PathBuf::from(
+            "invalid\"component",
+        )]));
+    let mut term = Scripted::default();
+    term.keys(b"x\r");
+    assert_eq!(play(&mut session, &mut term, false).0, "x");
+    assert!(session.shell.standby.is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn in_flight_preparation_hands_back_the_pipe_before_launch_finishes() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let mut session = session();
+    session.fds.clear();
+    let sh = &mut session.shell;
+    sh.editor = Some(Box::new(Editor::new(
+        "",
+        "",
+        1,
+        Memory::default(),
+        false,
+        false,
+    )));
+    sh.owns_process = true;
+    sh.worker = Some("unused".into());
+    let editor = std::thread::current().id();
+    let (started, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let failed = AtomicBool::new(false);
+    sh.environment.worker_probe = Some(Arc::new(move |args, fds, _, _| {
+        assert_ne!(std::thread::current().id(), editor);
+        if args[1] == "11" {
+            started.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            failed.store(true, Ordering::Release);
+        } else {
+            assert!(failed.load(Ordering::Acquire));
+            platform::file(fds, 1)
+                .unwrap()
+                .write_all(b"fallback")
+                .unwrap();
+        }
+        io::Error::other("simulated launch failure")
+    }));
+    sh.prepare_substitution(&session.fds);
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut pipe = sh.substitution_reader(b":", &session.fds).unwrap();
+    release.send(()).unwrap();
+    let mut output = Vec::new();
+    pipe.read_to_end(&mut output).unwrap();
+    assert_eq!(output, b"fallback");
+}

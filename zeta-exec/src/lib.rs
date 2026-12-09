@@ -249,6 +249,8 @@ struct Runtime {
     worker: Option<PathBuf>,
     #[cfg(windows)]
     standby: Option<Arc<jobs::Standby>>,
+    #[cfg(windows)]
+    launching_substitutions: Vec<Arc<jobs::LaunchingSubstitution>>,
     job_warning_delay: u8,
     modules: modules::Modules,
     persistent_relays: Arc<redirect::PersistentRelays>,
@@ -275,7 +277,7 @@ struct Runtime {
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
-    variables: SharedMap<String, Parameter>,
+    variables: params::Variables,
     scopes: Vec<HashMap<String, Saved>>,
     positional: Vec<Vec<u8>>,
     argzero: Vec<u8>,
@@ -599,7 +601,7 @@ fn runtime_from_environment(
         }
     }
     environment.set("PWD", cwd.as_os_str());
-    let mut variables = BTreeMap::new();
+    let mut variables = params::Variables::default();
     let os = match env::consts::OS {
         "macos" => "darwin",
         "linux" if cfg!(target_env = "gnu") => "linux-gnu",
@@ -727,6 +729,8 @@ fn runtime_from_environment(
         worker: None,
         #[cfg(windows)]
         standby: None,
+        #[cfg(windows)]
+        launching_substitutions: Vec::new(),
         job_warning_delay: 0,
         modules: Default::default(),
         persistent_relays: Default::default(),
@@ -753,7 +757,7 @@ fn runtime_from_environment(
         emulation: "zsh".into(),
         sticky: None,
         local_trace: false,
-        variables: SharedMap(Arc::new(variables)),
+        variables,
         scopes: vec![],
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
         argzero: name.as_bytes().to_vec(),
@@ -935,6 +939,18 @@ impl<'a> Shell<'a> {
     ) -> Result<i32> {
         let newlines = source.newline_offsets();
         let (source, encoding) = source.source();
+        // Multiline evals (including worker preludes) look up a line for every
+        // command. Index the source once, as for compiled functions.
+        let offsets;
+        let newlines = if newlines.is_none() && script.list.len() > 1 && source.len() >= 1024 {
+            offsets = source
+                .match_indices('\n')
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            Some(offsets.as_slice())
+        } else {
+            newlines
+        };
         let mut nested = Shell {
             script,
             source,
@@ -1147,7 +1163,7 @@ impl<'a> Shell<'a> {
                 self.line = self.source_line(item.source).unwrap_or(self.line);
                 let errexit = self.options.remove("errexit");
                 let command = functions::debug_command(item, self.script, self.encoding);
-                let previous = self.variables.insert(
+                let previous = self.variables.replace(
                     "ZSH_DEBUG_CMD".into(),
                     Parameter {
                         data: Data::Scalar(command),
@@ -1393,6 +1409,7 @@ impl<'a> Shell<'a> {
         }
         let mut temporary = HashMap::new();
         let mut temporary_hash = None;
+        let mut external = false;
         let owner = self.owns_process;
         let math_fds = std::mem::take(&mut self.math_fds);
         if !self.math_functions.is_empty() {
@@ -1486,7 +1503,7 @@ impl<'a> Shell<'a> {
                     if source_trace {
                         self.source_trace_fd = parent_trace;
                     }
-                    let result = self.execute_simple(prepared, &io.fds);
+                    let result = self.execute_simple(prepared, &io.fds, &mut external);
                     self.source_trace_fd = previous;
                     if replacing && (result.is_ok() || !self.options.contains("interactive")) {
                         self.jump = Some(Jump::Exit);
@@ -1511,9 +1528,14 @@ impl<'a> Shell<'a> {
         })();
         self.owns_process = owner;
         self.math_fds = math_fds;
+        let temporary_path = temporary_hash.is_some() && temporary.contains_key("PATH");
         self.restore(temporary);
         if let Some(table) = temporary_hash {
-            self.command_cache = table;
+            self.command_cache = if external || !temporary_path {
+                table
+            } else {
+                Default::default()
+            };
         }
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
@@ -2100,6 +2122,7 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         precommand: Option<&str>,
         exec: Option<&builtins::ExecOptions>,
+        external: &mut bool,
     ) -> Result<Stage> {
         let mut words = words;
         let mut default_path = false;
@@ -2144,6 +2167,7 @@ impl<'a> Shell<'a> {
         if let Some(options) = exec
             && self.options.contains("posixbuiltins")
         {
+            *external = true;
             return self.external(name, args, fds, options).map(Stage::Running);
         }
         if matches!(precommand, None | Some("-" | "exec")) && self.functions.contains_key(name) {
@@ -2151,7 +2175,7 @@ impl<'a> Shell<'a> {
             return Ok(Stage::Finished(result));
         }
         if precommand.is_none() && name == b"command" && !args.is_empty() {
-            return self.simple(args, fds, Some("command"), None);
+            return self.simple(args, fds, Some("command"), None, external);
         }
         if precommand.is_none() && name.starts_with(b"%") {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);
@@ -2206,6 +2230,7 @@ impl<'a> Shell<'a> {
                 String::from_utf8_lossy(name)
             ))),
             _ => {
+                *external = true;
                 let result = self.external(
                     name,
                     args,

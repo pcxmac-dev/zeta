@@ -939,7 +939,12 @@ impl Shell<'_> {
         writeln!(out)?;
         Ok(())
     }
-    pub(super) fn execute_simple(&mut self, cmd: Prepared, fds: &Descriptors) -> Result<Stage> {
+    pub(super) fn execute_simple(
+        &mut self,
+        cmd: Prepared,
+        fds: &Descriptors,
+        external: &mut bool,
+    ) -> Result<Stage> {
         if cmd.words.is_empty() && !cmd.nullcmd {
             return Ok(Stage::Finished(self.substitution_status.unwrap_or(0)));
         }
@@ -964,7 +969,7 @@ impl Shell<'_> {
             self.active_aliases.remove(&alias);
             result
         } else {
-            self.simple(&cmd.words, fds, cmd.precommand, cmd.exec.as_ref())
+            self.simple(&cmd.words, fds, cmd.precommand, cmd.exec.as_ref(), external)
         };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();
@@ -1815,6 +1820,21 @@ impl Shell<'_> {
                     || self.modules.available('b', &n))
             {
                 ("builtin", None)
+            } else if !external
+                && !default_path
+                && let Some(value) = self.explicit_hash(arg)
+            {
+                let mut out = platform::file(fds, 1)?;
+                if kind {
+                    writeln!(out, "{n}: hashed")?;
+                } else {
+                    if verbose {
+                        write!(out, "{n} is hashed to ")?;
+                    }
+                    out.write_all(&value)?;
+                    writeln!(out)?;
+                }
+                continue;
             } else if let Some(p) = self.find_command(word::native(arg)?, default_path) {
                 ("command", Some(p))
             } else {
@@ -2760,6 +2780,10 @@ impl Shell<'_> {
     }
 
     fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        key_span!(
+            "builtin read",
+            args.last().map_or(b"".as_slice(), Vec::as_slice)
+        );
         let mut timeout = None;
         let mut from_stack = false;
         let (mut fd, mut delim, mut count) = (0, &b"\n"[..], None);

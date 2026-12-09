@@ -95,52 +95,6 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     ))
 }
 
-/// A one-shot change notification shared by snapshots of a PATH directory.
-/// Each snapshot replaces its own notification after checking the directory.
-pub(crate) struct DirectoryWatch(usize);
-impl Drop for DirectoryWatch {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0 as HANDLE)
-        };
-    }
-}
-impl DirectoryWatch {
-    pub(crate) fn new(path: &Path) -> Option<Arc<Self>> {
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW,
-        };
-        for ancestor in path.ancestors() {
-            let name = wide(ancestor.as_os_str()).ok()?;
-            let handle = unsafe {
-                FindFirstChangeNotificationW(
-                    name.as_ptr(),
-                    0,
-                    FILE_NOTIFY_CHANGE_DIR_NAME
-                        | FILE_NOTIFY_CHANGE_FILE_NAME
-                        | FILE_NOTIFY_CHANGE_LAST_WRITE,
-                )
-            };
-            if handle != INVALID_HANDLE_VALUE {
-                return Some(Arc::new(Self(handle as usize)));
-            }
-            if !matches!(
-                io::Error::last_os_error().kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) {
-                break;
-            }
-        }
-        None
-    }
-    pub(crate) fn changed(&self) -> bool {
-        unsafe {
-            WaitForSingleObject(self.0 as HANDLE, 0) != windows_sys::Win32::Foundation::WAIT_TIMEOUT
-        }
-    }
-}
-
 pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBuf> {
     let mut paths = vec![path.clone()];
     if path.extension().is_none() {
@@ -216,9 +170,23 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
             }
         }
     }
-    candidates(path, env)
-        .into_iter()
-        .find(|p| p.is_file() && executable(p, env))
+    // In particular, a directory may deny enumeration and still permit
+    // access by filename. Probe the allowed suffixes individually in order.
+    candidates(path, env).into_iter().find(|candidate| {
+        let Some(extension) = candidate.extension().and_then(OsStr::to_str) else {
+            return false;
+        };
+        if !env
+            .get("PATHEXT")
+            .and_then(OsStr::to_str)
+            .unwrap_or(".COM;.EXE;.BAT;.CMD")
+            .split(';')
+            .any(|ext| extension.eq_ignore_ascii_case(ext.trim_start_matches('.')))
+        {
+            return false;
+        }
+        candidate.is_file()
+    })
 }
 
 // Long interactive PATHs include network and redirected directories. Query

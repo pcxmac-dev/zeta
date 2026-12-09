@@ -3,6 +3,58 @@
 use super::*;
 use std::ffi::OsString;
 
+/// Snapshots share both the index and individual parameter payloads. Detaching
+/// the index on the next assignment only copies names and reference counts.
+#[derive(Default, Clone)]
+pub(super) struct Variables(Arc<BTreeMap<String, Arc<Parameter>>>);
+
+impl Variables {
+    pub(super) fn get(&self, name: &str) -> Option<&Parameter> {
+        self.0.get(name).map(Arc::as_ref)
+    }
+    pub(super) fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Parameter)> {
+        self.0.iter().map(|(name, p)| (name, p.as_ref()))
+    }
+    pub(super) fn insert(&mut self, name: String, value: Parameter) {
+        Arc::make_mut(&mut self.0).insert(name, Arc::new(value));
+    }
+    pub(super) fn replace(&mut self, name: String, value: Parameter) -> Option<Parameter> {
+        Arc::make_mut(&mut self.0)
+            .insert(name, Arc::new(value))
+            .map(Arc::unwrap_or_clone)
+    }
+    pub(super) fn remove(&mut self, name: &str) {
+        if self.contains_key(name) {
+            Arc::make_mut(&mut self.0).remove(name);
+        }
+    }
+    pub(super) fn get_mut(&mut self, name: &str) -> Option<&mut Parameter> {
+        Arc::make_mut(&mut self.0).get_mut(name).map(Arc::make_mut)
+    }
+    pub(super) fn get_or_default(&mut self, name: &str) -> &mut Parameter {
+        Arc::make_mut(Arc::make_mut(&mut self.0).entry(name.into()).or_default())
+    }
+    #[cfg(windows)]
+    pub(super) fn differs(&self, name: &str, value: &Parameter) -> bool {
+        self.get(name)
+            .is_none_or(|p| !std::ptr::eq(p, value) && p != value)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for Variables {
+    type Output = Parameter;
+    fn index(&self, name: &str) -> &Self::Output {
+        self.get(name).unwrap()
+    }
+}
+
 #[derive(PartialEq, Clone, Debug)]
 pub(crate) enum Data {
     Scalar(Vec<u8>),

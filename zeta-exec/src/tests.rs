@@ -189,7 +189,7 @@ fn plugin_expansions_preserve_fields_positions_and_empty_arguments() {
 }
 
 #[test]
-fn command_table_refreshes_modified_directories_and_resets_explicit_hashes() {
+fn command_table_refills_on_rehash_and_resets_explicit_hashes() {
     let dir = tempdir().unwrap();
     for name in ["first", "second"] {
         fs::create_dir(dir.path().join(name)).unwrap();
@@ -201,11 +201,6 @@ fn command_table_refreshes_modified_directories_and_resets_explicit_hashes() {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
-        // Some filesystems coalesce directory timestamps within a clock tick.
-        fs::File::open(dir.path().join("first"))
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
-            .unwrap();
     }
     let mut session =
         crate::Interactive::with_io(dir.path().to_owned(), Descriptors::new(), false).unwrap();
@@ -218,7 +213,7 @@ fn command_table_refreshes_modified_directories_and_resets_explicit_hashes() {
         0
     );
     fs::rename(old, dir.path().join("first/tool.EXE")).unwrap();
-    assert_eq!(evaluate(shell, "[[ -n ${commands[tool.EXE]} ]]"), 0);
+    assert_eq!(evaluate(shell, "[[ -z ${commands[tool.EXE]} ]]"), 0);
     assert_eq!(
         evaluate(
             shell,
@@ -4118,4 +4113,33 @@ fn numeric_declarations_preserve_base_precision_and_scoped_special_state() {
         0,
         "16#2A 2.50\n-16#2A -40\n",
     );
+}
+
+#[test]
+fn worker_definitions_retain_nondefault_parser_options_without_eager_compilation() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.evaluate(b"setopt rcquotes", "test", &fds).unwrap();
+    sh.evaluate(b"f() { [[ 'a''b' = \"a'b\" ]]; }", "test", &fds)
+        .unwrap();
+    let mut defs = Vec::new();
+    sh.worker_source(&mut defs).unwrap();
+    let mut child = sh.subshell(false);
+    child.functions.remove(b"f");
+    jobs::restore_worker_functions(&mut child, &defs).unwrap();
+    let functions::FunctionKind::Defined(d) = &child.functions[b"f".as_slice()].kind else {
+        unreachable!()
+    };
+    assert!(d.parse_options.rc_quotes);
+    assert!(matches!(&d.tree, functions::FunctionCode::Inherited(slot) if slot.get().is_none()));
+    assert_eq!(child.evaluate(b"f", "test", &fds).unwrap(), 0);
+}
+
+#[test]
+fn multiline_eval_keeps_command_and_nested_function_line_numbers() {
+    let mut source = "# padding\n".repeat(120);
+    source.push_str("print $LINENO\nf() {\n  print $LINENO\n}\nf\nprint $LINENO");
+    expect(&source, 0, "121\n1\n126\n");
 }
