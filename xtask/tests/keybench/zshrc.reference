@@ -1,0 +1,102 @@
+# ~/.zshrc (reference) -- interactive zsh: history, completion, keys,
+# aliases, prompt (vcs_info, or powerline when it works) and the
+# zsh-users plugins. Written as a typical user's file, for zsh and zeta.
+
+ZDOT="${ZDOTDIR:-$HOME}"
+
+# ---- history -------------------------------------------------------------
+HISTFILE="$ZDOT/.zsh_history"
+HISTSIZE=10000
+SAVEHIST=10000
+setopt share_history hist_ignore_dups hist_ignore_space hist_reduce_blanks
+setopt extended_history inc_append_history
+
+# ---- options -------------------------------------------------------------
+setopt auto_cd auto_pushd pushd_ignore_dups interactive_comments
+setopt no_beep prompt_subst
+unsetopt flow_control
+
+# ---- PATH and fpath ------------------------------------------------------
+typeset -U path fpath
+fpath=("$ZSH_FORKS/zsh-completions/src" $fpath)
+
+# ---- completion ----------------------------------------------------------
+autoload -Uz compinit && compinit -d "$ZDOT/.zcompdump"
+zmodload zsh/complist
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*'
+zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+zstyle ':completion:*:descriptions' format '%F{yellow}-- %d --%f'
+zstyle ':completion:*' group-name ''
+
+# ---- keys ----------------------------------------------------------------
+bindkey -e
+bindkey '^[[H' beginning-of-line
+bindkey '^[[F' end-of-line
+bindkey '^[[3~' delete-char
+bindkey -M menuselect '^[[Z' reverse-menu-complete
+
+# ---- aliases -------------------------------------------------------------
+alias ls='ls --color=auto'
+alias ll='ls -lh'
+alias la='ls -A'
+alias grep='grep --color=auto'
+alias ..='cd ..'
+alias -g G='| grep'
+alias -g L='| less'
+
+# ---- functions -----------------------------------------------------------
+mkcd() { mkdir -p -- "$1" && cd -- "$1"; }
+up() { local n=${1:-1} d=; while (( n-- > 0 )); do d+=../; done; cd -- "${d:-.}"; }
+
+# ---- prompt: colors + vcs_info + a precmd hook ---------------------------
+autoload -Uz colors vcs_info add-zsh-hook
+colors
+zstyle ':vcs_info:*' enable git
+zstyle ':vcs_info:git:*' formats ' %F{magenta}(%b)%f'
+zstyle ':vcs_info:git:*' actionformats ' %F{magenta}(%b|%a)%f'
+
+typeset -g LAST_STATUS=0
+_rc_precmd() {
+  LAST_STATUS=$?
+  vcs_info
+  print -Pn -- '\e]0;%n@%m: %~\a'   # window title
+}
+add-zsh-hook precmd _rc_precmd
+
+PROMPT='%B%F{green}%n@%m%f%b %F{blue}%~%f${vcs_info_msg_0_} %(?.%F{green}.%F{red})%#%f '
+RPROMPT='%(?..%F{red}[%?]%f)'
+
+# ---- plugins -------------------------------------------------------------
+if [[ -r $ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+  source "$ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.zsh"
+  ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+fi
+
+if [[ -r $ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.zsh ]]; then
+  source "$ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.zsh"
+  bindkey '^[[A' history-substring-search-up
+  bindkey '^[[B' history-substring-search-down
+  bindkey '^[OA' history-substring-search-up
+  bindkey '^[OB' history-substring-search-down
+fi
+
+# Powerline prompt (the fork, not pip-installed), only when it actually
+# renders; otherwise the vcs_info prompt above stays. Its scripts start
+# with "#!/usr/bin/env python", which many systems lack, so call them
+# through python3 with small functions.
+_pl_py()     { "${commands[python3]:-python}" "$@"; }
+_pl_config() { _pl_py "$ZSH_FORKS/powerline/scripts/powerline-config" "$@"; }
+_pl_render() { _pl_py "$ZSH_FORKS/powerline/scripts/powerline-render" "$@"; }
+if [[ -z $NO_POWERLINE && -r $ZSH_FORKS/powerline/powerline/bindings/zsh/powerline.zsh ]] &&
+   PYTHONPATH="$ZSH_FORKS/powerline" _pl_render shell left >/dev/null 2>&1; then
+  export PYTHONPATH="$ZSH_FORKS/powerline${PYTHONPATH:+:$PYTHONPATH}"
+  POWERLINE_CONFIG_COMMAND=_pl_config
+  POWERLINE_COMMAND=_pl_render
+  source "$ZSH_FORKS/powerline/powerline/bindings/zsh/powerline.zsh"
+fi
+
+# zsh-syntax-highlighting must be sourced last.
+if [[ -r $ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+  source "$ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+fi

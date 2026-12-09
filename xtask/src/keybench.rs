@@ -1,0 +1,260 @@
+//! Wall time to the last terminal write. The quiet interval confirms settlement.
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
+
+const KEYS: &[u8] = b"echo history-li";
+const LIMIT: Duration = Duration::from_millis(2);
+type Packet = (Instant, Vec<u8>);
+
+fn settled(
+    rx: &Receiver<Packet>,
+    input: &mut fs::File,
+    start: Instant,
+    startup: bool,
+) -> io::Result<Duration> {
+    let quiet = Duration::from_millis(if startup { 600 } else { 150 });
+    let deadline = start + Duration::from_secs(if startup { 60 } else { 5 });
+    let mut bytes = Vec::new();
+    let mut last: Option<Instant> = None;
+    let mut ready = !startup;
+    loop {
+        let end = last
+            .filter(|_| ready)
+            .map_or(deadline, |t| (t + quiet).min(deadline));
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok((now, chunk)) => {
+                if now < start {
+                    return Err(io::Error::other("unsolicited output between keys"));
+                }
+                last = Some(now);
+                bytes.extend(chunk);
+                if bytes.ends_with(b"\x1b[c") {
+                    input.write_all(b"\x1b[?62;22c")?;
+                }
+                ready |= bytes.windows(8).any(|s| s == b"\x1b[?2004h");
+                if bytes.windows(14).any(|s| s == b"abort compinit") {
+                    return Err(io::Error::other(
+                        "compinit rejected the fixture directory permissions",
+                    ));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if ready && end < deadline => {
+                return Ok(last.unwrap() - start);
+            }
+            Err(_) => {
+                return Err(io::Error::other(format!(
+                    "missing or unsettled output ({})",
+                    String::from_utf8_lossy(&bytes)
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("terminal did not settle"));
+        }
+    }
+}
+struct Sample {
+    start: Duration,
+    keys: Vec<Duration>,
+}
+
+fn measure(shell: &OsStr, reference: &Path, forks: &Path, powerline: bool) -> io::Result<Sample> {
+    let home = tempfile::tempdir()?;
+    for rc in ["zshrc", "zshenv"] {
+        fs::copy(
+            reference.join(format!("{rc}.reference")),
+            home.path().join(format!(".{rc}")),
+        )?;
+    }
+    let mut history = fs::File::create(home.path().join(".zsh_history"))?;
+    for i in 1..=400 {
+        writeln!(history, ": {i}:0;echo history-line-{i}")?;
+    }
+    drop(history);
+    let path = |p: &Path| {
+        p.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/")
+    };
+    let home_var = path(home.path());
+    let plugins = path(forks);
+    let env = [
+        ("HOME", Some(OsStr::new(&home_var))),
+        ("ZDOTDIR", Some(OsStr::new(&home_var))),
+        ("ZSH_FORKS", Some(OsStr::new(&plugins))),
+        ("TERM", Some(OsStr::new("xterm-256color"))),
+        ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
+        ("ZETA_TRACE_KEYS", None),
+        ("ARGV0", None),
+    ];
+    let start = Instant::now();
+    let sample = zeta_exec::drive_pty(shell, home.path(), &env, |mut output, input| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0; 8192];
+            while let Ok(n) = output.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let now = Instant::now();
+                // Keep draining through shell and ConPTY shutdown.
+                let _ = tx.send((now, buf[..n].to_vec()));
+            }
+        });
+        let result = (|| {
+            let start = settled(&rx, input, start, true)?;
+            let mut keys = Vec::new();
+            for &key in KEYS {
+                let sent = Instant::now();
+                input.write_all(&[key])?;
+                keys.push(settled(&rx, input, sent, false)?);
+            }
+            Ok(Sample { start, keys })
+        })();
+        // Append a redirection to the measured command. Its output verifies the
+        // complete edit after the final sample without warming up the first key.
+        let check = b" > \"$ZDOTDIR/keybench.buffer\"; (( $+functions[compdef] && $+functions[_zsh_autosuggest_bound_1_self-insert] && $+functions[_zsh_highlight_highlighter_main_paint] && $+widgets[history-substring-search-up] )) && [[ $history[(r)echo\\ history-line-400] = 'echo history-line-400' ]] && print -r -- $POWERLINE_COMMAND > $ZDOTDIR/keybench.state; exit 0";
+        input.write_all(b"\x1b[200~")?;
+        input.write_all(check)?;
+        input.write_all(b"\x1b[201~\r")?;
+        result
+    })?;
+    if fs::read_to_string(home.path().join("keybench.buffer"))?.trim_end() != "history-li" {
+        return Err(io::Error::other(
+            "the entered command did not reproduce the measured input",
+        ));
+    }
+    let state = fs::read_to_string(home.path().join("keybench.state")).map_err(|_| {
+        io::Error::other("reference history, completion or editor plugins failed to initialize")
+    })?;
+    if powerline != (state.trim() == "_pl_render") {
+        return Err(io::Error::other(
+            "Powerline did not initialize in the requested mode",
+        ));
+    }
+    Ok(sample)
+}
+
+pub(super) fn run() -> io::Result<bool> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let reference = env::var_os("REFDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("xtask/tests/keybench"));
+    let forks = env::var_os("ZSH_FORKS")
+        .or_else(|| env::var_os("ZETA_PLUGIN_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                env::var_os("HOME")
+                    .or_else(|| env::var_os("USERPROFILE"))
+                    .unwrap_or_default(),
+            )
+            .join("zsh-forks")
+        });
+    let forks = std::path::absolute(forks)?;
+    for name in [
+        "zsh-completions/src",
+        "zsh-syntax-highlighting/zsh-syntax-highlighting.zsh",
+        "zsh-history-substring-search/zsh-history-substring-search.zsh",
+        "zsh-autosuggestions/zsh-autosuggestions.zsh",
+        "powerline/scripts/powerline-render",
+    ] {
+        fs::metadata(forks.join(name))
+            .map_err(|e| io::Error::other(format!("ZSH_FORKS/{name}: {e}")))?;
+    }
+    let target = root.join("target");
+    let binary = if let Some(exe) = env::var_os("ZETA_KEYBENCH_BIN") {
+        std::path::absolute(exe)?
+    } else {
+        let ok = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "zeta",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .status()?;
+        if !ok.success() {
+            return Err(io::Error::other("release build failed"));
+        }
+        target
+            .join("release")
+            .join(format!("zeta{}", env::consts::EXE_SUFFIX))
+    };
+    let zsh = env::var_os("ZETA_KEYBENCH_ZSH").or_else(|| {
+        cfg!(unix).then(|| env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into()))
+    });
+    let mut pass = true;
+    for powerline in [false, true] {
+        let mut worst = vec![Duration::ZERO; KEYS.len()];
+        let mut slowest_start = Duration::ZERO;
+        for run in 1..=3 {
+            let sample = measure(binary.as_os_str(), &reference, &forks, powerline)?;
+            println!(
+                "Powerline={powerline} run={run} start={:.3} ms",
+                sample.start.as_secs_f64() * 1000.
+            );
+            println!(
+                "  keys (ms): {}",
+                sample
+                    .keys
+                    .iter()
+                    .map(|t| format!("{:.3}", t.as_secs_f64() * 1000.))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            slowest_start = slowest_start.max(sample.start);
+            for (w, t) in worst.iter_mut().zip(sample.keys) {
+                *w = (*w).max(t);
+            }
+        }
+        for (i, (&key, t)) in KEYS.iter().zip(&worst).enumerate() {
+            println!(
+                "{:2} {:?} {:.3} ms",
+                i + 1,
+                char::from(key),
+                t.as_secs_f64() * 1000.
+            );
+            pass &= *t <= LIMIT;
+        }
+        if let Some(zsh) = &zsh {
+            let mut native = Duration::ZERO;
+            for _ in 0..3 {
+                native = native.max(measure(zsh, &reference, &forks, powerline)?.start);
+            }
+            println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
+            pass &= slowest_start <= native;
+        } else {
+            eprintln!("startup comparison unavailable: set ZETA_KEYBENCH_ZSH to a native zsh");
+            pass = false;
+        }
+    }
+    Ok(pass)
+}
+
+#[cfg(test)]
+#[test]
+fn settling_uses_the_last_output_timestamp_and_excludes_quiet_time() {
+    let start = Instant::now() - Duration::from_secs(1);
+    let (tx, rx) = mpsc::channel();
+    let mut input = tempfile::tempfile().unwrap();
+    for latency in [LIMIT, LIMIT + Duration::from_micros(1)] {
+        tx.send((start + Duration::from_micros(50), vec![b'e']))
+            .unwrap();
+        tx.send((start + latency, vec![b'c'])).unwrap();
+        assert_eq!(settled(&rx, &mut input, start, false).unwrap(), latency);
+    }
+}

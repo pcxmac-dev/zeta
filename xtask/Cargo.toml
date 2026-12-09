@@ -9,6 +9,7 @@ license-file.workspace = true
 workspace = true
 
 [dependencies]
+zeta-exec = { path = "../zeta-exec", features = ["pty-driver"] }
 tempfile = { version = "3", default-features = false }
 
 [dev-dependencies]

@@ -1,0 +1,13 @@
+# ~/.zshenv (reference) -- read by every zsh, interactive or not.
+# Keep it small: only what scripts need too.
+
+# Where the zsh plugin forks live (zsh-users forks + powerline).
+export ZSH_FORKS="${ZSH_FORKS:-$HOME/zsh-forks}"
+
+# User-local programs first, no duplicates.
+typeset -U path PATH
+path=("$HOME/.local/bin" $path)
+
+export EDITOR="${EDITOR:-vi}"
+export PAGER="${PAGER:-less}"
+export LESS="-R"
