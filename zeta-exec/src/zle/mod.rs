@@ -27,6 +27,85 @@ use std::{
 };
 pub use terminal::{Console, Input, Terminal};
 
+pub(super) struct WidgetRefresh {
+    frame: Redisplay,
+    painted: std::sync::mpsc::SyncSender<io::Result<()>>,
+}
+
+// Consume pending screen changes once, whether the paint was requested by a
+// widget or by the editor loop.
+struct Redisplay {
+    redraw: bool,
+    clear_screen: bool,
+    listing: String,
+    status: String,
+    buffer: Vec<char>,
+    cursor: usize,
+    regions: Vec<Vec<u8>>,
+}
+
+impl Redisplay {
+    fn take(e: &mut Editor, last_prompt: bool) -> Self {
+        let mut listing = std::mem::take(&mut e.listing);
+        if last_prompt && !listing.is_empty() {
+            e.message = std::mem::take(&mut listing);
+        }
+        let status = if let Some(s) = &e.search {
+            format!(
+                "{}{}-i-search: {}",
+                if s.failed { "failing " } else { "" },
+                if s.forward { "fwd" } else { "bck" },
+                s.query
+            )
+        } else if let Some(n) = &e.named {
+            format!("execute: {n}")
+        } else {
+            e.message.clone()
+        };
+        let mut buffer = e.line.text.clone();
+        buffer.extend(e.postdisplay.chars());
+        Self {
+            redraw: std::mem::take(&mut e.redraw),
+            clear_screen: std::mem::take(&mut e.clear_screen),
+            listing,
+            status,
+            buffer,
+            cursor: e.line.cursor,
+            regions: e.regions.clone(),
+        }
+    }
+
+    fn paint(
+        &self,
+        term: &mut impl Terminal,
+        display: &mut Display,
+        left: &str,
+        right: &str,
+    ) -> io::Result<()> {
+        if self.redraw {
+            term.write(if self.clear_screen {
+                b"\x1b[2J\x1b[H"
+            } else {
+                b"\r"
+            })?;
+            *display = Display::default();
+        }
+        if !self.listing.is_empty() {
+            display.finish(term)?;
+            term.write(
+                self.listing
+                    .trim_end_matches('\n')
+                    .replace('\n', "\r\n")
+                    .as_bytes(),
+            )?;
+            term.write(b"\r\n")?;
+            *display = Display::default();
+        }
+        display.set_regions(&self.regions);
+        display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
+    }
+}
+
 pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
     defaults::EMACSBIND
         .into_iter()
@@ -373,9 +452,19 @@ impl Shell<'_> {
                 Ok(0)
             }
             b"-R" => {
-                let editor = self.editor.as_mut().unwrap();
-                editor.refresh_regions = (!editor.regions.is_empty())
-                    .then(|| (editor.line.text.clone(), editor.regions.clone()));
+                if let Some(output) = self.widget_refresh.clone() {
+                    let last_prompt = self.options.contains("alwayslastprompt");
+                    let (painted, reply) = std::sync::mpsc::sync_channel(0);
+                    output
+                        .send(WidgetRefresh {
+                            frame: Redisplay::take(self.editor.as_mut().unwrap(), last_prompt),
+                            painted,
+                        })
+                        .map_err(|_| Fault::error("editor display closed"))?;
+                    reply
+                        .recv()
+                        .map_err(|_| Fault::error("editor display closed"))??;
+                }
                 Ok(0)
             }
             b"-M" if args.len() == 1 => {
@@ -400,12 +489,43 @@ impl Shell<'_> {
             }
         }
     }
-    fn editor_hook(&mut self, name: &str, fds: &Descriptors) {
+    fn editor_hook(
+        &mut self,
+        name: &str,
+        fds: &Descriptors,
+        paint: impl FnMut(&Redisplay) -> io::Result<()>,
+    ) {
         if self.widgets.contains_key(name)
-            && let Err(error) = self.invoke(name, &[], fds)
+            && let Err(error) = self.with_refresh(|sh| sh.invoke(name, &[], fds), paint)
         {
             self.report(error, fds, None);
         }
+    }
+    // A shell widget can refresh the screen and then block in read -k.
+    // Keep the terminal on its owning thread while the widget evaluates.
+    fn with_refresh(
+        &mut self,
+        run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
+        mut paint: impl FnMut(&Redisplay) -> io::Result<()>,
+    ) -> Result<i32> {
+        let (tx, requests) = std::sync::mpsc::channel::<WidgetRefresh>();
+        let mut widget = Shell {
+            script: self.script,
+            source: self.source,
+            first_line: self.first_line,
+            parse_options: self.parse_options,
+            encoding: self.encoding,
+            name: self.name,
+            state: crate::ShellState::Borrowed(&mut self.state),
+            widget_refresh: Some(tx),
+        };
+        std::thread::scope(|scope| {
+            let task = std::thread::Builder::new().spawn_scoped(scope, move || run(&mut widget))?;
+            for request in requests {
+                let _ = request.painted.send(paint(&request.frame));
+            }
+            task.join().expect("shell widget panicked")
+        })
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
@@ -477,6 +597,7 @@ fn perform<T: Terminal>(
     t: &mut T,
     decoder: &mut Decoder,
     wait: Option<Duration>,
+    mut paint: impl FnMut(&mut T, &Redisplay) -> io::Result<()>,
 ) -> io::Result<()> {
     decoder.signal_aware = shell.host.is_some();
     shell.pending_signals(fds);
@@ -509,11 +630,16 @@ fn perform<T: Terminal>(
             }
         }
         dispatched = true;
-        let result = if widget {
-            shell.invoke(&String::from_utf8_lossy(&func), &args, fds)
-        } else {
-            shell.call_function(&func, &args, fds)
-        };
+        let result = shell.with_refresh(
+            |sh| {
+                if widget {
+                    sh.invoke(&String::from_utf8_lossy(&func), &args, fds)
+                } else {
+                    sh.call_function(&func, &args, fds)
+                }
+            },
+            |frame| paint(t, frame),
+        );
         if let Err(e) = result {
             shell.report(e, fds, None);
             shell.fd_handlers.remove(&fd);
@@ -783,7 +909,14 @@ fn perform<T: Terminal>(
         let text = decoder.paste(t, &keys)?;
         shell.editor.as_mut().unwrap().insert(&text);
     } else {
-        let result = shell.invoke(&w, &[], fds);
+        let result = if shell.widgets.contains_key(&w)
+            || shell.completion_widgets.contains_key(&w)
+            || completion::widget(w.trim_start_matches('.'))
+        {
+            shell.with_refresh(|sh| sh.invoke(&w, &[], fds), |frame| paint(t, frame))
+        } else {
+            shell.invoke(&w, &[], fds)
+        };
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
         if matches!(shell.jump, Some(Jump::Unsupported | Jump::EndInput)) {
             shell.jump = None;
@@ -877,71 +1010,37 @@ impl Interactive {
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
-                self.shell.editor_hook("zle-line-init", &self.fds);
                 let mut display = Display::default();
+                let mut paint = |term: &mut _, frame: &Redisplay| {
+                    frame.paint(term, &mut display, &left, &right)
+                };
+                self.shell
+                    .editor_hook("zle-line-init", &self.fds, |frame| paint(term, frame));
                 loop {
-                    self.shell.editor_hook("zle-line-pre-redraw", &self.fds);
+                    self.shell
+                        .editor_hook("zle-line-pre-redraw", &self.fds, |frame| paint(term, frame));
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
                     let e = self.shell.editor.as_mut().unwrap();
-                    if e.redraw {
-                        if std::mem::take(&mut e.clear_screen) {
-                            term.write(b"\x1b[2J\x1b[H")?;
-                        } else {
-                            term.write(b"\r")?;
-                        }
-                        display = Display::default();
-                        e.redraw = false;
-                    }
-                    if !e.listing.is_empty() {
-                        let listing = std::mem::take(&mut e.listing);
-                        if last_prompt {
-                            e.message = listing;
-                        } else {
-                            display.finish(term)?;
-                            term.write(
-                                listing
-                                    .trim_end_matches('\n')
-                                    .replace('\n', "\r\n")
-                                    .as_bytes(),
-                            )?;
-                            term.write(b"\r\n")?;
-                            display = Display::default();
-                        }
-                    }
-                    let status = if let Some(s) = &e.search {
-                        format!(
-                            "{}{}-i-search: {}",
-                            if s.failed { "failing " } else { "" },
-                            if s.forward { "fwd" } else { "bck" },
-                            s.query
-                        )
-                    } else if let Some(n) = &e.named {
-                        format!("execute: {n}")
-                    } else {
-                        e.message.clone()
-                    };
-                    let mut buffer = e.line.text.clone();
-                    buffer.extend(e.postdisplay.chars());
-                    // A widget may clear temporary highlights after zle -R.
-                    // Apply them once, if this frame still shows the requested text.
-                    let requested = e.refresh_regions.take();
-                    let regions = requested
-                        .as_ref()
-                        .filter(|(text, _)| *text == e.line.text)
-                        .map_or(&e.regions, |(_, regions)| regions);
-                    display.set_regions(regions);
-                    display.draw(term, &left, &right, &buffer, e.line.cursor, &status)?;
+                    let frame = Redisplay::take(e, last_prompt);
+                    paint(term, &frame)?;
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
                         break;
                     }
                     self.shell.update_descriptors(0, &mut self.fds);
-                    if let Err(e) = perform(&mut self.shell, &self.fds, term, &mut decoder, wait)
-                        && e.kind() != io::ErrorKind::Interrupted
+                    if let Err(e) = perform(
+                        &mut self.shell,
+                        &self.fds,
+                        term,
+                        &mut decoder,
+                        wait,
+                        &mut paint,
+                    ) && e.kind() != io::ErrorKind::Interrupted
                     {
                         return Err(e);
                     }
                 }
-                self.shell.editor_hook("zle-line-finish", &self.fds);
+                self.shell
+                    .editor_hook("zle-line-finish", &self.fds, |frame| paint(term, frame));
                 display.finish(term)
             })();
             let restore = term.restore();

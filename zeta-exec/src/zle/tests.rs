@@ -13,6 +13,7 @@ struct Scripted {
     size: Option<(usize, usize)>,
     events: VecDeque<Input>,
     output: Vec<u8>,
+    transcript: Option<fs::File>,
     raw: bool,
     entries: usize,
     fail: bool,
@@ -39,6 +40,9 @@ impl Terminal for Scripted {
         Ok(self.size.unwrap_or((40, 8)))
     }
     fn write(&mut self, b: &[u8]) -> io::Result<()> {
+        if let Some(transcript) = &mut self.transcript {
+            transcript.write_all(b)?;
+        }
         self.output.extend(b);
         Ok(())
     }
@@ -96,6 +100,7 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
             t,
             &mut decoder,
             Some(Duration::from_millis(20)),
+            |_, _| Ok(()),
         )
         .unwrap();
         if s.shell.editor.as_ref().unwrap().result != Outcome::Editing {
@@ -845,30 +850,64 @@ fn prompts_expand_nested_conditions_and_styles() {
     );
 }
 #[test]
-fn widget_refresh_defers_output_until_the_widget_returns() {
+fn widget_refresh_paints_before_the_widget_replaces_the_buffer() {
     let mut s = session();
     eval(
         &mut s,
-        "report() { BUFFER=intermediate; zle -R; BUFFER=finished; }; zle -N report; bindkey '^T' report",
+        r#"
+        report() {
+            BUFFER=intermediate
+            zle clear-screen
+            zle -R
+            print -rn -- '<painted>'
+            zle -R
+            print -rn -- '<unchanged>'
+            BUFFER=finished
+        }
+        zle -N report
+        bindkey '^T' report
+        "#,
     );
-    let mut t = Scripted::default();
+    let mut t = Scripted {
+        transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
+        ..Default::default()
+    };
     t.keys(b"\x14\x03\x04");
     s.edit(&mut t).unwrap();
-    let output = String::from_utf8_lossy(&t.output);
-    assert!(!output.contains("intermediate"));
-    assert!(output.contains("finished"));
+    let transcript = output(&s, 1);
+    let (before, after) = transcript.split_once("<painted><unchanged>").unwrap();
+    let (_, cleared) = before.split_once("\x1b[2J").unwrap();
+    assert!(cleared.contains("intermediate"));
+    assert!(after.contains("finished"));
+    assert_eq!(transcript.matches("\x1b[2J").count(), 1);
 }
 #[test]
-fn widget_refresh_preserves_a_temporary_region_for_the_next_frame() {
+fn widget_refresh_paints_a_temporary_region_before_read() {
     let mut s = session();
     eval(
         &mut s,
-        "flash() { BUFFER=abc; region_highlight=('0 3 bg=magenta,memo=temporary'); zle -R; region_highlight=(); }; zle -N flash; bindkey '^T' flash",
+        r#"
+        flash() {
+            BUFFER=abc
+            region_highlight=('0 3 bg=magenta,fg=white,bold,memo=temporary')
+            zle -R
+            read -k -t 1 'key?<reading>'
+            region_highlight=()
+        }
+        zle -N flash
+        bindkey '^T' flash
+        "#,
     );
-    let mut t = Scripted::default();
+    let mut t = Scripted {
+        transcript: Some(platform::file(&s.fds, 2).unwrap().try_clone().unwrap()),
+        ..Default::default()
+    };
     t.keys(b"\x14\x03\x04");
     s.edit(&mut t).unwrap();
-    assert!(String::from_utf8_lossy(&t.output).contains("\x1b[45ma"));
+    let transcript = output(&s, 2);
+    let (before, after) = transcript.split_once("<reading>").unwrap();
+    assert!(before.contains("\x1b[45;37;1ma"));
+    assert!(!after.contains("\x1b[45;37;1m"));
 }
 #[test]
 fn colored_prompt_is_not_repainted_when_highlighted_input_grows() {

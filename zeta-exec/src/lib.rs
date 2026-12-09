@@ -140,6 +140,7 @@ struct Shell<'a> {
     encoding: SourceEncoding,
     name: &'a str,
     state: ShellState<'a>,
+    widget_refresh: Option<std::sync::mpsc::Sender<zle::WidgetRefresh>>,
 }
 
 // Evaluating another script in the same shell borrows its bindings. Only a
@@ -430,6 +431,7 @@ pub fn execute_cli_input(
         encoding,
         name,
         state: ShellState::Borrowed(&mut state),
+        widget_refresh: None,
     };
     if !rcs {
         shell.options.insert("norcs".into());
@@ -480,6 +482,7 @@ fn run(
         encoding,
         name,
         state: ShellState::Borrowed(state),
+        widget_refresh: None,
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
@@ -757,6 +760,7 @@ fn runtime_from_environment(
 impl<'a> Shell<'a> {
     fn subshell(&self, keep_traps: bool) -> Self {
         let mut child = self.clone();
+        child.widget_refresh = None;
         child.subshell_level += 1;
         child.defer_exit = false;
         child.explicit_exit_status = None;
@@ -905,6 +909,7 @@ impl<'a> Shell<'a> {
             encoding: source.encoding(),
             name,
             state: ShellState::Borrowed(&mut self.state),
+            widget_refresh: self.widget_refresh.clone(),
         };
         let context = std::mem::take(&mut nested.prompt_context);
         let result = (|| {
