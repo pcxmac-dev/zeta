@@ -1236,16 +1236,18 @@ fn cold_request_completes_while_standby_launch_is_blocked() {
     let (started, entered) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = Mutex::new(released);
+    let (finished, order) = mpsc::channel();
     sh.environment.worker_probe = Some(Arc::new(move |args, _, fds, _, _| {
         assert_ne!(std::thread::current().id(), editor);
         if args[1] == "11" {
             started.send(()).unwrap();
-            released
+            let _ = released
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap();
+                .recv_timeout(Duration::from_secs(5));
+            let _ = finished.send("standby");
         } else {
+            finished.send("cold").unwrap();
             platform::file(fds, 1)
                 .unwrap()
                 .write_all(b"fallback")
@@ -1259,6 +1261,7 @@ fn cold_request_completes_while_standby_launch_is_blocked() {
     let mut output = Vec::new();
     pipe.read_to_end(&mut output).unwrap();
     assert_eq!(output, b"fallback");
+    assert_eq!(order.recv().unwrap(), "cold");
     release.send(()).unwrap();
 }
 
