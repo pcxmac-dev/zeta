@@ -137,7 +137,7 @@ impl Modules {
 }
 
 mod services;
-pub(super) use services::{CommandCache, format_time};
+pub(super) use services::format_time;
 impl Shell<'_> {
     pub(super) fn zmodload(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let loaded = self.modules.loaded.contains_key("zsh/complist");

@@ -37,9 +37,11 @@ pub(crate) enum ReadEvent {
 }
 pub(crate) use os::{file_access, identity, identity_name};
 #[cfg(unix)]
-pub(crate) use unix::{release_worker_descriptors, start_monitor, substitution_fd};
+pub(crate) use unix::{
+    fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
+};
 #[cfg(windows)]
-pub(crate) use windows::pty_stdio;
+pub(crate) use windows::{DirectoryWatch, pty_stdio};
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
@@ -288,6 +290,7 @@ impl FileOpen {
 pub(crate) struct Environment {
     pub clear_for_exec: bool,
     pub use_default_path: bool,
+    pub preferred_command: Option<PathBuf>,
     #[cfg(unix)]
     pub replace_process: bool,
     values: Arc<BTreeMap<OsString, (OsString, OsString)>>,
@@ -305,6 +308,10 @@ pub(crate) struct Environment {
     pub limit_worker: Option<PathBuf>,
 }
 impl Environment {
+    #[cfg(windows)]
+    pub(crate) fn same_values(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values) || self.values == other.values
+    }
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.values.values().filter_map(|(name, _)| name.to_str())
     }
@@ -312,6 +319,7 @@ impl Environment {
         Self {
             clear_for_exec: false,
             use_default_path: false,
+            preferred_command: None,
             #[cfg(unix)]
             replace_process: false,
             values: Arc::new(
@@ -553,7 +561,13 @@ pub(crate) fn spawn(
     }
     let (argzero, child_environment) = environment.child_command(name);
     let mut denied = None;
-    for candidate in paths(name, cwd, environment) {
+    // Keep argv[0] and the normal permission/error fallback when trying the
+    // hashed location. Defer allocating PATH/PATHEXT candidates until needed.
+    let preferred = environment.preferred_command.as_ref();
+    let fallback = std::iter::once_with(|| paths(name, cwd, environment))
+        .flatten()
+        .filter(|p| Some(p) != preferred);
+    for candidate in preferred.cloned().into_iter().chain(fallback) {
         match candidate.metadata() {
             Ok(meta) if !meta.is_file() => {
                 denied = Some(io::ErrorKind::PermissionDenied.into());

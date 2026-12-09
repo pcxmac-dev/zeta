@@ -29,6 +29,13 @@ use std::{
 };
 pub use terminal::{Console, Input, Terminal};
 
+type Paint<'a> = dyn Fn(&Redisplay) -> io::Result<()> + Sync + 'a;
+#[derive(Clone)]
+pub(super) enum Refresh<'a> {
+    Direct(&'a Paint<'a>),
+    Relay(std::sync::mpsc::Sender<WidgetRefresh>),
+}
+
 pub(super) struct WidgetRefresh {
     frame: Redisplay,
     painted: std::sync::mpsc::SyncSender<io::Result<()>>,
@@ -36,7 +43,7 @@ pub(super) struct WidgetRefresh {
 
 // Consume pending screen changes once, whether the paint was requested by a
 // widget or by the editor loop.
-struct Redisplay {
+pub(super) struct Redisplay {
     redraw: bool,
     clear_screen: bool,
     listing: String,
@@ -79,7 +86,7 @@ impl Redisplay {
 
     fn paint(
         &self,
-        term: &mut impl Terminal,
+        term: &mut dyn Terminal,
         display: &mut Display,
         left: &str,
         right: &str,
@@ -243,7 +250,7 @@ impl Shell<'_> {
                 .variables
                 .get(".zle.hlgroups")
                 .and_then(|p| match &p.data {
-                    crate::Data::Association(map) => Some(map),
+                    crate::Data::Association(map) => Some(map.as_ref()),
                     _ => None,
                 }),
             context: &self.prompt_context,
@@ -460,16 +467,19 @@ impl Shell<'_> {
             b"-R" => {
                 if let Some(output) = self.widget_refresh.clone() {
                     let last_prompt = self.options.contains("alwayslastprompt");
-                    let (painted, reply) = std::sync::mpsc::sync_channel(0);
-                    output
-                        .send(WidgetRefresh {
-                            frame: Redisplay::take(self.editor.as_mut().unwrap(), last_prompt),
-                            painted,
-                        })
-                        .map_err(|_| Fault::error("editor display closed"))?;
-                    reply
-                        .recv()
-                        .map_err(|_| Fault::error("editor display closed"))??;
+                    let frame = Redisplay::take(self.editor.as_mut().unwrap(), last_prompt);
+                    match output {
+                        Refresh::Direct(draw) => draw(&frame)?,
+                        Refresh::Relay(output) => {
+                            let (painted, reply) = std::sync::mpsc::sync_channel(0);
+                            output
+                                .send(WidgetRefresh { frame, painted })
+                                .map_err(|_| Fault::error("editor display closed"))?;
+                            reply
+                                .recv()
+                                .map_err(|_| Fault::error("editor display closed"))??;
+                        }
+                    }
                 }
                 Ok(0)
             }
@@ -499,10 +509,11 @@ impl Shell<'_> {
         &mut self,
         name: &str,
         fds: &Descriptors,
-        paint: impl FnMut(&Redisplay) -> io::Result<()>,
+        term: &mut impl Terminal,
+        paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
     ) {
         if self.widgets.contains_key(name)
-            && let Err(error) = self.with_refresh(|sh| sh.invoke(name, &[], fds), paint)
+            && let Err(error) = self.with_refresh(|sh| sh.invoke(name, &[], fds), term, paint)
         {
             self.report(error, fds, None);
         }
@@ -512,23 +523,41 @@ impl Shell<'_> {
     fn with_refresh(
         &mut self,
         run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
-        mut paint: impl FnMut(&Redisplay) -> io::Result<()>,
+        term: &mut impl Terminal,
+        mut paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
     ) -> Result<i32> {
+        if let Some(writer) = term.widget_writer() {
+            let draw = std::sync::Mutex::new(|frame: &Redisplay| paint(writer, frame));
+            let render = |frame: &Redisplay| draw.lock().unwrap()(frame);
+            let mut widget = Shell {
+                script: self.script,
+                source: self.source,
+                line_index: self.line_index,
+                first_line: self.first_line,
+                parse_options: self.parse_options,
+                encoding: self.encoding,
+                name: self.name,
+                state: crate::ShellState::Borrowed(&mut self.state),
+                widget_refresh: Some(Refresh::Direct(&render)),
+            };
+            return run(&mut widget);
+        }
         let (tx, requests) = std::sync::mpsc::channel::<WidgetRefresh>();
         let mut widget = Shell {
             script: self.script,
             source: self.source,
+            line_index: self.line_index,
             first_line: self.first_line,
             parse_options: self.parse_options,
             encoding: self.encoding,
             name: self.name,
             state: crate::ShellState::Borrowed(&mut self.state),
-            widget_refresh: Some(tx),
+            widget_refresh: Some(Refresh::Relay(tx)),
         };
         std::thread::scope(|scope| {
             let task = std::thread::Builder::new().spawn_scoped(scope, move || run(&mut widget))?;
             for request in requests {
-                let _ = request.painted.send(paint(&request.frame));
+                let _ = request.painted.send(paint(term, &request.frame));
             }
             task.join().expect("shell widget panicked")
         })
@@ -604,7 +633,7 @@ fn perform<T: Terminal>(
     t: &mut T,
     decoder: &mut Decoder,
     wait: Option<Duration>,
-    mut paint: impl FnMut(&mut T, &Redisplay) -> io::Result<()>,
+    mut paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
 ) -> io::Result<bool> {
     decoder.signal_aware = shell.host.is_some();
     let signal = crate::signals::pending();
@@ -646,7 +675,8 @@ fn perform<T: Terminal>(
                     sh.call_function(&func, &args, fds)
                 }
             },
-            |frame| paint(t, frame),
+            t,
+            &mut paint,
         );
         if let Err(e) = result {
             shell.report(e, fds, None);
@@ -722,7 +752,13 @@ fn perform<T: Terminal>(
         },
     )?;
     let (keys, binding) = match key {
-        Key::Poll => return Ok(dispatched || signal),
+        Key::Poll => {
+            #[cfg(windows)]
+            if !dispatched && !signal && shell.fd_handlers.is_empty() {
+                shell.prepare_substitution(fds);
+            }
+            return Ok(dispatched || signal);
+        }
         Key::Resize => {
             shell.editor_dimensions(t.size()?);
             return Ok(true);
@@ -933,7 +969,7 @@ fn perform<T: Terminal>(
             || shell.completion_widgets.contains_key(&w)
             || completion::widget(w.trim_start_matches('.'))
         {
-            shell.with_refresh(|sh| sh.invoke(&w, &[], fds), |frame| paint(t, frame))
+            shell.with_refresh(|sh| sh.invoke(&w, &[], fds), t, &mut paint)
         } else {
             shell.invoke(&w, &[], fds)
         };
@@ -973,7 +1009,7 @@ impl Interactive {
         let mut initial = String::new();
         let mut memory = Memory::default();
         let mut decoder = Decoder::default();
-        self.shell.options.insert("zle".into());
+        self.shell.options.insert("zle");
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
@@ -1033,14 +1069,14 @@ impl Interactive {
                 self.shell.editor_dimensions(size);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 let mut display = Display::default();
-                let mut paint = |term: &mut _, frame: &Redisplay| {
+                let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
                     frame.paint(term, &mut display, &left, &right)
                 };
                 self.shell
-                    .editor_hook("zle-line-init", &self.fds, |frame| paint(term, frame));
+                    .editor_hook("zle-line-init", &self.fds, term, &mut paint);
                 loop {
                     self.shell
-                        .editor_hook("zle-line-pre-redraw", &self.fds, |frame| paint(term, frame));
+                        .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
                     let e = self.shell.editor.as_mut().unwrap();
                     let frame = Redisplay::take(e, last_prompt);
@@ -1066,9 +1102,13 @@ impl Interactive {
                     }
                 }
                 self.shell
-                    .editor_hook("zle-line-finish", &self.fds, |frame| paint(term, frame));
+                    .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
                 display.finish(term)
             })();
+            #[cfg(windows)]
+            {
+                self.shell.standby = None;
+            }
             let restore = term.restore();
             let e = *self.shell.editor.take().unwrap();
             memory = e.memory;

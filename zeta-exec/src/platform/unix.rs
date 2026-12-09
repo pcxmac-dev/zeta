@@ -591,6 +591,38 @@ fn interrupt_is_ignored() -> io::Result<bool> {
     }
 }
 
+// Only the standalone interpreter can establish that it is the sole thread.
+// Embedded sessions and concurrent pipeline/relay evaluation use spawn+exec.
+pub(crate) fn single_threaded() -> bool {
+    std::fs::read_dir("/proc/self/task")
+        .is_ok_and(|mut tasks| matches!(tasks.next(), Some(Ok(_))) && tasks.next().is_none())
+}
+
+pub(crate) fn fork_substitution(
+    reader: File,
+    group: bool,
+    run: impl FnOnce() -> i32,
+) -> io::Result<(Child, File)> {
+    // Caller owns the process and has checked that no other thread exists.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        drop(reader);
+        if group && unsafe { libc::setpgid(0, 0) } < 0 {
+            unsafe { libc::_exit(1) };
+        }
+        let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(1);
+        unsafe { libc::_exit(status) };
+    }
+    if group {
+        // Either side may run first. The child sets its group before evaluation.
+        unsafe { libc::setpgid(pid, pid) };
+    }
+    Ok((Child(pid), reader))
+}
+
 pub(crate) struct Child(libc::pid_t);
 pub(crate) fn identity(name: &str) -> u32 {
     unsafe {

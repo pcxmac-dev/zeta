@@ -189,7 +189,7 @@ fn plugin_expansions_preserve_fields_positions_and_empty_arguments() {
 }
 
 #[test]
-fn command_table_caches_misses_until_rehash_or_path_change() {
+fn command_table_refreshes_modified_directories_and_resets_explicit_hashes() {
     let dir = tempdir().unwrap();
     for name in ["first", "second"] {
         fs::create_dir(dir.path().join(name)).unwrap();
@@ -201,6 +201,11 @@ fn command_table_caches_misses_until_rehash_or_path_change() {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+        // Some filesystems coalesce directory timestamps within a clock tick.
+        fs::File::open(dir.path().join("first"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
     }
     let mut session =
         crate::Interactive::with_io(dir.path().to_owned(), Descriptors::new(), false).unwrap();
@@ -209,11 +214,25 @@ fn command_table_caches_misses_until_rehash_or_path_change() {
     let evaluate =
         |s: &mut Shell<'_>, code: &str| s.evaluate(code.as_bytes(), "test", &fds).unwrap();
     assert_eq!(
-        evaluate(shell, "path=(first); [[ -z ${commands[tool.EXE]} ]]"),
+        evaluate(shell, "path=($PWD/first); [[ -z ${commands[tool.EXE]} ]]"),
         0
     );
     fs::rename(old, dir.path().join("first/tool.EXE")).unwrap();
-    assert_eq!(evaluate(shell, "[[ -z ${commands[tool.EXE]} ]];"), 0);
+    assert_eq!(evaluate(shell, "[[ -n ${commands[tool.EXE]} ]]"), 0);
+    assert_eq!(
+        evaluate(
+            shell,
+            "hash standalone=elsewhere && [[ ${commands[standalone]} = elsewhere ]] && hash -r && [[ -z ${commands[standalone]} ]]"
+        ),
+        0
+    );
+    assert_eq!(
+        evaluate(
+            shell,
+            "hash standalone=elsewhere && rehash && [[ -z ${commands[standalone]} ]]"
+        ),
+        0
+    );
     assert_eq!(
         evaluate(
             shell,
@@ -222,9 +241,65 @@ fn command_table_caches_misses_until_rehash_or_path_change() {
         0
     );
     assert_eq!(
-        evaluate(shell, "path=(second); [[ -z ${commands[tool.EXE]} ]]"),
+        evaluate(shell, "path=($PWD/second); [[ -z ${commands[tool.EXE]} ]]"),
         0
     );
+}
+
+#[test]
+fn command_hash_obeys_visibility_and_executable_filter() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("extra.txt"), []).unwrap();
+    let exe = dir.path().join("sample.exe");
+    fs::write(&exe, []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut fds = Descriptors::new();
+    fds.insert(1, Some(Arc::new(tempfile().unwrap())));
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    for script in [
+        "path=($PWD); unsetopt hashlistall hashdirs hashexecutablesonly; hash sample.exe",
+        "[[ $(hash) != *extra.txt* ]]",
+        "rehash; setopt hashdirs; hash sample.exe; [[ $(hash) = *extra.txt* ]]",
+        "setopt hashlistall hashexecutablesonly; rehash; [[ -z $commands[extra.txt] ]]",
+        "unsetopt hashexecutablesonly; rehash; [[ -n $commands[extra.txt] ]]",
+        "unsetopt hashcmds hashlistall; rehash; whence sample.exe && [[ -z $(hash) ]]",
+    ] {
+        assert_eq!(
+            sh.evaluate(script.as_bytes(), "test", &fds).unwrap(),
+            0,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn command_hash_respects_suffix_precedence_and_path_assignments() {
+    let dir = tempdir().unwrap();
+    for name in ["probe.exe", "probe.cmd"] {
+        fs::write(dir.path().join(name), []).unwrap();
+    }
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    for script in [
+        "path=(.); PATHEXT='.EXE;.CMD'; [[ $commands[PROBE] = *.exe ]]",
+        "PATHEXT='.CMD;.EXE'; [[ $commands[probe] = *.cmd ]]",
+        "PATH=missing; [[ -z $commands[probe] ]]",
+    ] {
+        assert_eq!(
+            session
+                .shell
+                .evaluate(script.as_bytes(), "test", &fds)
+                .unwrap(),
+            0,
+            "{script}"
+        );
+    }
 }
 
 #[test]
@@ -2034,7 +2109,7 @@ fn invalid_option_entries_warn_and_leave_valid_updates_in_effect() {
 fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
     let dir = tempdir().unwrap();
     let mut shell = new_runtime("zsh", dir.path().into(), &[]);
-    shell.options.insert("interactive".into());
+    shell.options.insert("interactive");
     let (status, out, err) = eval_in(
         "options+=(GLOB_SUBST on); [[ -o globsubst ]] || exit 8
          options+=([GLOB_SUBST]=off); [[ ! -o globsubst ]] || exit 9

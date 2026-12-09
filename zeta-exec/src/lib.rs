@@ -10,6 +10,7 @@ macro_rules! key_span {
 }
 mod arithmetic;
 mod builtins;
+mod commands;
 mod expansion;
 mod fc;
 mod fpath;
@@ -145,12 +146,13 @@ impl From<io::Error> for Fault {
 struct Shell<'a> {
     script: &'a Script<'a>,
     source: &'a str,
+    line_index: Option<(usize, &'a [usize])>,
     first_line: usize,
     parse_options: zeta_parse::Options,
     encoding: SourceEncoding,
     name: &'a str,
     state: ShellState<'a>,
-    widget_refresh: Option<std::sync::mpsc::Sender<zle::WidgetRefresh>>,
+    widget_refresh: Option<zle::Refresh<'a>>,
 }
 
 // Evaluating another script in the same shell borrows its bindings. Only a
@@ -204,7 +206,7 @@ struct Definition {
 #[derive(Clone)]
 struct Runtime {
     pattern_cache: Arc<std::sync::Mutex<pattern::Cache>>,
-    command_cache: Arc<std::sync::Mutex<Option<modules::CommandCache>>>,
+    command_cache: commands::CommandTable,
     automatic_fpath: Arc<HashSet<PathBuf>>,
     source_trace_fd: Option<Arc<std::fs::File>>,
     prompt_context: Vec<&'static str>,
@@ -229,6 +231,8 @@ struct Runtime {
     substitution_pipes: Vec<Arc<std::fs::File>>,
     last_pid: u32,
     worker: Option<PathBuf>,
+    #[cfg(windows)]
+    standby: Option<Arc<jobs::Standby>>,
     job_warning_delay: u8,
     modules: modules::Modules,
     persistent_relays: Arc<redirect::PersistentRelays>,
@@ -242,7 +246,7 @@ struct Runtime {
     buffer_stack: Vec<(Vec<u8>, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
-    functions: BTreeMap<Vec<u8>, functions::Function>,
+    functions: functions::Functions,
     callstack: Vec<CallFrame>,
     aliases: BTreeMap<Vec<u8>, Vec<u8>>,
     global_aliases: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -263,7 +267,7 @@ struct Runtime {
     shell_pid: u32,
     previous_arg: Vec<u8>,
     line: usize,
-    options: HashSet<String>,
+    options: builtins::ShellOptions,
     seconds: std::time::Instant,
     seconds_offset: i64,
     math_depth: usize,
@@ -443,6 +447,7 @@ pub fn execute_cli_input(
     let mut shell = Shell {
         script,
         source: src,
+        line_index: None,
         first_line: 1,
         parse_options: Default::default(),
         encoding,
@@ -451,11 +456,11 @@ pub fn execute_cli_input(
         widget_refresh: None,
     };
     if !rcs {
-        shell.options.insert("norcs".into());
+        shell.options.insert("norcs");
     }
     if interactive {
-        shell.options.insert("interactive".into());
-        shell.options.insert("hashdirs".into());
+        shell.options.insert("interactive");
+        shell.options.insert("hashdirs");
     }
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
@@ -494,6 +499,7 @@ fn run(
     let mut shell = Shell {
         script,
         source,
+        line_index: None,
         first_line: 1,
         parse_options: state.parser_options(),
         encoding,
@@ -703,6 +709,8 @@ fn runtime_from_environment(
         substitution_pipes: Vec::new(),
         last_pid: 0,
         worker: None,
+        #[cfg(windows)]
+        standby: None,
         job_warning_delay: 0,
         modules: Default::default(),
         persistent_relays: Default::default(),
@@ -719,7 +727,7 @@ fn runtime_from_environment(
         active_event: None,
         cwd,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
-        functions: BTreeMap::new(),
+        functions: Default::default(),
         callstack: vec![],
         aliases: BTreeMap::new(),
         global_aliases: BTreeMap::new(),
@@ -747,7 +755,7 @@ fn runtime_from_environment(
         seconds_offset: 0,
         math_depth: 0,
         math_calls: 0,
-        math_functions: BTreeMap::new(),
+        math_functions: Default::default(),
         math_fds: Descriptors::new(),
         last_math: arithmetic::Number::Int(0),
         expand_depth: 0,
@@ -777,8 +785,13 @@ fn runtime_from_environment(
 
 impl<'a> Shell<'a> {
     fn subshell(&self, keep_traps: bool) -> Self {
+        key_span!("copy", b"subshell");
         let mut child = self.clone();
         child.widget_refresh = None;
+        #[cfg(windows)]
+        {
+            child.standby = None;
+        }
         child.subshell_level += 1;
         child.defer_exit = false;
         child.explicit_exit_status = None;
@@ -849,6 +862,7 @@ impl<'a> Shell<'a> {
         argzero: &[u8],
         fds: &Descriptors,
     ) -> Result<i32> {
+        key_span!("source", path.as_bytes());
         let saved = self.argzero.clone();
         if self.options.contains("functionargzero") {
             self.argzero = argzero.into();
@@ -903,10 +917,12 @@ impl<'a> Shell<'a> {
         start_line: Option<usize>,
         parse_options: zeta_parse::Options,
     ) -> Result<i32> {
+        let newlines = source.newline_offsets();
         let (source, encoding) = source.source();
         let mut nested = Shell {
             script,
             source,
+            line_index: newlines.map(|v| (source.as_ptr() as usize, v)),
             first_line: start_line.unwrap_or(0),
             parse_options,
             encoding,
@@ -947,15 +963,15 @@ impl<'a> Shell<'a> {
             return Some(line);
         }
         let offset = (word.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
-        Some(
-            self.first_line
-                + self
-                    .source
-                    .get(..offset)?
-                    .bytes()
-                    .filter(|&c| c == b'\n')
-                    .count(),
-        )
+        let prefix = self.source.get(..offset)?;
+        let lines = if let Some((base, newlines)) = self.line_index {
+            let start = (self.source.as_ptr() as usize).checked_sub(base)?;
+            newlines.partition_point(|&i| i < start + offset)
+                - newlines.partition_point(|&i| i < start)
+        } else {
+            prefix.bytes().filter(|&c| c == b'\n').count()
+        };
+        Some(self.first_line + lines)
     }
     fn report(&mut self, e: Fault, fds: &Descriptors, token: Option<&str>) -> i32 {
         let line = token.and_then(|w| self.source_line(w)).unwrap_or(1);
@@ -1129,7 +1145,7 @@ impl<'a> Shell<'a> {
                 }
                 let skip = self.options.remove("errexit");
                 if errexit {
-                    self.options.insert("errexit".into());
+                    self.options.insert("errexit");
                 }
                 if self.jump.is_some() {
                     break;
@@ -1927,11 +1943,11 @@ impl<'a> Shell<'a> {
             self.argzero = name.unwrap_or(b"(anon)").into();
         }
         self.scopes.push(HashMap::new());
-        let opts = self.options.clone();
+        let opts = self.options;
         let parent_trace = self.local_trace;
         self.local_trace = trace.local || (name.is_none() && parent_trace);
         if trace.nested || self.local_trace {
-            self.options.insert("xtrace".into());
+            self.options.insert("xtrace");
         } else if parent_trace {
             self.options.remove("xtrace");
         }
@@ -2002,7 +2018,7 @@ impl<'a> Shell<'a> {
             self.options = opts;
             self.emulation = emulation;
         } else if opts.contains("xtrace") {
-            self.options.insert("xtrace".into());
+            self.options.insert("xtrace");
         } else {
             self.options.remove("xtrace");
         }
@@ -2399,6 +2415,9 @@ impl<'a> Shell<'a> {
         let mut environment = self.child_environment();
         environment.clear_for_exec = options.clear_env;
         environment.use_default_path = options.default_path;
+        if !options.default_path && std::path::Path::new(native).file_name() == Some(native) {
+            environment.preferred_command = self.find_command(native, false);
+        }
         #[cfg(unix)]
         {
             environment.replace_process = options.replace

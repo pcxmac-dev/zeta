@@ -154,6 +154,60 @@ pub(super) struct Prepared {
     pub(super) precommand: Option<&'static str>,
 }
 
+// Each invocation saves the option set for LOCAL_OPTIONS. The option names
+// are fixed, so copying three words suffices even for deeply nested widgets.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ShellOptions([u64; OPTION_NAMES.len().div_ceil(64)]);
+impl ShellOptions {
+    fn index(name: &str) -> Option<usize> {
+        static INDEX: std::sync::LazyLock<HashMap<&str, usize>> = std::sync::LazyLock::new(|| {
+            OPTION_NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (s, i))
+                .collect()
+        });
+        INDEX.get(name).copied()
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        Self::index(name).is_some_and(|i| self.0[i / 64] & (1 << (i % 64)) != 0)
+    }
+    pub fn insert(&mut self, name: &str) -> bool {
+        let Some(i) = Self::index(name) else {
+            return false;
+        };
+        let bit = 1 << (i % 64);
+        let old = self.0[i / 64];
+        self.0[i / 64] |= bit;
+        old & bit == 0
+    }
+    pub fn remove(&mut self, name: &str) -> bool {
+        let Some(i) = Self::index(name) else {
+            return false;
+        };
+        let bit = 1 << (i % 64);
+        let old = self.0[i / 64];
+        self.0[i / 64] &= !bit;
+        old & bit != 0
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
+        OPTION_NAMES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.0[i / 64] & (1 << (i % 64)) != 0)
+            .map(|(_, &s)| s)
+    }
+}
+impl<T: AsRef<str>> FromIterator<T> for ShellOptions {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut opts = Self::default();
+        for name in iter {
+            opts.insert(name.as_ref());
+        }
+        opts
+    }
+}
+
 pub(super) const OPTION_NAMES: &[&str] = &[
     "aliases",
     "aliasfuncdef",
@@ -535,7 +589,7 @@ impl Shell<'_> {
         if let Some(index) = index {
             match &mut p.data {
                 Data::Association(map) => {
-                    map.remove(&self.scalar(index, fds)?);
+                    Arc::make_mut(map).remove(&self.scalar(index, fds)?);
                 }
                 data => {
                     if self.get(name).is_none() {
@@ -633,6 +687,7 @@ impl Shell<'_> {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
         if let Data::Association(map) = &mut p.data {
+            let map = Arc::make_mut(map);
             if !append {
                 map.clear();
             } else if p.live_options {
@@ -843,7 +898,7 @@ impl Shell<'_> {
         // Expanding PS4 can itself evaluate commands.
         self.options.remove("xtrace");
         let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
-        self.options.insert("xtrace".into());
+        self.options.insert("xtrace");
         let Some(mut out) = self
             .source_trace_fd
             .as_deref()
@@ -1303,7 +1358,7 @@ impl Shell<'_> {
             p.unique = (p.unique || flags.contains('U')) && !remove.contains('U');
             if flags.contains('A') {
                 if !matches!(p.data, Data::Association(_)) {
-                    p.data = Data::Association(BTreeMap::new());
+                    p.data = Data::association(BTreeMap::new());
                 }
             } else if flags.contains('a') && !matches!(p.data, Data::Array(_)) {
                 p.data = Data::Array(vec![]);
@@ -1933,7 +1988,7 @@ impl Shell<'_> {
             if option == b"-" {
                 break;
             }
-            let allowed: &[u8] = if remove { b"dm" } else { b"dLrmv" };
+            let allowed: &[u8] = if remove { b"dm" } else { b"dfLrmv" };
             if !option.iter().all(|b| allowed.contains(b)) {
                 return Err(Fault::error("bad hash option"));
             }
@@ -1947,7 +2002,7 @@ impl Shell<'_> {
                 self.command_cache = Default::default();
                 return Ok(0);
             }
-            return Err(Fault::unsupported("command hash table"));
+            return self.hash_commands(cmd, &flags, args, fds);
         }
         if flags.contains(&b'r') {
             if !args.is_empty() {
@@ -2216,16 +2271,6 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    pub(super) fn find_command(
-        &self,
-        name: &std::ffi::OsStr,
-        default_path: bool,
-    ) -> Option<PathBuf> {
-        key_span!("find command", name.as_encoded_bytes());
-        let mut env = self.environment.clone();
-        env.use_default_path = default_path;
-        platform::find_executable(name, &self.cwd, &env)
-    }
     fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut args = args;
         let mut status = 0;
@@ -2350,7 +2395,7 @@ impl Shell<'_> {
             return Err(Fault::error(format!("no such option: {name}")));
         }
         if enable {
-            self.options.insert(key.into());
+            self.options.insert(key);
         } else {
             self.options.remove(key);
         }

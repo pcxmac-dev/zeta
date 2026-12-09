@@ -6,6 +6,10 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 static PENDING: AtomicU32 = AtomicU32::new(0);
+#[cfg(unix)]
+pub(crate) fn clear_pending() {
+    PENDING.store(0, Ordering::Relaxed);
+}
 pub(crate) fn pending() -> bool {
     PENDING.load(Ordering::Relaxed) != 0
 }

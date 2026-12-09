@@ -941,7 +941,7 @@ fn cached_patterns_follow_lexical_options_and_live_character_classes() {
         &sh.compile_pattern(b"^abc").unwrap().root
     ));
     assert!(!a.matches(b"xyz"));
-    sh.options.insert("extendedglob".into());
+    sh.options.insert("extendedglob");
     assert!(sh.compile_pattern(b"^abc").unwrap().matches(b"xyz"));
     sh.evaluate(b"IFS=:", "test", &fds).unwrap();
     assert!(sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));

@@ -408,6 +408,10 @@ pub fn decode_source(bytes: &[u8]) -> DecodedSource<'_> {
 
 /// Text and its byte representation for here-document delimiter comparison.
 pub trait ParseSource {
+    /// Byte offsets of newlines in a repeatedly evaluated source, when indexed.
+    fn newline_offsets(&self) -> Option<&[usize]> {
+        None
+    }
     fn source(&self) -> (&str, SourceEncoding);
 }
 

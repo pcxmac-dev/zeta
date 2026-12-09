@@ -820,7 +820,7 @@ impl Shell<'_> {
         let key = b"restore".to_vec();
         let prior = self.variables.get_mut("compstate").and_then(|p| {
             if let Data::Association(map) = &mut p.data {
-                map.insert(key.clone(), b"auto".to_vec())
+                Arc::make_mut(map).insert(key.clone(), b"auto".to_vec())
             } else {
                 None
             }
@@ -829,6 +829,7 @@ impl Shell<'_> {
         if let Some(p) = self.variables.get_mut("compstate")
             && let Data::Association(map) = &mut p.data
         {
+            let map = Arc::make_mut(map);
             let restore = map.remove(&key);
             if let Some(prior) = prior {
                 map.insert(key, prior);
@@ -1051,7 +1052,7 @@ impl Shell<'_> {
                 ("ISUFFIX", Data::default()),
                 ("QIPREFIX", Data::default()),
                 ("QISUFFIX", Data::default()),
-                ("compstate", Data::Association(state)),
+                ("compstate", Data::association(state)),
                 ("compquote", Data::default()),
             ] {
                 saved.insert(n.into(), self.snapshot(n));
@@ -1521,7 +1522,7 @@ impl Shell<'_> {
         for v in args {
             if keys {
                 if let Some(Data::Association(m)) = self.get(&String::from_utf8_lossy(v)) {
-                    values.extend(m.into_keys());
+                    values.extend(m.keys().cloned());
                 }
             } else if arrays {
                 if let Some(a) = self.get(&String::from_utf8_lossy(v)) {

@@ -95,6 +95,52 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     ))
 }
 
+/// A one-shot change notification shared by snapshots of a PATH directory.
+/// Each snapshot replaces its own notification after checking the directory.
+pub(crate) struct DirectoryWatch(usize);
+impl Drop for DirectoryWatch {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0 as HANDLE)
+        };
+    }
+}
+impl DirectoryWatch {
+    pub(crate) fn new(path: &Path) -> Option<Arc<Self>> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW,
+        };
+        for ancestor in path.ancestors() {
+            let name = wide(ancestor.as_os_str()).ok()?;
+            let handle = unsafe {
+                FindFirstChangeNotificationW(
+                    name.as_ptr(),
+                    0,
+                    FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Some(Arc::new(Self(handle as usize)));
+            }
+            if !matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) {
+                break;
+            }
+        }
+        None
+    }
+    pub(crate) fn changed(&self) -> bool {
+        unsafe {
+            WaitForSingleObject(self.0 as HANDLE, 0) != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        }
+    }
+}
+
 pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBuf> {
     let mut paths = vec![path.clone()];
     if path.extension().is_none() {
@@ -871,6 +917,12 @@ pub(crate) fn read_event(
         if remaining.is_zero() {
             return Ok(None);
         }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+        // Short producer/consumer handoffs (including the worker PID) often
+        // complete within one scheduler turn. Back off for long-lived reads.
+        if start.elapsed() < std::time::Duration::from_micros(500) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+        }
     }
 }

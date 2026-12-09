@@ -197,17 +197,8 @@ impl Redirections {
                     .strip_prefix("<(")
                     .and_then(|s| s.strip_suffix(')'))
             {
-                let (read, write) = platform::pipe()?;
-                let mut fds = self.fds.clone();
-                fds.insert(1, Some(Arc::new(write)));
                 key_span!("spawn", b"process substitution");
-                let child = shell.spawn_worker(
-                    &word::bytes(code, shell.encoding),
-                    fds,
-                    platform::Launch::Group,
-                )?;
-                shell.substitution_child(child);
-                Arc::new(read)
+                Arc::new(shell.substitution_reader(&word::bytes(code, shell.encoding), &self.fds)?)
             } else if let Some(i) = redir.document {
                 let doc = &shell.script.documents[i];
                 let body = if doc.quoted {

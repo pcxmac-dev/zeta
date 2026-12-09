@@ -2,7 +2,7 @@
 // Paul Falstad's zsh notice applies. See LICENSE.md.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(PartialEq, Clone, Copy)]
 pub(crate) enum Number {
     Int(i64),
     Float(f64),

@@ -4,9 +4,14 @@ use super::*;
 
 pub(super) struct FunctionSource {
     text: Box<str>,
+    newlines: Vec<usize>,
     encoding: SourceEncoding,
 }
 impl ParseSource for FunctionSource {
+    fn newline_offsets(&self) -> Option<&[usize]> {
+        Some(&self.newlines)
+    }
+
     fn source(&self) -> (&str, SourceEncoding) {
         (&self.text, self.encoding)
     }
@@ -29,6 +34,7 @@ impl FunctionTree {
         Self::try_new(
             FunctionSource {
                 text: text.into(),
+                newlines: text.match_indices('\n').map(|(i, _)| i).collect(),
                 encoding,
             },
             |source| {
@@ -105,6 +111,34 @@ pub(super) struct MathFunction {
     pub min: usize,
     pub max: Option<usize>,
     pub string: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Functions(Arc<BTreeMap<Vec<u8>, Function>>);
+
+impl std::ops::Deref for Functions {
+    type Target = BTreeMap<Vec<u8>, Function>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Functions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl Functions {
+    pub(super) fn remove(&mut self, key: &[u8]) -> Option<Function> {
+        if self.contains_key(key) {
+            Arc::make_mut(&mut self.0).remove(key)
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 #[derive(Clone)]
@@ -489,11 +523,7 @@ impl Shell<'_> {
         if let Some(sticky) = self.functions.get(handler).and_then(|f| f.sticky.clone())
             && self.sticky.as_ref() != Some(&sticky)
         {
-            saved_mode = Some((
-                self.options.clone(),
-                self.emulation.clone(),
-                self.sticky.clone(),
-            ));
+            saved_mode = Some((self.options, self.emulation.clone(), self.sticky.clone()));
             self.install_emulation(&sticky);
             self.sticky = Some(sticky.clone());
         }
@@ -821,13 +851,7 @@ impl Shell<'_> {
             [flag, cmd] if flag == b"-c" => Some(cmd),
             _ => return Err(Fault::error("invalid emulate arguments")),
         };
-        let saved = command.map(|_| {
-            (
-                self.options.clone(),
-                self.emulation.clone(),
-                self.sticky.clone(),
-            )
-        });
+        let saved = command.map(|_| (self.options, self.emulation.clone(), self.sticky.clone()));
         let spec = Arc::new(Emulation {
             mode: mode.into(),
             reset,
@@ -835,8 +859,9 @@ impl Shell<'_> {
         });
         self.install_emulation(&spec);
         if local {
-            self.options
-                .extend(["localoptions", "localpatterns", "localtraps"].map(str::to_owned));
+            for option in ["localoptions", "localpatterns", "localtraps"] {
+                self.options.insert(option);
+            }
         }
         if let (Some(code), Some((options, mode, sticky))) = (command, saved) {
             self.sticky = Some(spec);
@@ -956,7 +981,7 @@ impl Shell<'_> {
                     _ => builtins::option_default(key, mode),
                 };
                 if enabled {
-                    self.options.insert(key.into());
+                    self.options.insert(key);
                 } else {
                     self.options.remove(key);
                 }
@@ -964,7 +989,7 @@ impl Shell<'_> {
         }
         for (name, on) in &spec.overrides {
             if *on {
-                self.options.insert(name.clone());
+                self.options.insert(name);
             } else {
                 self.options.remove(name);
             }

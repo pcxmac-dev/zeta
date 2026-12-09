@@ -772,7 +772,7 @@ impl Display {
     }
     pub fn draw(
         &mut self,
-        term: &mut impl Terminal,
+        term: &mut dyn Terminal,
         left: &str,
         right: &str,
         buf: &[char],
@@ -900,7 +900,7 @@ impl Display {
         }
         Ok(())
     }
-    pub fn finish(&mut self, term: &mut impl Terminal) -> io::Result<()> {
+    pub fn finish(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
         self.go(&mut out, (self.last.rows.len().saturating_sub(1), 0));
         out.push_str("\r\n");

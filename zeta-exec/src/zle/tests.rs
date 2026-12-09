@@ -14,6 +14,7 @@ struct Scripted {
     events: VecDeque<Input>,
     output: Vec<u8>,
     transcript: Option<fs::File>,
+    direct: bool,
     raw: bool,
     entries: usize,
     fail: bool,
@@ -25,6 +26,9 @@ impl Scripted {
     }
 }
 impl Terminal for Scripted {
+    fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
+        if self.direct { Some(self) } else { None }
+    }
     fn enter(&mut self) -> io::Result<()> {
         assert!(!self.raw);
         self.raw = true;
@@ -870,6 +874,7 @@ fn widget_refresh_paints_before_the_widget_replaces_the_buffer() {
         "#,
     );
     let mut t = Scripted {
+        direct: true,
         transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
         ..Default::default()
     };

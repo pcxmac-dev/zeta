@@ -70,7 +70,7 @@ pub enum Direction {
 #[derive(Default, Clone)]
 pub struct History {
     pub settings: Settings,
-    entries: Vec<Entry>,
+    entries: std::sync::Arc<Vec<Entry>>,
     pub(crate) number: usize,
     pub(crate) substitution: Option<(Vec<u8>, Vec<u8>)>,
     // The last observed tail identifies our position after a sibling rewrites a shared file.
@@ -90,7 +90,7 @@ impl History {
     // truncate the list using the worker's initial HISTSIZE.
     pub(crate) fn encode_entries(&self) -> std::io::Result<Vec<u8>> {
         let mut out = (self.number as u64).to_le_bytes().to_vec();
-        for e in &self.entries {
+        for e in self.entries.iter() {
             out.extend((e.number as u64).to_le_bytes());
             out.extend(e.start.to_le_bytes());
             out.extend(e.elapsed.to_le_bytes());
@@ -158,9 +158,14 @@ impl History {
                 temporary: flags & 8 != 0,
             });
         }
-        self.entries = entries;
+        self.entries = entries.into();
         self.number = last;
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn same_entries(&self, other: &Self) -> bool {
+        self.number == other.number && std::sync::Arc::ptr_eq(&self.entries, &other.entries)
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -213,7 +218,7 @@ impl History {
     pub(crate) fn inject_words(&mut self, args: &[Vec<u8>]) -> Option<usize> {
         let number = self.inject(&args.join(&b' '))?;
         let mut pos = 0;
-        if let Some(e) = self.entries.last_mut() {
+        if let Some(e) = std::sync::Arc::make_mut(&mut self.entries).last_mut() {
             e.injected_words = Some(
                 args.iter()
                     .map(|s| {
@@ -263,11 +268,11 @@ impl History {
             self.discard_last();
         }
         if self.settings.ignore_all_dups && !temporary {
-            self.entries
+            std::sync::Arc::make_mut(&mut self.entries)
                 .retain(|e| !equal_command(&e.command, &command));
         }
         self.number += 1;
-        self.entries.push(Entry {
+        std::sync::Arc::make_mut(&mut self.entries).push(Entry {
             number: self.number,
             command,
             start,
@@ -287,12 +292,16 @@ impl History {
         }
     }
     fn discard_last(&mut self) {
-        if let Some(entry) = self.entries.pop() {
+        if let Some(entry) = std::sync::Arc::make_mut(&mut self.entries).pop() {
             self.number = entry.number - 1;
         }
     }
     pub fn finish(&mut self, number: usize, end: u64) {
-        if let Some(e) = self.entries.iter_mut().rev().find(|e| e.number == number) {
+        if let Some(e) = std::sync::Arc::make_mut(&mut self.entries)
+            .iter_mut()
+            .rev()
+            .find(|e| e.number == number)
+        {
             e.elapsed = end.saturating_sub(e.start);
         }
     }
@@ -310,7 +319,7 @@ impl History {
                 .filter(|e| !seen.insert(reduce_blanks(&e.command)))
                 .map(|e| e.number)
                 .collect();
-            self.entries.retain(|e| {
+            std::sync::Arc::make_mut(&mut self.entries).retain(|e| {
                 if excess > 0 && duplicates.contains(&e.number) {
                     excess -= 1;
                     false
@@ -319,14 +328,14 @@ impl History {
                 }
             });
         }
-        self.entries.drain(..excess);
+        std::sync::Arc::make_mut(&mut self.entries).drain(..excess);
     }
     pub fn deduplicate(&mut self) {
         let mut seen = HashSet::new();
-        self.entries.reverse();
-        self.entries
+        std::sync::Arc::make_mut(&mut self.entries).reverse();
+        std::sync::Arc::make_mut(&mut self.entries)
             .retain(|e| seen.insert(reduce_blanks(&e.command)));
-        self.entries.reverse();
+        std::sync::Arc::make_mut(&mut self.entries).reverse();
     }
 }
 

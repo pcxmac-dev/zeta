@@ -99,7 +99,7 @@ impl Interactive {
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         if !rcs {
-            s.shell.options.insert("norcs".into());
+            s.shell.options.insert("norcs");
         }
         s.shell.startup(&mut s.fds)?;
         Ok(s)
@@ -187,11 +187,13 @@ impl Interactive {
         })
     }
     pub fn start(ignore_space: bool, rcs: bool) -> io::Result<Self> {
+        #[cfg(feature = "trace-keys")]
+        crate::keytrace::enable();
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         if !rcs {
-            s.shell.options.insert("norcs".into());
+            s.shell.options.insert("norcs");
         }
         let mode = s
             .shell
@@ -208,10 +210,10 @@ impl Interactive {
             #[cfg(windows)]
             let monitor = true;
             if monitor {
-                s.shell.options.insert("monitor".into());
-                s.shell.options.insert("notify".into());
+                s.shell.options.insert("monitor");
+                s.shell.options.insert("notify");
             }
-            s.shell.options.insert("zle".into());
+            s.shell.options.insert("zle");
             s.shell.modules.resolve('b', "zle");
         }
         s.shell.initialize_signals()?;
@@ -228,6 +230,7 @@ impl Interactive {
         let mut shell = Shell {
             script: &EMPTY,
             source: "",
+            line_index: None,
             first_line: 1,
             parse_options: Default::default(),
             encoding: SourceEncoding::Utf8,
@@ -235,10 +238,10 @@ impl Interactive {
             state: ShellState::Owned(Box::new(new_runtime("zsh", cwd, &[]))),
             widget_refresh: None,
         };
-        shell.options.insert("interactive".into());
-        shell.options.insert("hashdirs".into());
+        shell.options.insert("interactive");
+        shell.options.insert("hashdirs");
         if ignore_space {
-            shell.options.insert("histignorespace".into());
+            shell.options.insert("histignorespace");
         }
         shell
             .history_settings()
@@ -410,6 +413,7 @@ impl Interactive {
         let mut nested = Shell {
             script: &script,
             source: &source,
+            line_index: None,
             first_line: 1,
             parse_options: options,
             encoding: source.encoding(),

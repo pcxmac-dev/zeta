@@ -2,7 +2,6 @@
 // langinfo modules. The per-file upstream notices are in LICENSE.md.
 use super::*;
 use arithmetic::Number;
-use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -116,7 +115,7 @@ fn scalar(s: impl ToString) -> Data {
     Data::Scalar(s.to_string().into_bytes())
 }
 fn assoc<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Data {
-    Data::Association(
+    Data::association(
         values
             .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
             .collect(),
@@ -206,13 +205,6 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "pipestatus",
 ];
 
-pub(crate) struct CommandCache {
-    path: Option<OsString>,
-    extensions: Option<OsString>,
-    relative_to: Option<PathBuf>,
-    paths: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
-}
-
 impl Shell<'_> {
     pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
         self.variables
@@ -221,100 +213,6 @@ impl Shell<'_> {
             .chain(self.environment.names())
             .chain(SPECIAL_PARAMETERS.iter().copied())
             .collect()
-    }
-    pub(crate) fn command_paths(&self) -> Arc<BTreeMap<Vec<u8>, Vec<u8>>> {
-        let path = self.environment.get("PATH");
-        let extensions = self.environment.get("PATHEXT");
-        let mut cache = self.command_cache.lock().unwrap();
-        if let Some(cached) = cache.as_ref()
-            && cached.path.as_deref() == path
-            && cached.extensions.as_deref() == extensions
-            && cached
-                .relative_to
-                .as_ref()
-                .is_none_or(|dir| dir == &self.cwd)
-        {
-            return cached.paths.clone();
-        }
-        key_span!("scan", b"PATH");
-        let paths = Arc::new(self.scan_command_paths());
-        *cache = Some(CommandCache {
-            path: path.map(OsString::from),
-            extensions: extensions.map(OsString::from),
-            relative_to: self
-                .environment
-                .search_path()
-                .any(|dir| dir.is_relative())
-                .then(|| self.cwd.clone()),
-            paths: paths.clone(),
-        });
-        paths
-    }
-    fn scan_command_paths(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let mut paths = BTreeMap::new();
-        #[cfg(windows)]
-        let extensions = self
-            .environment
-            .get("PATHEXT")
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .map(|ext| ext.trim_start_matches('.'))
-            .collect::<Vec<_>>();
-        for dir in self.environment.search_path() {
-            #[cfg(windows)]
-            let mut stems = BTreeMap::new();
-            let Ok(entries) = self.cwd.join(&dir).read_dir() else {
-                continue;
-            };
-            for e in entries.flatten() {
-                let p = e.path();
-                #[cfg(windows)]
-                {
-                    let Some(rank) = p.extension().and_then(|ext| ext.to_str()).and_then(|ext| {
-                        extensions
-                            .iter()
-                            .position(|candidate| ext.eq_ignore_ascii_case(candidate))
-                    }) else {
-                        continue;
-                    };
-                    // FindFirstFile already returned the type. Follow links before
-                    // accepting a target, just as command lookup does.
-                    if !e
-                        .file_type()
-                        .is_ok_and(|t| t.is_file() || t.is_symlink() && p.is_file())
-                    {
-                        continue;
-                    }
-                    if let Some(stem) = p.file_stem() {
-                        let candidate = stems
-                            .entry(stem.to_owned())
-                            .or_insert_with(|| (rank, p.clone()));
-                        if rank < candidate.0 {
-                            *candidate = (rank, p.clone());
-                        }
-                    }
-                }
-                #[cfg(unix)]
-                if !e
-                    .file_type()
-                    .is_ok_and(|t| t.is_file() || t.is_symlink() && p.is_file())
-                    || !platform::executable(&p, &self.environment)
-                {
-                    continue;
-                }
-                paths
-                    .entry(e.file_name().as_encoded_bytes().into())
-                    .or_insert_with(|| p.as_os_str().as_encoded_bytes().into());
-            }
-            #[cfg(windows)]
-            for (stem, (_, path)) in stems {
-                paths
-                    .entry(stem.as_encoded_bytes().into())
-                    .or_insert_with(|| word::directory_bytes(&path));
-            }
-        }
-        paths
     }
     fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
         if p.is_some_and(|p| p.unset) {
@@ -375,15 +273,15 @@ impl Shell<'_> {
                     t.subsec_nanos().to_string().into_bytes(),
                 ])
             }
-            "aliases" => Data::Association(self.aliases.clone()),
-            "functions" => Data::Association(
+            "aliases" => Data::association(self.aliases.clone()),
+            "functions" => Data::association(
                 self.functions
                     .iter()
                     .map(|(k, v)| (k.clone(), v.listing()))
                     .collect(),
             ),
-            "commands" => Data::Association((*self.command_paths()).clone()),
-            "parameters" => Data::Association(
+            "commands" => Data::association(self.command_paths()),
+            "parameters" => Data::association(
                 self.parameter_names()
                     .into_iter()
                     .map(|n| {
@@ -442,10 +340,10 @@ impl Shell<'_> {
                         [b"completion:".as_slice(), base.as_bytes(), b":", f].concat(),
                     );
                 }
-                Data::Association(map)
+                Data::association(map)
             }
             "keymaps" => Data::Array(self.keymaps.names().map(|s| s.as_bytes().into()).collect()),
-            "history" => Data::Association(
+            "history" => Data::association(
                 self.history
                     .entries()
                     .iter()
@@ -476,19 +374,19 @@ impl Shell<'_> {
                     .collect(),
             ),
             "jobstates" | "jobtexts" => self.jobs.parameter(name),
-            "sysparams" => Data::Association(BTreeMap::from([(
+            "sysparams" => Data::association(BTreeMap::from([(
                 b"pid".into(),
                 std::process::id().to_string().into_bytes(),
             )])),
             "langinfo" => self.locale_info(),
-            "terminfo" => Data::Association(self.terminal_caps()),
+            "terminfo" => Data::association(self.terminal_caps()),
             _ => return None,
         })
     }
     fn locale_info(&self) -> Data {
         #[cfg(target_os = "linux")]
         {
-            Data::Association(platform::locale_info(&self.environment))
+            Data::association(platform::locale_info(&self.environment))
         }
         #[cfg(not(target_os = "linux"))]
         {

@@ -354,7 +354,7 @@ impl Shell<'_> {
         let mut map = if flags.contains('K')
             && let Some(Data::Association(m)) = assoc.and_then(|n| self.get(n))
         {
-            m
+            Arc::unwrap_or_clone(m)
         } else {
             BTreeMap::new()
         };
@@ -384,7 +384,7 @@ impl Shell<'_> {
             self.store_param(
                 p,
                 Parameter {
-                    data: Data::Association(map),
+                    data: Data::association(map),
                     ..self.current(p)
                 },
                 fds,

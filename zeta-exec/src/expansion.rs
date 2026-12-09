@@ -455,6 +455,12 @@ impl Field {
         }
     }
     fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>) -> Result<()> {
+        if self.syntax.is_empty() {
+            if self.keep || !self.bytes.is_empty() {
+                out.push(self);
+            }
+            return Ok(());
+        }
         let mut pending = vec![self];
         while let Some(mut field) = pending.pop() {
             if let Some((open, close, values)) = field.alternatives(
@@ -795,11 +801,7 @@ impl Shell<'_> {
         }
         #[cfg(unix)]
         if kind == '<' {
-            let (read, write) = platform::pipe()?;
-            let mut output = fds.clone();
-            output.insert(1, Some(Arc::new(write)));
-            let producer = self.spawn_worker(code, output, platform::Launch::Group)?;
-            self.substitution_child(producer);
+            let read = self.substitution_reader(code, fds)?;
             return self.substitution_pipe_path(&read, fds);
         }
         Err(Fault::unsupported("process substitution"))
@@ -851,6 +853,14 @@ impl Shell<'_> {
     ) -> Result<Vec<Field>> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
+        }
+        if mode == Mode::Argument
+            && !raw.is_empty()
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        {
+            return Ok(vec![Field::literal(raw.as_bytes().to_vec())]);
         }
         self.expand_depth += 1;
         let result = self.expand_inner(raw, fds, mode);
@@ -906,6 +916,24 @@ impl Shell<'_> {
         let mut quote = literal_quotes.then_some('"');
         let mut i = 0;
         while i < raw.len() {
+            // Only split operands give letters and underscores a syntactic role (via IFS).
+            if split_ifs.is_none()
+                && (raw.as_bytes()[i].is_ascii_alphanumeric() || raw.as_bytes()[i] == b'_')
+            {
+                let start = i;
+                i += 1;
+                while i < raw.len()
+                    && (raw.as_bytes()[i].is_ascii_alphanumeric() || raw.as_bytes()[i] == b'_')
+                {
+                    i += 1;
+                }
+                fields
+                    .last_mut()
+                    .unwrap()
+                    .bytes
+                    .extend_from_slice(&raw.as_bytes()[start..i]);
+                continue;
+            }
             let c = raw[i..].chars().next().unwrap();
             i += c.len_utf8();
             let tail = &raw[i..];
@@ -1000,7 +1028,8 @@ impl Shell<'_> {
             }
             let quoted = quote.is_some() || single;
             let mut cross = false;
-            let mut glob_subst = quote.is_none() && self.options.contains("globsubst");
+            let mut glob_subst =
+                matches!(c, '$' | '`') && quote.is_none() && self.options.contains("globsubst");
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
                     let mut code = String::new();
@@ -1652,8 +1681,10 @@ impl Shell<'_> {
         // Widget probes need one entry, even when compinit has installed
         // hundreds of functions. Flagged and whole-table subscripts use the
         // normal associative array path below.
-        let keyed_table = matches!(name, "commands" | "aliases" | "functions")
-            && rest.starts_with('[')
+        let keyed_table = matches!(
+            name,
+            "commands" | "aliases" | "functions" | "builtins" | "widgets" | "options"
+        ) && rest.starts_with('[')
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
         let mut target = name;
@@ -1696,9 +1727,43 @@ impl Shell<'_> {
             } else {
                 let key = self.association_key(literal.unwrap_or(sub), fds)?;
                 let entry = match name {
-                    "commands" => self.command_paths().get(&key).cloned(),
+                    "commands" => self.command_parameter(&key),
                     "aliases" => self.aliases.get(&key).cloned(),
-                    _ => self.functions.get(&key).map(|f| f.listing()),
+                    "functions" => self.functions.get(&key).map(|f| {
+                        if exists && rest.len() == end {
+                            vec![]
+                        } else {
+                            f.listing()
+                        }
+                    }),
+                    "options" => std::str::from_utf8(&key)
+                        .ok()
+                        .filter(|n| crate::builtins::OPTION_NAMES.contains(n))
+                        .map(|n| {
+                            if self.options.contains(n) {
+                                b"on".to_vec()
+                            } else {
+                                b"off".to_vec()
+                            }
+                        }),
+                    "builtins" => std::str::from_utf8(&key)
+                        .ok()
+                        .filter(|name| {
+                            crate::builtins::BUILTINS.contains(name)
+                                || self.modules.builtin_names().any(|b| b == *name)
+                        })
+                        .map(|_| b"defined".to_vec()),
+                    _ => std::str::from_utf8(&key).ok().and_then(|name| {
+                        if let Some((base, func)) = self.completion_widgets.get(name) {
+                            Some([b"completion:".as_slice(), base.as_bytes(), b":", func].concat())
+                        } else if let Some(func) = self.widgets.get(name) {
+                            Some([b"user:".as_slice(), func].concat())
+                        } else {
+                            crate::zle::builtin_widgets()
+                                .any(|w| w == name)
+                                .then(|| b"builtin".to_vec())
+                        }
+                    }),
                 };
                 target = &expr[..n + end];
                 rest = &rest[end..];
@@ -1799,7 +1864,7 @@ impl Shell<'_> {
             && let Data::Association(map) = data
         {
             let mut keys = Vec::new();
-            for (k, v) in map {
+            for (k, v) in Arc::unwrap_or_clone(map) {
                 keys.push(k);
                 if flags.contains('v') {
                     keys.push(v);
@@ -2308,7 +2373,7 @@ impl Shell<'_> {
         let mut fields = match data {
             Data::Association(map) if flags.contains('k') => {
                 let mut v = vec![];
-                for (key, value) in map {
+                for (key, value) in Arc::unwrap_or_clone(map) {
                     v.push(key);
                     if flags.contains('v') {
                         v.push(value);

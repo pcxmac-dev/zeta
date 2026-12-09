@@ -10,6 +10,11 @@ pub enum Input {
 }
 
 pub trait Terminal {
+    /// A transferable writer allows a widget to paint directly, including from
+    /// a nested evaluation stack. Thread-affine host terminals use the relay.
+    fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
+        None
+    }
     fn enter(&mut self) -> io::Result<()>;
     fn restore(&mut self) -> io::Result<()>;
     fn size(&self) -> io::Result<(usize, usize)>;
@@ -27,6 +32,9 @@ mod windows;
 pub use windows::{Console, performance_nanos};
 
 impl Terminal for Console {
+    fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
+        Some(self)
+    }
     fn enter(&mut self) -> io::Result<()> {
         self.raw()?;
         self.write(b"\x1b[?2004h")

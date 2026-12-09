@@ -679,7 +679,7 @@ impl Shell<'_> {
                 self.store_param(
                     text(p)?,
                     Parameter {
-                        data: Data::Association(spec.value_args),
+                        data: Data::association(spec.value_args),
                         ..self.current(text(p)?)
                     },
                     fds,
@@ -770,7 +770,7 @@ impl Shell<'_> {
                 self.store_param(
                     text(opts)?,
                     Parameter {
-                        data: Data::Association(options),
+                        data: Data::association(options),
                         ..self.current(text(opts)?)
                     },
                     fds,

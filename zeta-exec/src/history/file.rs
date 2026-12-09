@@ -254,11 +254,11 @@ impl History {
             }
             self.discard_temporary();
             if self.settings.ignore_all_dups {
-                self.entries
+                std::sync::Arc::make_mut(&mut self.entries)
                     .retain(|e| !super::equal_command(&e.command, &r.command));
             }
             self.number += 1;
-            self.entries.push(Entry {
+            std::sync::Arc::make_mut(&mut self.entries).push(Entry {
                 number: self.number,
                 start: if r.start == 0 { now() } else { r.start },
                 elapsed: r.elapsed,
@@ -320,7 +320,7 @@ impl History {
     ) -> io::Result<()> {
         let prior = records.len();
         let extended = self.settings.extended || self.settings.share;
-        for e in &self.entries {
+        for e in self.entries.iter() {
             if !e.temporary && !(incremental && e.written) {
                 records.push(Record {
                     start: e.start,
@@ -401,7 +401,7 @@ impl History {
             file.as_file().sync_all()?;
             file.persist(target)?;
         }
-        for e in &mut self.entries {
+        for e in std::sync::Arc::make_mut(&mut self.entries) {
             if incremental && !e.temporary {
                 e.written = true;
             }

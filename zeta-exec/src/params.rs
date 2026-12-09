@@ -3,11 +3,11 @@
 use super::*;
 use std::ffi::OsString;
 
-#[derive(Clone, Debug)]
+#[derive(PartialEq, Clone, Debug)]
 pub(crate) enum Data {
     Scalar(Vec<u8>),
     Array(Vec<Vec<u8>>),
-    Association(BTreeMap<Vec<u8>, Vec<u8>>),
+    Association(Arc<BTreeMap<Vec<u8>, Vec<u8>>>),
 }
 impl Default for Data {
     fn default() -> Self {
@@ -15,6 +15,9 @@ impl Default for Data {
     }
 }
 impl Data {
+    pub(super) fn association(entries: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self::Association(Arc::new(entries))
+    }
     fn retain_unique(values: &mut Vec<Vec<u8>>) {
         let mut seen = HashSet::new();
         values.retain(|v| seen.insert(v.clone()));
@@ -23,7 +26,7 @@ impl Data {
         match self {
             Self::Scalar(v) => vec![v],
             Self::Array(v) => v,
-            Self::Association(v) => v.into_values().collect(),
+            Self::Association(v) => Arc::unwrap_or_clone(v).into_values().collect(),
         }
     }
     pub fn scalar(self) -> Vec<u8> {
@@ -87,7 +90,7 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(PartialEq, Default, Clone, Copy)]
 pub(crate) enum Numeric {
     #[default]
     None,
@@ -96,14 +99,14 @@ pub(crate) enum Numeric {
     Scientific(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(PartialEq, Clone, Copy)]
 pub(crate) struct Justification {
     pub left: bool,
     pub zero: bool,
     pub width: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(PartialEq, Clone, Default)]
 pub(crate) struct Parameter {
     pub data: Data,
     pub number: Numeric,
@@ -540,7 +543,7 @@ impl Shell<'_> {
             && self.modules.resolve('p', name)
             && let Data::Association(map) = &param.data
         {
-            for (key, value) in map {
+            for (key, value) in map.iter() {
                 self.set_option_entry(key, value, fds);
             }
             return Ok(());
@@ -900,6 +903,57 @@ impl Shell<'_> {
         if !identifier(name) {
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
+        // A simple subscript cannot run commands or rebind the array. Update
+        // an ordinary stored association without copying every unrelated entry.
+        if let Some(key) = index.map(|s| s.strip_prefix("(e)").unwrap_or(s))
+            && !key.is_empty()
+            && key
+                .trim_start_matches('$')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !key.strip_prefix('$').is_some_and(|n| {
+                self.variables
+                    .get(n)
+                    .is_some_and(|p| p.reference_depth.is_some())
+            })
+            && !matches!(data, Data::Array(_))
+            && !self.options.contains("allexport")
+            && let Some(p) = self.variables.get(name)
+            && !p.readonly
+            && !p.unset
+            && !p.live_options
+            && !p.exported
+            && p.tied_to.is_none()
+            && matches!(p.data, Data::Association(_))
+            && prompt_names(name).is_empty()
+            && path_scalar(name).is_none()
+            && !matches!(
+                name,
+                "argv"
+                    | "LINENO"
+                    | "status"
+                    | "ARGC"
+                    | "ZSH_SUBSHELL"
+                    | "ZSH_EVAL_CONTEXT"
+                    | "zsh_eval_context"
+            )
+            && self
+                .editor
+                .as_ref()
+                .is_none_or(|editor| editor.parameter(name).is_none())
+        {
+            let key = self.association_key(key, fds)?;
+            let Data::Association(map) = &mut self.variables.get_mut(name).unwrap().data else {
+                unreachable!()
+            };
+            let map = Arc::make_mut(map);
+            if append {
+                map.entry(key).or_default().extend(data.scalar());
+            } else {
+                map.insert(key, data.scalar());
+            }
+            return Ok(());
+        }
         let mut param = self.current(name);
         if matches!(name, "HISTSIZE" | "SAVEHIST") {
             param.number = Numeric::Integer(10);
@@ -942,6 +996,7 @@ impl Shell<'_> {
         if let Some(index) = index {
             match &mut param.data {
                 Data::Association(map) => {
+                    let map = Arc::make_mut(map);
                     if matches!(index, "*" | "@")
                         || matches!(data, Data::Array(_))
                         || index
@@ -1052,14 +1107,14 @@ impl Shell<'_> {
                     ));
                 }
                 let mut map = if append && !param.live_options {
-                    old.clone()
+                    (**old).clone()
                 } else {
                     BTreeMap::new()
                 };
                 for pair in pairs.as_chunks::<2>().0 {
                     map.insert(pair[0].clone(), pair[1].clone());
                 }
-                data = Data::Association(map);
+                data = Data::association(map);
             } else if matches!(param.number, Numeric::None) && append {
                 data = match (&param.data, data) {
                     (Data::Scalar(old), Data::Scalar(new)) => {
@@ -1298,7 +1353,7 @@ impl Shell<'_> {
             }
             if matches!(flag, "k" | "K") {
                 let mut selected = BTreeMap::new();
-                for (k, v) in map {
+                for (k, v) in Arc::unwrap_or_clone(map) {
                     if self.compile_pattern(&k).is_ok_and(|pat| pat.matches(&key)) {
                         selected.insert(k, v);
                         if flag == "k" {
@@ -1306,12 +1361,12 @@ impl Shell<'_> {
                         }
                     }
                 }
-                return Ok(Some(Data::Association(selected)));
+                return Ok(Some(Data::association(selected)));
             }
             let pattern = self.compile_pattern(&key)?;
             if flag.eq_ignore_ascii_case("r") {
                 let mut selected = BTreeMap::new();
-                for (k, v) in map {
+                for (k, v) in Arc::unwrap_or_clone(map) {
                     if pattern.matches(&v) {
                         selected.insert(k, v);
                         if flag == "r" {
@@ -1319,10 +1374,10 @@ impl Shell<'_> {
                         }
                     }
                 }
-                return Ok((!selected.is_empty()).then_some(Data::Association(selected)));
+                return Ok((!selected.is_empty()).then_some(Data::association(selected)));
             }
             let mut found = vec![];
-            for (field, _) in map {
+            for (field, _) in Arc::unwrap_or_clone(map) {
                 if pattern.matches(&field) {
                     found.push(field);
                     if matches!(flag, "i" | "r") {

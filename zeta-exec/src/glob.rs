@@ -282,7 +282,13 @@ impl Qualifiers {
         q.reverse_sort = reverse_sort;
         Ok(q)
     }
-    fn accepts(&self, path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> Result<bool> {
+    fn accepts(
+        &self,
+        path: &Path,
+        meta: &fs::Metadata,
+        _shell: &Shell<'_>,
+        access: &mut [Option<(u32, u32, u32)>; 2],
+    ) -> Result<bool> {
         let followed;
         let meta = if self.follow_links && meta.is_symlink() {
             let Ok(target) = fs::metadata(path) else {
@@ -294,7 +300,15 @@ impl Qualifiers {
             meta
         };
         if !self.access.is_empty() {
-            let (uid, gid, mode) = super::platform::file_access(path, meta, self.follow_links)?;
+            let slot = &mut access[usize::from(self.follow_links)];
+            let (uid, gid, mode) = match *slot {
+                Some(value) => value,
+                None => {
+                    let value = super::platform::file_access(path, meta, self.follow_links)?;
+                    *slot = Some(value);
+                    value
+                }
+            };
             for &(kind, value, negate) in &self.access {
                 if (match kind {
                     b'u' => uid == value,
@@ -483,6 +497,8 @@ struct Cursor {
     name: Vec<u8>,
     segment: usize,
     ancestors: Vec<PathBuf>,
+    #[cfg(windows)]
+    metadata: Option<fs::Metadata>,
     edited: usize,
 }
 impl Cursor {
@@ -715,13 +731,22 @@ impl Shell<'_> {
             name: prefix,
             segment: 0,
             ancestors: vec![],
+            #[cfg(windows)]
+            metadata: None,
             edited: 0,
         }];
         let mut matches = vec![];
         let mut names = HashSet::new();
         while let Some(mut here) = todo.pop() {
             let Some(segment) = segments.get(here.segment) else {
-                let Ok(meta) = fs::symlink_metadata(&here.path) else {
+                #[cfg(windows)]
+                let metadata = here
+                    .metadata
+                    .take()
+                    .map_or_else(|| fs::symlink_metadata(&here.path), Ok);
+                #[cfg(unix)]
+                let metadata = fs::symlink_metadata(&here.path);
+                let Ok(meta) = metadata else {
                     continue;
                 };
                 if trailing && !here.path.is_dir() {
@@ -752,10 +777,13 @@ impl Shell<'_> {
                 } else {
                     &q.alternatives
                 };
+                let mut access = [None; 2];
                 for group in groups {
-                    if group.accepts(&here.path, &meta, self)? {
+                    if group.accepts(&here.path, &meta, self, &mut access)? {
                         let values = self.qualified_names(group, &here.name, fds)?;
                         if values.is_empty() {
+                            // A user qualifier may have changed the candidate's permissions.
+                            access = [None; 2];
                             continue;
                         }
                         for value in values {
@@ -830,6 +858,10 @@ impl Shell<'_> {
                 child.edited = edited;
                 if !recursive {
                     child.segment += 1;
+                    #[cfg(windows)]
+                    if child.segment == segments.len() {
+                        child.metadata = entry.metadata().ok();
+                    }
                 }
                 todo.push(child);
             }

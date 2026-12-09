@@ -10,6 +10,10 @@ use std::{
     time::Duration,
 };
 mod pipeline;
+#[cfg(windows)]
+mod standby;
+#[cfg(windows)]
+pub(super) use standby::Standby;
 
 struct Process {
     child: Option<Box<dyn JobBackend>>,
@@ -167,7 +171,7 @@ impl Table {
             };
             entries.insert(id.to_string().into_bytes(), value.into_bytes());
         }
-        Data::Association(entries)
+        Data::association(entries)
     }
     fn insert(
         &mut self,
@@ -317,6 +321,16 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         });
         platform::pty_stdio(&mut fds, mode == 2)?;
     }
+    #[cfg(windows)]
+    let control = if mode == 4 {
+        Some(
+            fds.remove(&(read_number(&mut bytes)? as i32))
+                .flatten()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+    } else {
+        None
+    };
     let pipeline_result = if mode == 3 {
         Some(
             fds.remove(&(read_number(&mut bytes)? as i32))
@@ -350,6 +364,7 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     let mut shell = Shell {
         script: &script,
         source: &source,
+        line_index: None,
         first_line: 1,
         parse_options: Default::default(),
         encoding: source.encoding(),
@@ -362,6 +377,10 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         .map_err(|e| io::Error::other(e.message))?;
     shell.history.restore_entries(history)?;
     restore_worker_functions(&mut shell, definitions)?;
+    #[cfg(windows)]
+    if let Some(control) = control {
+        return standby::run_job(&mut shell, fds, &control, shell_pid);
+    }
     shell.options = options
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -501,6 +520,72 @@ impl Shell<'_> {
             self.inherited_jobs = false;
         }
     }
+    pub(super) fn substitution_reader(
+        &mut self,
+        code: &[u8],
+        fds: &Descriptors,
+    ) -> Result<std::fs::File> {
+        #[cfg(windows)]
+        if let Some(standby) = self.standby.take()
+            && let Some((child, reader)) = standby.dispatch(self, code, fds)?
+        {
+            self.substitution_child(child);
+            return Ok(reader);
+        }
+        let (reader, writer) = platform::pipe()?;
+        let mut output = fds.clone();
+        output.insert(1, Some(Arc::new(writer)));
+        let group = self.options.contains("monitor");
+        #[cfg(unix)]
+        if self.owns_process && platform::single_threaded() {
+            key_span!("worker", b"fork in place");
+            let (child, reader) = platform::fork_substitution(reader, group, || {
+                self.widget_refresh = None;
+                self.subshell_level += 1;
+                self.inherited_jobs = true;
+                self.defer_exit = false;
+                self.pipeline_result = None;
+                self.options.remove("monitor");
+                self.options.remove("interactive");
+                self.options.remove("zle");
+                self.ancestor_loops |= self.loops != 0;
+                self.loops = 0;
+                self.explicit_exit_status = None;
+                self.traps
+                    .retain(|name, value| name == "ZERR" || name == "DEBUG" || value.is_empty());
+                self.functions.remove(b"TRAPEXIT".as_slice());
+                if let Some(host) = &self.host {
+                    // Restore the parent's original dispositions in the child.
+                    *host.lock().unwrap() = Default::default();
+                }
+                signals::clear_pending();
+                for sig in signals::NAMES.iter().skip(1) {
+                    if self.sync_trap(sig).is_err() {
+                        return 1;
+                    }
+                }
+                self.last = self
+                    .evaluate(code, self.name, &output)
+                    .unwrap_or_else(|e| self.report(e, &output, None));
+                self.dispatch_trap("EXIT", &output);
+                if self.close_redirections().is_err() {
+                    1
+                } else {
+                    self.last
+                }
+            })?;
+            self.substitution_child(child);
+            return Ok(reader);
+        }
+        let launch = if group {
+            platform::Launch::Group
+        } else {
+            platform::Launch::Inherited
+        };
+        let child = self.spawn_worker(code, output, launch)?;
+        self.substitution_child(child);
+        Ok(reader)
+    }
     pub(super) fn substitution_child(&mut self, child: platform::Child) {
         let finished: Vec<_> = self
             .substitutions
@@ -594,7 +679,7 @@ impl Shell<'_> {
             src.extend(p.declaration(name, false, "typeset", None));
             src.push(b'\n');
         }
-        for (name, func) in &self.functions {
+        for (name, func) in self.functions.iter() {
             if name == b"TRAPEXIT" || write_worker_function(definitions, name, func)? {
                 continue;
             }
@@ -720,6 +805,24 @@ impl Shell<'_> {
                 file.write_all(&fd.to_le_bytes())?;
             }
         }
+        self.write_worker_state(&mut file)?;
+        file.write_all(source)?;
+        file.rewind()?;
+        let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+        child_fds.insert(fd, Some(Arc::new(file)));
+        let num = fd.to_string();
+        key_span!("worker", b"launch process");
+        let child = platform::spawn(
+            exe.as_os_str(),
+            &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
+            &self.cwd,
+            &child_fds,
+            &self.child_environment(),
+            launch,
+        )?;
+        Ok(child)
+    }
+    fn write_worker_state(&self, file: &mut impl Write) -> Result<()> {
         for n in [
             self.shell_pid,
             self.last_pid,
@@ -731,7 +834,7 @@ impl Shell<'_> {
         let options = self
             .options
             .iter()
-            .map(String::as_bytes)
+            .map(str::as_bytes)
             .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
             .collect::<Vec<_>>()
             .join(&0);
@@ -755,22 +858,9 @@ impl Shell<'_> {
             file.write_all(&length.to_le_bytes())?;
             file.write_all(field)?;
         }
-        file.write_all(source)?;
-        file.rewind()?;
-        let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
-        child_fds.insert(fd, Some(Arc::new(file)));
-        let num = fd.to_string();
-        key_span!("worker", b"launch process");
-        let child = platform::spawn(
-            exe.as_os_str(),
-            &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
-            &self.cwd,
-            &child_fds,
-            &self.child_environment(),
-            launch,
-        )?;
-        Ok(child)
+        Ok(())
     }
+
     pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
         if item.rest.is_empty()
             && item.first.prefix.is_none()
@@ -782,7 +872,7 @@ impl Shell<'_> {
             let mut io = Redirections::new(fds.clone(), Connected::new());
             io.apply(self, &cmd.redirections)?;
             let disown = item.end == Terminator::Disown;
-            let restore = disown && self.options.insert("autocontinue".into());
+            let restore = disown && self.options.insert("autocontinue");
             let result = self.job_builtin(
                 if disown { "disown" } else { "bg" },
                 &prepared.words,
@@ -1360,7 +1450,7 @@ mod tests {
             .collect();
         let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
         let shell = &mut session.shell;
-        shell.options.insert("monitor".into());
+        shell.options.insert("monitor");
         let fds = &session.fds;
         let signals = Arc::new(Mutex::new(Vec::new()));
         for (pid, state, name) in [
