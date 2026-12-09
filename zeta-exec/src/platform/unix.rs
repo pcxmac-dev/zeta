@@ -1104,6 +1104,12 @@ pub(crate) struct DirectoryWatch {
 impl DirectoryWatch {
     pub(crate) fn new(path: &Path) -> Option<Arc<Self>> {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd};
+        // WSL can miss changes made on the Windows side of mounted drives.
+        // Resolve symlinks here too. A mount name alone cannot certify inotify.
+        let resolved = path.canonicalize().ok()?;
+        if Self::windows_mount(&resolved) || Self::windows_mount(path) {
+            return None;
+        }
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
         let mut fs = std::mem::MaybeUninit::uninit();
         if unsafe { libc::statfs(name.as_ptr(), fs.as_mut_ptr()) } != 0 {
@@ -1137,6 +1143,15 @@ impl DirectoryWatch {
             identity: (meta.dev(), meta.ino()),
         }))
     }
+    fn windows_mount(path: &Path) -> bool {
+        path.strip_prefix("/mnt")
+            .ok()
+            .and_then(|tail| tail.components().next())
+            .is_some_and(|drive| {
+                let name = drive.as_os_str().as_encoded_bytes();
+                name.len() == 1 && name[0].is_ascii_alphabetic()
+            })
+    }
     pub(crate) fn changed(&self) -> bool {
         use std::os::unix::{fs::MetadataExt, io::AsRawFd};
         let mut fd = libc::pollfd {
@@ -1150,4 +1165,26 @@ impl DirectoryWatch {
                 .metadata()
                 .map_or(true, |m| (m.dev(), m.ino()) != self.identity)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn local_index_watches_rename_and_chmod_but_excludes_wsl_drives() {
+    use std::os::unix::fs::PermissionsExt;
+    assert!(DirectoryWatch::windows_mount(Path::new("/mnt/c/Windows")));
+    assert!(DirectoryWatch::windows_mount(Path::new("/mnt/D")));
+    assert!(!DirectoryWatch::windows_mount(Path::new("/mnt/cache")));
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().join("bin");
+    std::fs::create_dir(&dir).unwrap();
+    let outside = root.path().join("new");
+    std::fs::write(&outside, []).unwrap();
+    let moved = DirectoryWatch::new(&dir).unwrap();
+    assert!(!moved.changed());
+    let inside = dir.join("new");
+    std::fs::rename(outside, &inside).unwrap();
+    assert!(moved.changed());
+    let mode = DirectoryWatch::new(&dir).unwrap();
+    std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(mode.changed());
 }
