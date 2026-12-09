@@ -311,6 +311,8 @@ pub(crate) struct Environment {
     pub ignore_interrupt: bool,
     #[cfg(unix)]
     pub ignore_quit: bool,
+    #[cfg(unix)]
+    pub substitution_dispositions: BTreeMap<i32, bool>,
     #[cfg(target_os = "linux")]
     pub creation_mask: Option<u32>,
     #[cfg(all(test, target_os = "linux"))]
@@ -362,6 +364,8 @@ impl Environment {
             ignore_interrupt: false,
             #[cfg(unix)]
             ignore_quit: false,
+            #[cfg(unix)]
+            substitution_dispositions: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             creation_mask: None,
             #[cfg(all(test, target_os = "linux"))]

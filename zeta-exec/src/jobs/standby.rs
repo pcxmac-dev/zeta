@@ -17,7 +17,7 @@ pub(in crate::jobs) struct Baseline {
 impl Baseline {
     pub(super) fn capture(sh: &Shell<'_>) -> Self {
         Self {
-            state: WorkerState::capture(sh),
+            state: WorkerState::capture(sh, true),
             environment: sh.environment.clone(),
             cwd: sh.cwd.clone(),
             group: sh.options.contains("monitor"),
@@ -33,8 +33,7 @@ impl Baseline {
             || self.state.global_aliases != sh.global_aliases
             || self.state.named_dirs != sh.named_dirs
             || self.state.automatic_fpath != sh.automatic_fpath
-            || self.state.ignore_interrupt != sh.traps.get("INT").is_some_and(Vec::is_empty)
-            || self.state.ignore_quit != sh.traps.get("QUIT").is_some_and(Vec::is_empty))
+            || self.state.ignored.iter().ne(worker_ignores(sh, true)))
     }
 
     pub(super) fn job(&self, sh: &Shell<'_>, source: &[u8]) -> io::Result<Option<Vec<u8>>> {

@@ -3,3 +3,9 @@ exec 6<&p
 exec 5< <(if read -t 5 -u6 line; then print -r -- "$line"; else print timed-out; fi)
 coproc cat
 read -t 10 -u5 line && print -r -- "$line"
+=====
+trap '' HUP TERM
+trap ':' USR1
+cat <(trap)
+setopt POSIXTRAPS
+cat <(trap; sh -c 'kill -TERM $$; echo survived')

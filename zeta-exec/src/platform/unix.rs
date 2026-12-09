@@ -386,9 +386,14 @@ fn spawn_child(
 ) -> io::Result<Child> {
     #[cfg(all(test, target_os = "linux"))]
     let probe = environment.probe_spawn_mask;
-    let ignored = |sig| {
-        sig == libc::SIGINT && environment.ignore_interrupt
-            || sig == libc::SIGQUIT && environment.ignore_quit
+    let disposition = |sig: i32| match sig {
+        libc::SIGINT => Some(environment.ignore_interrupt),
+        libc::SIGQUIT => Some(environment.ignore_quit),
+        _ => environment
+            .substitution_dispositions
+            .get(&sig)
+            .copied()
+            .or_else(|| CHILD_DEFAULT_SIGNALS.contains(&sig).then_some(false)),
     };
     let replace_process = environment.replace_process;
     let path = cstr(path.as_os_str())?;
@@ -450,13 +455,10 @@ fn spawn_child(
             if let Some(mask) = _fallback_mask {
                 libc::umask(mask as libc::mode_t);
             }
-            for sig in CHILD_DEFAULT_SIGNALS {
-                let disposition = if ignored(sig) {
-                    libc::SIG_IGN
-                } else {
-                    libc::SIG_DFL
-                };
-                libc::signal(sig, disposition);
+            for sig in 1..32 {
+                if let Some(ignore) = disposition(sig) {
+                    libc::signal(sig, if ignore { libc::SIG_IGN } else { libc::SIG_DFL });
+                }
             }
             for (fd, copy) in &sources {
                 if let Some(copy) = copy {
@@ -483,14 +485,22 @@ fn spawn_child(
     }
     #[cfg(target_os = "linux")]
     if _fallback_mask.is_some()
-        || ignored(libc::SIGINT) && !signal_is_ignored(libc::SIGINT)?
-        || ignored(libc::SIGQUIT) && !signal_is_ignored(libc::SIGQUIT)?
+        || (1..32)
+            .any(|sig| disposition(sig) == Some(true) && !signal_is_ignored(sig).unwrap_or(false))
     {
         #[cfg(test)]
         if let Some(probe) = probe {
             return Err(probe(_fallback_mask));
         }
-        return mask::spawn_in_child(&cwd, &sources, min, launch, _fallback_mask, ignored, exec);
+        return mask::spawn_in_child(
+            &cwd,
+            &sources,
+            min,
+            launch,
+            _fallback_mask,
+            disposition,
+            exec,
+        );
     }
     // SAFETY: each opaque object is initialized before use and destroyed by its
     // guard. The C strings and duplicate fds live until posix_spawn returns.
@@ -538,8 +548,8 @@ fn spawn_child(
         let mut signals = MaybeUninit::uninit();
         libc::sigemptyset(signals.as_mut_ptr());
         let mut signals = signals.assume_init();
-        for sig in CHILD_DEFAULT_SIGNALS {
-            if !ignored(sig) {
+        for sig in 1..32 {
+            if disposition(sig) == Some(false) {
                 libc::sigaddset(&mut signals, sig);
             }
         }
@@ -668,7 +678,6 @@ pub(crate) fn fork_substitution(
     if SIMULATE_FORK.replace(false) {
         // Exercise the real child continuation in an isolated Shell with no
         // host signal handlers. Stop at the native process boundary.
-        assert!(!group);
         assert_eq!(run(blocked, output), 0);
         return Err(io::Error::other("simulated substitution fork"));
     }
@@ -1033,6 +1042,9 @@ impl SignalHandlers {
     }
     pub(crate) fn ignore(&mut self, sig: i32) -> io::Result<()> {
         self.set(sig, libc::SIG_IGN)
+    }
+    pub(crate) fn reset(&mut self, sig: i32) -> io::Result<()> {
+        self.set(sig, libc::SIG_DFL)
     }
     fn set(&mut self, sig: i32, disposition: usize) -> io::Result<()> {
         if self

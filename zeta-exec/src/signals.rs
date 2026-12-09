@@ -82,6 +82,12 @@ impl Shell<'_> {
             let mut env = self.environment.clone();
             env.ignore_interrupt = self.traps.get("INT").is_some_and(Vec::is_empty);
             env.ignore_quit = self.traps.get("QUIT").is_some_and(Vec::is_empty);
+            for (&sig, ignore) in &mut env.substitution_dispositions {
+                *ignore = self
+                    .traps
+                    .get(NAMES[sig as usize])
+                    .is_some_and(Vec::is_empty);
+            }
             env
         }
         #[cfg(not(unix))]
@@ -105,6 +111,19 @@ impl Shell<'_> {
             let installed = self.traps.contains_key(sig)
                 || self.functions.contains_key(format!("TRAP{sig}").as_bytes());
             let mut host = host.lock().unwrap();
+            #[cfg(unix)]
+            if self
+                .environment
+                .substitution_dispositions
+                .contains_key(&(n as i32))
+            {
+                if !installed {
+                    return Ok(host.reset(n as i32)?);
+                }
+                if self.traps.get(sig).is_some_and(Vec::is_empty) {
+                    return Ok(host.ignore(n as i32)?);
+                }
+            }
             if matches!(sig, "INT" | "QUIT") && self.traps.get(sig).is_some_and(Vec::is_empty) {
                 host.ignore(n as i32)?;
             } else if installed {
@@ -136,6 +155,15 @@ impl Shell<'_> {
             && sig != 0
         {
             let mut host = host.lock().unwrap();
+            #[cfg(unix)]
+            if ignored
+                && self
+                    .environment
+                    .substitution_dispositions
+                    .contains_key(&(sig as i32))
+            {
+                return Ok(host.ignore(sig as i32)?);
+            }
             if matches!(name, "INT" | "QUIT") && ignored {
                 host.ignore(sig as i32)?;
             } else {

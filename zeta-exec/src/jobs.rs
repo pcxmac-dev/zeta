@@ -22,8 +22,7 @@ const ASYNC_STANDBY: u8 = 6;
 const MONITORED_SUBSTITUTION: u8 = 7;
 
 struct WorkerState {
-    ignore_interrupt: bool,
-    ignore_quit: bool,
+    ignored: Vec<String>,
     shell_pid: u32,
     last_pid: u32,
     last: i32,
@@ -52,13 +51,15 @@ struct WorkerLaunch {
 impl WorkerLaunch {
     fn capture(sh: &Shell<'_>, substitution: bool) -> Result<Self> {
         let async_substitution = substitution && !sh.options.contains("monitor");
-        let state = WorkerState::capture(sh);
+        let state = WorkerState::capture(sh, substitution);
         #[allow(unused_mut)]
         let mut env = sh.child_environment();
         #[cfg(unix)]
-        if async_substitution {
-            env.ignore_interrupt = true;
-            env.ignore_quit = true;
+        if substitution {
+            env.substitution_dispositions = substitution_dispositions(sh);
+            env.ignore_interrupt =
+                async_substitution || state.ignored.iter().any(|sig| sig == "INT");
+            env.ignore_quit = async_substitution || state.ignored.iter().any(|sig| sig == "QUIT");
         }
         Ok(Self {
             state,
@@ -140,11 +141,57 @@ impl WorkerLaunch {
     }
 }
 
+// zsh entersubsh resets list traps through SIGCOUNT. POSIXTRAPS preserves
+// explicit ignores, and the shell-only ZERR and DEBUG lie above SIGCOUNT.
+fn substitution_trap(name: &str, body: &[u8], posix: bool) -> bool {
+    matches!(name, "ZERR" | "DEBUG") || posix && body.is_empty()
+}
+
+#[cfg(unix)]
+fn substitution_dispositions(sh: &Shell<'_>) -> BTreeMap<i32, bool> {
+    let mut dispositions: BTreeMap<_, _> = sh
+        .environment
+        .substitution_dispositions
+        .keys()
+        .map(|&sig| (sig, false))
+        .collect();
+    // Make an untrapped monitored producer interruptible even if the parent
+    // shell setup ignored QUIT. Async terminal ignores are applied separately.
+    dispositions.insert(libc::SIGINT, false);
+    dispositions.insert(libc::SIGQUIT, false);
+    for (name, body) in sh.traps.iter() {
+        // zsh keeps its own CHLD and WINCH handlers even for an empty action.
+        if !matches!(name.as_str(), "EXIT" | "CHLD" | "WINCH")
+            && let Some(sig) = signals::NAMES.iter().position(|&s| s == name.as_str())
+        {
+            dispositions.insert(
+                sig as i32,
+                body.is_empty() && sh.options.contains("posixtraps"),
+            );
+        }
+    }
+    dispositions
+}
+
+fn worker_ignores<'s>(sh: &'s Shell<'_>, substitution: bool) -> impl Iterator<Item = &'s String> {
+    let posix = sh.options.contains("posixtraps");
+    sh.traps
+        .iter()
+        .filter(move |(name, body)| {
+            body.is_empty()
+                && if substitution {
+                    substitution_trap(name, body, posix)
+                } else {
+                    matches!(name.as_str(), "INT" | "QUIT")
+                }
+        })
+        .map(|(name, _)| name)
+}
+
 impl WorkerState {
-    fn capture(sh: &Shell<'_>) -> Self {
+    fn capture(sh: &Shell<'_>, substitution: bool) -> Self {
         Self {
-            ignore_interrupt: sh.traps.get("INT").is_some_and(Vec::is_empty),
-            ignore_quit: sh.traps.get("QUIT").is_some_and(Vec::is_empty),
+            ignored: worker_ignores(sh, substitution).cloned().collect(),
             shell_pid: sh.shell_pid,
             last_pid: sh.last_pid,
             last: sh.last,
@@ -171,11 +218,10 @@ impl WorkerState {
     ) -> Result<Vec<u8>> {
         key_span!("worker", b"encode shell state");
         let mut src = vec![];
-        if self.ignore_interrupt {
-            src.extend(b"trap '' INT\n");
-        }
-        if self.ignore_quit {
-            src.extend(b"trap '' QUIT\n");
+        for name in &self.ignored {
+            src.extend(b"trap '' ");
+            src.extend(name.as_bytes());
+            src.push(b'\n');
         }
         for (name, dir) in self.named_dirs.iter() {
             src.extend(b"hash -d -- ");
@@ -355,7 +401,7 @@ mod worker_associations {
         p.readonly = true;
         sh.variables.insert("attributed_assoc".into(), p);
         let mut associations = Vec::new();
-        let prelude = WorkerState::capture(sh)
+        let prelude = WorkerState::capture(sh, false)
             .source(false, &mut Vec::new(), &mut associations)
             .unwrap();
         assert!(!prelude.windows(11).any(|s| s == b"plain_assoc"));
@@ -797,6 +843,13 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
+    #[cfg(unix)]
+    if matches!(mode, ASYNC_SUBSTITUTION | MONITORED_SUBSTITUTION) {
+        shell.environment.substitution_dispositions = substitution_dispositions(&shell);
+        shell
+            .sync_substitution_dispositions()
+            .map_err(|e| io::Error::other(e.message))?;
+    }
     shell.owns_process = pipeline_result.is_none();
     shell.pipeline_result = pipeline_result;
     shell.invocation_name = invocation.into();
@@ -1019,6 +1072,14 @@ impl Shell<'_> {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn sync_substitution_dispositions(&self) -> Result<()> {
+        for sig in &signals::NAMES[1..] {
+            self.sync_trap(sig)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn substitution_reader(
         &mut self,
         code: &[u8],
@@ -1064,9 +1125,11 @@ impl Shell<'_> {
                     child.ancestor_loops |= child.loops != 0;
                     child.loops = 0;
                     child.explicit_exit_status = None;
-                    child.traps.retain(|name, value| {
-                        name == "ZERR" || name == "DEBUG" || value.is_empty()
-                    });
+                    let posix = child.options.contains("posixtraps");
+                    child.environment.substitution_dispositions = substitution_dispositions(self);
+                    child
+                        .traps
+                        .retain(|name, body| substitution_trap(name, body, posix));
                     child.functions.remove(b"TRAPEXIT".as_slice());
                     if let Some(host) = &child.host {
                         // Restore the parent's original dispositions in the child.
@@ -1076,10 +1139,8 @@ impl Shell<'_> {
                         return 1;
                     }
                     signals::clear_pending();
-                    for sig in signals::NAMES.iter().skip(1) {
-                        if child.sync_trap(sig).is_err() {
-                            return 1;
-                        }
+                    if child.sync_substitution_dispositions().is_err() {
+                        return 1;
                     }
                     drop(blocked);
                     child.last = child
@@ -1181,7 +1242,7 @@ impl Shell<'_> {
     }
     #[cfg(test)]
     pub(super) fn worker_source(&self, definitions: &mut Vec<u8>) -> Result<Vec<u8>> {
-        WorkerState::capture(self).source(false, definitions, &mut Vec::new())
+        WorkerState::capture(self, false).source(false, definitions, &mut Vec::new())
     }
     pub(super) fn spawn_worker(
         &self,
@@ -2056,6 +2117,58 @@ mod substitution_routes {
         let mut output = String::new();
         log.as_ref().read_to_string(&mut output).unwrap();
         assert_eq!(output, "kept\n");
+    }
+
+    #[test]
+    fn substitution_trap_listing_matches_zsh_entersubsh() {
+        // zsh -f: trap '' HUP INT QUIT TERM ZERR; trap ':' USR1; cat <(trap)
+        // MONITOR controls the new terminal ignores independently of POSIXTRAPS.
+        const POSIX: &str =
+            "trap -- '' HUP\ntrap -- '' INT\ntrap -- '' QUIT\ntrap -- '' TERM\ntrap -- '' ZERR\n";
+        for (monitor, posix, expected) in [
+            (false, true, POSIX),
+            (true, true, POSIX),
+            (
+                false,
+                false,
+                "trap -- '' INT\ntrap -- '' QUIT\ntrap -- '' ZERR\n",
+            ),
+            (true, false, "trap -- '' ZERR\n"),
+        ] {
+            for fork in [false].into_iter().chain(cfg!(unix).then_some(true)) {
+                let mut session = parent();
+                let sh = &mut session.shell;
+                sh.owns_process = fork;
+                #[cfg(unix)]
+                platform::SIMULATE_FORK.set(fork);
+                sh.evaluate(
+                    b"trap '' HUP INT QUIT TERM ZERR; trap ':' USR1",
+                    "test",
+                    &Descriptors::new(),
+                )
+                .unwrap();
+                if posix {
+                    sh.options.insert("posixtraps");
+                }
+                if monitor {
+                    sh.options.insert("monitor");
+                }
+                sh.environment.worker_probe = Some(Arc::new(|args, _, fds, _, _| {
+                    let fd = args[1].to_str().unwrap().parse().unwrap();
+                    assert_eq!(execute_worker_with(fd, fds.clone(), false).unwrap(), 0);
+                    Err(io::Error::other("simulated worker launch"))
+                }));
+                let log = Arc::new(tempfile::tempfile().unwrap());
+                let fds = Descriptors::from([(9, Some(log.clone()))]);
+                let error = sh.substitution_reader(b"trap >&9", &fds).unwrap_err();
+                assert!(error.message.contains("simulated"), "{}", error.message);
+                let mut out = String::new();
+                log.as_ref().rewind().unwrap();
+                log.as_ref().read_to_string(&mut out).unwrap();
+                assert_eq!(out, expected, "monitor={monitor} posix={posix} fork={fork}");
+                assert!(sh.traps.contains_key("TERM"));
+            }
+        }
     }
 
     #[cfg(windows)]

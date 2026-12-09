@@ -164,7 +164,7 @@ pub(super) fn spawn_in_child(
     min: i32,
     launch: Launch<'_>,
     mask: Option<u32>,
-    ignored: impl Fn(i32) -> bool,
+    disposition: impl Fn(i32) -> Option<bool>,
     exec: impl FnOnce(),
 ) -> io::Result<Child> {
     let (mut reader, writer) = pipe()?;
@@ -196,13 +196,11 @@ pub(super) fn spawn_in_child(
             if libc::chdir(cwd.as_ptr()) < 0 {
                 fail();
             }
-            for sig in CHILD_DEFAULT_SIGNALS {
-                let disposition = if ignored(sig) {
-                    libc::SIG_IGN
-                } else {
-                    libc::SIG_DFL
-                };
-                if libc::signal(sig, disposition) == libc::SIG_ERR {
+            for sig in 1..32 {
+                if let Some(ignore) = disposition(sig)
+                    && libc::signal(sig, if ignore { libc::SIG_IGN } else { libc::SIG_DFL })
+                        == libc::SIG_ERR
+                {
                     fail();
                 }
             }
@@ -391,9 +389,9 @@ mod tests {
                             libc::signal(sig, libc::SIG_DFL);
                             libc::raise(sig);
                         }
-                        true
+                        Some(true)
                     } else {
-                        false
+                        CHILD_DEFAULT_SIGNALS.contains(&sig).then_some(false)
                     }
                 },
                 || unsafe {
