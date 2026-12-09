@@ -110,6 +110,19 @@ fn regex_uses_the_longest_match_at_the_leftmost_start() {
 }
 
 #[test]
+fn quoted_forced_splitting_preserves_the_empty_argument() {
+    expect(
+        r#"args() { print -r -- "$#/$1/$2"; }
+        unset U; args "$=U" x; args "${=U}" x; args $=U x
+        E=''; args "$=E" x; args $=E x
+        E=(); args "$=E" x; args $=E x
+        E='p q'; args "$=E" x"#,
+        0,
+        "2//x\n2//x\n1/x/\n2//x\n1/x/\n2//x\n1/x/\n3/p/q\n",
+    );
+}
+
+#[test]
 fn plugin_expansions_preserve_fields_positions_and_empty_arguments() {
     expect(
         r#"f() { print "$#/$*"; }; E=; f $=E x; unset E; f $=E x; E='p q'; f $=E x

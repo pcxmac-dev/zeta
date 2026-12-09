@@ -1699,7 +1699,7 @@ impl Shell<'_> {
         } else {
             self.get(name)
         };
-        let mut separate = name == "@" || flags.contains('@') || forced_split;
+        let mut separate = name == "@" || flags.contains('@');
         if !rest.starts_with('[')
             && self.options.contains("ksharrays")
             && !matches!(name, "@" | "*")
@@ -1748,6 +1748,8 @@ impl Shell<'_> {
                     .flatten()
             };
         }
+        let keep_empty_split = quoted && forced_split && !separate;
+        separate |= forced_split;
         let indirect_name;
         if flags.contains('P') {
             let key = value.unwrap_or_default().scalar();
@@ -2350,6 +2352,9 @@ impl Shell<'_> {
             }
         } else if split_words {
             fields = fields.iter().flat_map(|v| self.split_fields(v)).collect();
+            if keep_empty_split && fields.is_empty() {
+                fields.push(Vec::new());
+            }
         }
         if flags.contains('e') {
             let mut expanded = Vec::new();
