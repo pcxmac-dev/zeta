@@ -15,6 +15,7 @@ pub struct Console {
     pub(super) output: Option<std::fs::File>,
     pending: VecDeque<u8>,
     surrogate: Option<u16>,
+    stamps: Option<(std::fs::File, Vec<u64>)>,
 }
 fn handle(which: STD_HANDLE) -> HANDLE {
     unsafe { GetStdHandle(which) }
@@ -26,7 +27,29 @@ fn check(ret: i32) -> io::Result<()> {
         Ok(())
     }
 }
+/// Monotonic clock shared by the keybench driver and the console writer.
+pub fn performance_nanos() -> u64 {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut value = 0;
+        unsafe { QueryPerformanceFrequency(&mut value) };
+        value as u64
+    });
+    let mut value = 0;
+    unsafe { QueryPerformanceCounter(&mut value) };
+    ((value as u128 * 1_000_000_000) / u128::from(frequency)) as u64
+}
+
 impl Console {
+    pub(super) fn record_write(&mut self) {
+        if let Some((_, times)) = &mut self.stamps {
+            times.push(performance_nanos());
+        }
+    }
+
     fn output_handle(&self) -> HANDLE {
         self.output
             .as_ref()
@@ -55,6 +78,12 @@ impl Console {
     }
     pub(super) fn raw(&mut self) -> io::Result<()> {
         use std::io::IsTerminal;
+        if let Some(path) = std::env::var_os("ZETA_KEYBENCH_STAMPS") {
+            self.stamps = Some((
+                std::fs::OpenOptions::new().append(true).open(path)?,
+                Vec::new(),
+            ));
+        }
         if !io::stderr().is_terminal() && self.output.is_none() {
             self.output = Some(
                 std::fs::OpenOptions::new()
@@ -98,6 +127,12 @@ impl Console {
             let encoding = unsafe { check(SetConsoleOutputCP(code_page)) };
             input.and(output).and(encoding)?;
             self.saved = None;
+            if let Some((mut file, times)) = self.stamps.take() {
+                use std::io::Write;
+                for time in times {
+                    file.write_all(&time.to_le_bytes())?;
+                }
+            }
         }
         Ok(())
     }

@@ -9,6 +9,8 @@ mod input;
 mod keymap;
 mod listing;
 mod terminal;
+#[cfg(windows)]
+pub use terminal::performance_nanos;
 #[cfg(test)]
 mod tests;
 mod undo;

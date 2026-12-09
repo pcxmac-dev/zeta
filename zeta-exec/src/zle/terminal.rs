@@ -24,7 +24,7 @@ pub use unix::Console;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::Console;
+pub use windows::{Console, performance_nanos};
 
 impl Terminal for Console {
     fn enter(&mut self) -> io::Result<()> {
@@ -52,11 +52,14 @@ impl Terminal for Console {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
         if self.output.is_some() {
-            return self.tty_write(bytes);
+            self.tty_write(bytes)?;
+        } else {
+            let mut output = io::stderr().lock();
+            output.write_all(bytes)?;
+            output.flush()?;
         }
-        let mut output = io::stderr().lock();
-        output.write_all(bytes)?;
-        output.flush()
+        self.record_write();
+        Ok(())
     }
 }
 impl Drop for Console {

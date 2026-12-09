@@ -65,9 +65,16 @@ fn settled(
 struct Sample {
     start: Duration,
     keys: Vec<Duration>,
+    child: Option<Vec<Duration>>,
 }
 
-fn measure(shell: &OsStr, reference: &Path, forks: &Path, powerline: bool) -> io::Result<Sample> {
+fn measure(
+    shell: &OsStr,
+    reference: &Path,
+    forks: &Path,
+    powerline: bool,
+    child_clock: bool,
+) -> io::Result<Sample> {
     let home = tempfile::tempdir()?;
     for rc in ["zshrc", "zshenv"] {
         fs::copy(
@@ -87,7 +94,15 @@ fn measure(shell: &OsStr, reference: &Path, forks: &Path, powerline: bool) -> io
     };
     let home_var = path(home.path());
     let plugins = path(forks);
+    let stamps = home.path().join("writes.bin");
+    if child_clock {
+        fs::File::create(&stamps)?;
+    }
     let env = [
+        (
+            "ZETA_KEYBENCH_STAMPS",
+            child_clock.then(|| stamps.as_os_str()),
+        ),
         ("HOME", Some(OsStr::new(&home_var))),
         ("ZDOTDIR", Some(OsStr::new(&home_var))),
         ("ZSH_FORKS", Some(OsStr::new(&plugins))),
@@ -97,6 +112,8 @@ fn measure(shell: &OsStr, reference: &Path, forks: &Path, powerline: bool) -> io
         ("ARGV0", None),
     ];
     let start = Instant::now();
+    #[cfg(windows)]
+    let mut windows = Vec::new();
     let sample = zeta_exec::drive_pty(shell, home.path(), &env, |mut output, input| {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -115,10 +132,18 @@ fn measure(shell: &OsStr, reference: &Path, forks: &Path, powerline: bool) -> io
             let mut keys = Vec::new();
             for &key in KEYS {
                 let sent = Instant::now();
+                #[cfg(windows)]
+                let begin = zeta_exec::zle::performance_nanos();
                 input.write_all(&[key])?;
                 keys.push(settled(&rx, input, sent, false)?);
+                #[cfg(windows)]
+                windows.push((begin, zeta_exec::zle::performance_nanos()));
             }
-            Ok(Sample { start, keys })
+            Ok(Sample {
+                start,
+                keys,
+                child: None,
+            })
         })();
         // Append a redirection to the measured command. Its output verifies the
         // complete edit after the final sample without warming up the first key.
@@ -141,7 +166,37 @@ fn measure(shell: &OsStr, reference: &Path, forks: &Path, powerline: bool) -> io
             "Powerline did not initialize in the requested mode",
         ));
     }
+    #[cfg(windows)]
+    let sample = if child_clock {
+        Sample {
+            child: Some(child_latencies(&fs::read(stamps)?, &windows)?),
+            ..sample
+        }
+    } else {
+        sample
+    };
     Ok(sample)
+}
+
+#[cfg(any(windows, test))]
+fn child_latencies(bytes: &[u8], windows: &[(u64, u64)]) -> io::Result<Vec<Duration>> {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    if !remainder.is_empty() {
+        return Err(io::Error::other("incomplete child write stamp"));
+    }
+    let stamps: Vec<_> = chunks.iter().map(|c| u64::from_le_bytes(*c)).collect();
+    windows
+        .iter()
+        .map(|&(begin, end)| {
+            stamps
+                .iter()
+                .copied()
+                .rev()
+                .find(|t| (begin..=end).contains(t))
+                .map(|t| Duration::from_nanos(t - begin))
+                .ok_or_else(|| io::Error::other("missing child write within key interval"))
+        })
+        .collect()
 }
 
 pub(super) fn run() -> io::Result<bool> {
@@ -202,13 +257,19 @@ pub(super) fn run() -> io::Result<bool> {
         let mut worst = vec![Duration::ZERO; KEYS.len()];
         let mut slowest_start = Duration::ZERO;
         for run in 1..=3 {
-            let sample = measure(binary.as_os_str(), &reference, &forks, powerline)?;
+            let sample = measure(
+                binary.as_os_str(),
+                &reference,
+                &forks,
+                powerline,
+                cfg!(windows),
+            )?;
             println!(
                 "Powerline={powerline} run={run} start={:.3} ms",
                 sample.start.as_secs_f64() * 1000.
             );
             println!(
-                "  keys (ms): {}",
+                "  reader (ms): {}",
                 sample
                     .keys
                     .iter()
@@ -216,8 +277,18 @@ pub(super) fn run() -> io::Result<bool> {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
+            if let Some(times) = &sample.child {
+                println!(
+                    "  child (ms): {}",
+                    times
+                        .iter()
+                        .map(|t| format!("{:.3}", t.as_secs_f64() * 1000.))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
             slowest_start = slowest_start.max(sample.start);
-            for (w, t) in worst.iter_mut().zip(sample.keys) {
+            for (w, t) in worst.iter_mut().zip(sample.child.unwrap_or(sample.keys)) {
                 *w = (*w).max(t);
             }
         }
@@ -233,7 +304,7 @@ pub(super) fn run() -> io::Result<bool> {
         if let Some(zsh) = &zsh {
             let mut native = Duration::ZERO;
             for _ in 0..3 {
-                native = native.max(measure(zsh, &reference, &forks, powerline)?.start);
+                native = native.max(measure(zsh, &reference, &forks, powerline, false)?.start);
             }
             println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
             pass &= slowest_start <= native;
@@ -257,4 +328,15 @@ fn settling_uses_the_last_output_timestamp_and_excludes_quiet_time() {
         tx.send((start + latency, vec![b'c'])).unwrap();
         assert_eq!(settled(&rx, &mut input, start, false).unwrap(), latency);
     }
+}
+
+#[test]
+fn child_gate_uses_last_write_in_each_key_window() {
+    let bytes = [2u64, 101, 150, 222, 300].map(u64::to_le_bytes).concat();
+    assert_eq!(
+        child_latencies(&bytes, &[(100, 190), (200, 250)]).unwrap(),
+        [Duration::from_nanos(50), Duration::from_nanos(22)]
+    );
+    assert!(child_latencies(&bytes, &[(250, 280)]).is_err());
+    assert!(child_latencies(&bytes[1..], &[]).is_err());
 }
