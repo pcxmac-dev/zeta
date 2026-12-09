@@ -233,7 +233,6 @@ impl Interactive {
             encoding: SourceEncoding::Utf8,
             name: "zsh",
             state: ShellState::Owned(Box::new(new_runtime("zsh", cwd, &[]))),
-            widget_refresh: None,
         };
         shell.options.insert("interactive".into());
         shell.options.insert("hashdirs".into());
@@ -415,7 +414,6 @@ impl Interactive {
             encoding: source.encoding(),
             name: sh.name,
             state: ShellState::Borrowed(&mut sh.state),
-            widget_refresh: None,
         };
         nested.active_event = event;
         nested.list(&script.list, &self.fds);

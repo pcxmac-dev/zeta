@@ -353,7 +353,6 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
         encoding: source.encoding(),
         name: "zsh",
         state: ShellState::Borrowed(&mut state),
-        widget_refresh: None,
     };
     shell
         .evaluate(prelude, "zsh", &fds, None)

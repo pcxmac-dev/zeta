@@ -96,7 +96,6 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
             t,
             &mut decoder,
             Some(Duration::from_millis(20)),
-            |_, _| Ok(()),
         )
         .unwrap();
         if s.shell.editor.as_ref().unwrap().result != Outcome::Editing {
@@ -834,7 +833,21 @@ fn prompts_expand_nested_conditions_and_styles() {
     );
 }
 #[test]
-fn widget_refresh_paints_a_temporary_region_before_the_widget_clears_it() {
+fn widget_refresh_defers_output_until_the_widget_returns() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "report() { BUFFER=intermediate; zle -R; BUFFER=finished; }; zle -N report; bindkey '^T' report",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x14\x03\x04");
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    assert!(!output.contains("intermediate"));
+    assert!(output.contains("finished"));
+}
+#[test]
+fn widget_refresh_preserves_a_temporary_region_for_the_next_frame() {
     let mut s = session();
     eval(
         &mut s,
