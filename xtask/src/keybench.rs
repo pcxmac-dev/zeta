@@ -97,6 +97,18 @@ fn bench_path(home: &Path, long_path: bool) -> io::Result<std::ffi::OsString> {
             fs::create_dir(&dir)?;
             paths.push(dir);
         }
+        #[cfg(windows)]
+        for index in 0..2 {
+            let dir = home.join(format!("crowded-{index}"));
+            fs::create_dir(&dir)?;
+            // Bare-name probes match prefix.* here, then have to rule out
+            // each PATHEXT suffix. None of these files is an executable.
+            for n in 0..512 {
+                let prefix = ["e", "ec", "ech", "echo"][n % 4];
+                fs::File::create(dir.join(format!("{prefix}.fixture-{n}")))?;
+            }
+            paths.push(dir);
+        }
         #[cfg(unix)]
         if Path::new("/mnt/c/Windows").is_dir() {
             paths.extend(
@@ -143,6 +155,27 @@ fn fast_reader_times(rx: &Receiver<Packet>, sends: &[Instant]) -> io::Result<Vec
     }
 }
 
+fn seed_history(home: &Path, repeated: bool) -> io::Result<()> {
+    let mut history = fs::File::create(home.join(".zsh_history"))?;
+    let command = if repeated { "print" } else { "echo" };
+    for i in 1..=400 {
+        writeln!(history, ": {i}:0;{command} history-line-{i}")?;
+    }
+    Ok(())
+}
+
+fn verify_requests(bytes: &[u8]) -> io::Result<()> {
+    let mut requests = bytes.split(|&b| b == b'\n');
+    for n in 1..=KEYS.len() {
+        if requests.next().map(|s| s.strip_suffix(b"\r").unwrap_or(s)) != Some(&KEYS[..n]) {
+            return Err(io::Error::other(format!(
+                "missing autosuggest request at key {n}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn measure(
     shell: &OsStr,
     reference: &Path,
@@ -158,11 +191,23 @@ fn measure(
             home.path().join(format!(".{rc}")),
         )?;
     }
-    let mut history = fs::File::create(home.path().join(".zsh_history"))?;
-    for i in 1..=400 {
-        writeln!(history, ": {i}:0;echo history-line-{i}")?;
+    let repeated = trial.gap_ms < 150;
+    seed_history(home.path(), repeated)?;
+    if repeated {
+        // Count actual plugin requests in memory. Write the list once, after timing.
+        let mut rc = fs::OpenOptions::new()
+            .append(true)
+            .open(home.path().join(".zshrc"))?;
+        writeln!(
+            rc,
+            "\nfunctions -c _zsh_autosuggest_async_request _keybench_request"
+        )?;
+        writeln!(rc, "typeset -ga _keybench_prefixes")?;
+        writeln!(
+            rc,
+            "_zsh_autosuggest_async_request() {{ _keybench_prefixes+=(\"$BUFFER\"); _keybench_request \"$@\"; }}"
+        )?;
     }
-    drop(history);
     let path = |p: &Path| {
         p.to_string_lossy()
             .trim_start_matches(r"\\?\")
@@ -255,7 +300,7 @@ fn measure(
         })();
         // Append a redirection to the measured command. Its output verifies the
         // complete edit after the final sample without warming up the first key.
-        let check = b" > \"$ZDOTDIR/keybench.buffer\"; (( $+functions[compdef] && $+functions[_zsh_autosuggest_bound_1_self-insert] && $+functions[_zsh_highlight_highlighter_main_paint] && $+widgets[history-substring-search-up] )) && [[ $history[(r)echo\\ history-line-400] = 'echo history-line-400' ]] && print -r -- $POWERLINE_COMMAND > $ZDOTDIR/keybench.state; exit 0";
+        let check = b" > \"$ZDOTDIR/keybench.buffer\"; (( $+functions[compdef] && $+functions[_zsh_autosuggest_bound_1_self-insert] && $+functions[_zsh_highlight_highlighter_main_paint] && $+widgets[history-substring-search-up] )) && [[ ${history[(r)*history-line-400]} = *history-line-400 ]] && print -r -- $POWERLINE_COMMAND > $ZDOTDIR/keybench.state; print -rl -- \"${_keybench_prefixes[@]}\" > \"$ZDOTDIR/keybench.requests\"; exit 0";
         input.write_all(b"\x1b[200~")?;
         input.write_all(check)?;
         input.write_all(b"\x1b[201~\r")?;
@@ -265,6 +310,10 @@ fn measure(
         return Err(io::Error::other(
             "the entered command did not reproduce the measured input",
         ));
+    }
+    if repeated {
+        let requests = fs::read(home.path().join("keybench.requests"))?;
+        verify_requests(&requests)?;
     }
     let state = fs::read_to_string(home.path().join("keybench.state")).map_err(|_| {
         io::Error::other("reference history, completion or editor plugins failed to initialize")
@@ -526,6 +575,18 @@ fn long_path_trial_searches_real_directories() {
     let tmp = tempfile::tempdir().unwrap();
     let path = bench_path(tmp.path(), true).unwrap();
     let dirs: Vec<_> = env::split_paths(&path).take(64).collect();
+    #[cfg(windows)]
+    {
+        for (i, dir) in env::split_paths(&path).skip(64).take(2).enumerate() {
+            assert_eq!(dir, tmp.path().join(format!("crowded-{i}")));
+            assert_eq!(dir.read_dir().unwrap().count(), 512);
+            assert!(dir.join("ec.fixture-1").is_file());
+        }
+        assert_eq!(
+            env::split_paths(&path).nth(65).unwrap(),
+            tmp.path().join("crowded-1")
+        );
+    }
     assert_eq!(dirs.len(), 64);
     for (i, dir) in dirs.iter().enumerate() {
         assert_eq!(dir, &tmp.path().join(format!("bin-{i}")));
@@ -554,4 +615,27 @@ fn fast_gate_keeps_late_output_and_exposes_a_missing_key_window() {
             Duration::from_millis(15)
         ]
     );
+}
+
+#[test]
+fn fast_trial_needs_a_new_suggestion_for_each_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_history(tmp.path(), true).unwrap();
+    let history = fs::read_to_string(tmp.path().join(".zsh_history")).unwrap();
+    for line in history.lines() {
+        assert!(
+            !line
+                .split_once(';')
+                .unwrap()
+                .1
+                .as_bytes()
+                .starts_with(&KEYS[..1])
+        );
+    }
+    assert!(verify_requests(b"e\n").is_err());
+    let all = (1..=KEYS.len())
+        .map(|n| &KEYS[..n])
+        .collect::<Vec<_>>()
+        .join(&b'\n');
+    verify_requests(&all).unwrap();
 }
