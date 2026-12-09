@@ -524,6 +524,18 @@ fn nobeep_silences_an_editor_error() {
 }
 
 #[test]
+fn editor_draws_shared_prompt_values_even_when_the_short_names_are_unset() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "unset RPROMPT; print ${+RPS1}; unset PS1 PS2; PROMPT=L; PROMPT2=C; RPROMPT=R; RPROMPT2=S; print ${+RPS1} ${+RPS2}",
+    );
+    assert_eq!(output(&s, 1), "0\n0 0\n");
+    assert_eq!(s.shell.prompts(false, 80, &s.fds), ("L".into(), "R".into()));
+    assert_eq!(s.shell.prompts(true, 80, &s.fds), ("C".into(), "S".into()));
+}
+
+#[test]
 fn prompt_substitution_and_percent_escapes_can_be_controlled_independently() {
     let mut s = session();
     eval(

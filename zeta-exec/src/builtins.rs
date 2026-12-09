@@ -514,7 +514,6 @@ impl Shell<'_> {
         index: Option<&str>,
         fds: &Descriptors,
     ) -> Result<()> {
-        let name = params::prompt_storage(name);
         if name == "options"
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
@@ -565,6 +564,14 @@ impl Shell<'_> {
             }
             self.store_param(name, p, fds)?;
         } else {
+            if !params::prompt_names(name).is_empty() && !p.hide_special {
+                if !p.unset {
+                    p.unset = true;
+                    p.data = Data::default();
+                    self.store_single(name, p)?;
+                }
+                return Ok(());
+            }
             if name == "OLDPWD" {
                 self.old_cwd = None;
             }
@@ -832,10 +839,7 @@ impl Shell<'_> {
         })
     }
     pub(super) fn trace_simple(&mut self, cmd: &Prepared, fds: &Descriptors) -> Result<()> {
-        let prompt = self
-            .get("PS4")
-            .map(Data::scalar)
-            .unwrap_or_else(|| b"+%N:%i> ".to_vec());
+        let prompt = self.current("PS4").data.scalar();
         // Expanding PS4 can itself evaluate commands.
         self.options.remove("xtrace");
         let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);

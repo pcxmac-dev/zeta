@@ -179,7 +179,34 @@ fn rc_prompt_names_share_storage_in_both_directions() {
     expect(
         "PROMPT=P; RPROMPT=R; PROMPT2=B; PROMPT3=C; PROMPT4=D; RPROMPT2=E; print $PS1 $RPS1 $PS2 $PS3 $PS4 $RPS2; f() { local PROMPT=inner; print $PS1; }; f; print $PS1; PS1=next; print $PROMPT; unset RPROMPT; print ${+RPS1}",
         0,
-        "P R B C D E\ninner\nP\nnext\n0\n",
+        "P B C D\ninner\nP\nnext\n0\n",
+    );
+}
+
+#[test]
+fn right_prompt_names_keep_their_own_unset_flags() {
+    expect(
+        r#"print ${+RPS1} ${+RPROMPT} ${+RPS2} ${+RPROMPT2}
+        RPROMPT=R; RPS2=S; print -r -- "[$RPS1][$RPROMPT2]"
+        unset RPS1 RPROMPT2; print "$RPROMPT/$RPS2"
+        RPS1=A; RPROMPT2=B; print "$RPROMPT/$RPS2"
+        unset RPROMPT RPS2; print "${+RPS1}[$RPS1] ${+RPROMPT2}[$RPROMPT2]"
+        RPS1=C; RPROMPT2=D; print -r -- "[$RPROMPT][$RPS2]""#,
+        0,
+        "0 0 0 0\n[][]\nR/S\nA/B\n1[] 1[]\n[][]\n",
+    );
+}
+
+#[test]
+fn left_prompt_names_start_set_and_unset_independently() {
+    expect(
+        r#"print ${+PS1} ${+PROMPT} ${+prompt} ${+PS2} ${+PROMPT2} ${+PS3} ${+PROMPT3} ${+PS4} ${+PROMPT4}
+        unset PROMPT PS2 PROMPT3 PS4
+        print "${+PS1}[$PS1] ${+prompt}[$prompt] ${+PROMPT2}[$PROMPT2] ${+PS3}[$PS3] ${+PROMPT4}[$PROMPT4]"
+        prompt=a; PROMPT2=b; PS3=c; PROMPT4=d; print -r -- "[$PROMPT][$PS2][$PROMPT3][$PS4]"
+        PROMPT=e; PS2=f; PROMPT3=g; PS4=h; print "$PS1/$prompt/$PROMPT2/$PS3/$PROMPT4""#,
+        0,
+        "1 1 1 1 1 1 1 1 1\n1[] 1[] 1[] 1[] 1[]\n[][][][]\ne/e/f/g/h\n",
     );
 }
 

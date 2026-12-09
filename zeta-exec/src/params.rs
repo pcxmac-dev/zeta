@@ -252,15 +252,15 @@ pub(super) fn subscript_flag(flag: &str) -> bool {
     SearchFlags::parse(flag).is_some()
 }
 
-pub(super) fn prompt_storage(name: &str) -> &str {
+pub(super) fn prompt_names(name: &str) -> &'static [&'static str] {
     match name {
-        "PROMPT" | "prompt" => "PS1",
-        "PROMPT2" => "PS2",
-        "PROMPT3" => "PS3",
-        "PROMPT4" => "PS4",
-        "RPROMPT" => "RPS1",
-        "RPROMPT2" => "RPS2",
-        _ => name,
+        "PS1" | "PROMPT" | "prompt" => &["PS1", "PROMPT", "prompt"],
+        "PS2" | "PROMPT2" => &["PS2", "PROMPT2"],
+        "PS3" | "PROMPT3" => &["PS3", "PROMPT3"],
+        "PS4" | "PROMPT4" => &["PS4", "PROMPT4"],
+        "RPS1" | "RPROMPT" => &["RPS1", "RPROMPT"],
+        "RPS2" | "RPROMPT2" => &["RPS2", "RPROMPT2"],
+        _ => &[],
     }
 }
 
@@ -337,7 +337,10 @@ impl Shell<'_> {
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Data> {
-        let name = prompt_storage(name);
+        if !prompt_names(name).is_empty() {
+            let p = self.current(name);
+            return (!p.unset).then(|| p.expanded_value());
+        }
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
@@ -413,7 +416,7 @@ impl Shell<'_> {
                 return Some(self.current(name).data);
             }
             "LINENO" => self.line.to_string(),
-            "KEYTIMEOUT" | "WORDCHARS" | "PS1" | "PS2" | "RPS1"
+            "KEYTIMEOUT" | "WORDCHARS"
                 if self.options.contains("interactive")
                     && !self.variables.contains_key(name)
                     && self.environment.get(name).is_none() =>
@@ -421,8 +424,6 @@ impl Shell<'_> {
                 match name {
                     "KEYTIMEOUT" => "40",
                     "WORDCHARS" => "*?_-.[]~=/&;!#$%^(){}<>",
-                    "PS1" => "%m%# ",
-                    "PS2" => "> ",
                     _ => "",
                 }
                 .into()
@@ -463,10 +464,13 @@ impl Shell<'_> {
     }
 
     pub fn snapshot(&self, name: &str) -> Saved {
-        let name = prompt_storage(name);
         let storage = path_scalar(name).unwrap_or(name);
         Saved {
-            parameter: self.variables.get(storage).cloned(),
+            parameter: if prompt_names(name).is_empty() {
+                self.variables.get(storage).cloned()
+            } else {
+                Some(self.current(name))
+            },
             environment: self.environment.get(storage).map(OsString::from),
             special: match name {
                 "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
@@ -479,7 +483,7 @@ impl Shell<'_> {
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
         for (name, entry) in saved {
-            let mut name = prompt_storage(&name).to_owned();
+            let mut name = name;
             if let Some(storage) = path_scalar(&name) {
                 name = storage.into();
             }
@@ -499,6 +503,7 @@ impl Shell<'_> {
                 self.environment.remove(&name);
             }
             if let Some(v) = entry.parameter {
+                self.update_prompt_peers(&name, &v);
                 self.variables.insert(name, v);
             } else {
                 self.variables.remove(&name);
@@ -526,7 +531,6 @@ impl Shell<'_> {
         mut param: Parameter,
         fds: &Descriptors,
     ) -> Result<()> {
-        let name = prompt_storage(name);
         param.unset = false;
         if param.live_options
             && !param.hide_special
@@ -656,11 +660,48 @@ impl Shell<'_> {
             // with the exported scalar "OUTER". Only its scalar owns the slot.
             self.environment.remove(name);
         }
+        self.update_prompt_peers(name, &param);
         self.variables.insert(name.to_owned(), param);
         Ok(())
     }
+    // The prompt names expose the same text but each binding keeps its own flags.
+    fn update_prompt_peers(&mut self, name: &str, param: &Parameter) {
+        if !param.hide_special {
+            for &peer in prompt_names(name) {
+                if peer != name {
+                    let mut p = self.current(peer);
+                    if !p.hide_special {
+                        p.data.clone_from(&param.data);
+                        self.variables.insert(peer.into(), p);
+                    }
+                }
+            }
+        }
+    }
     pub fn current(&self, name: &str) -> Parameter {
-        let name = prompt_storage(name);
+        let prompts = prompt_names(name);
+        if let Some(&storage) = prompts.first() {
+            return self.variables.get(name).cloned().unwrap_or_else(|| {
+                let default = match storage {
+                    "PS1" if self.options.contains("interactive") => "%m%# ",
+                    "PS2" if self.options.contains("interactive") => "%_> ",
+                    "PS3" => "?# ",
+                    "PS4" => "+%N:%i> ",
+                    _ => "",
+                };
+                let inherited = self.environment.get(name).is_some();
+                let bytes = prompts
+                    .iter()
+                    .find_map(|key| self.environment.get(key))
+                    .map_or(default.as_bytes(), |value| value.as_encoded_bytes());
+                Parameter {
+                    data: Data::Scalar(bytes.into()),
+                    unset: storage.starts_with('R') && !inherited,
+                    exported: inherited,
+                    ..Default::default()
+                }
+            });
+        }
         if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
             return p.clone();
         }

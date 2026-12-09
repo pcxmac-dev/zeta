@@ -68,16 +68,9 @@ impl Shell<'_> {
         columns: usize,
         fds: &Descriptors,
     ) -> (String, String) {
-        let left = if continuation {
-            self.setting("PS2", "> ")
-        } else {
-            self.setting("PS1", "%m%# ")
-        };
-        let right = if continuation {
-            self.setting("RPS2", "")
-        } else {
-            self.setting("RPS1", "")
-        };
+        let text = |name| String::from_utf8_lossy(&self.current(name).data.scalar()).into_owned();
+        let left = text(if continuation { "PS2" } else { "PS1" });
+        let right = text(if continuation { "RPS2" } else { "RPS1" });
         let left = self.substitute_prompt(left, fds);
         let right = self.substitute_prompt(right, fds);
         if !self.options.contains("promptpercent") {

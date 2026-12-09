@@ -1791,10 +1791,7 @@ impl<'a> Shell<'a> {
                     let reply = if let Some((line, _)) = self.line_stack().pop() {
                         line
                     } else {
-                        let prompt = self
-                            .get("PS3")
-                            .map(Data::scalar)
-                            .unwrap_or_else(|| b"?# ".to_vec());
+                        let prompt = self.current("PS3").data.scalar();
                         output.write_all(
                             self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds)
                                 .as_bytes(),
