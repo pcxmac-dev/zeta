@@ -707,8 +707,15 @@ fn perform<T: Terminal>(
         }
     }
     let beep = shell.options.contains("beep");
+    let zbeep = shell.get("ZBEEP").map(|v| v.scalar());
     let bell = |t: &mut T| {
-        if beep { t.write(b"\x07") } else { Ok(()) }
+        if let Some(bytes) = &zbeep {
+            t.write(&keymap::parse_key(bytes))
+        } else if beep {
+            t.write(b"\x07")
+        } else {
+            Ok(())
+        }
     };
     for keys in shell.editor.as_mut().unwrap().pushed_keys.drain(..) {
         decoder.push(&keys);

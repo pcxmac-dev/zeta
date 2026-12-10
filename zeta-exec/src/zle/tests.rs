@@ -1305,3 +1305,24 @@ fn first_paint_precedes_standby_preparation() {
     assert!(t.entries >= 3);
     assert!(observed.recv_timeout(Duration::from_secs(5)).unwrap());
 }
+
+#[test]
+fn csi_followed_immediately_by_the_finish_widget() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"bindkey -e; bindkey -s '\e[' altbracket; bindkey '^Zz' accept-line; ZBEEP='<BEEP>'; unsetopt beep"#,
+    );
+    for (keys, expected, rings) in [
+        (b"$\x01\x1b[17~\x1az".as_slice(), "$", 1),
+        (b"$\x01\x1b[177\x1az".as_slice(), "altbracket177$", 0),
+    ] {
+        let mut t = Scripted::default();
+        t.keys(keys);
+        assert_eq!(play(&mut s, &mut t, false).0, expected);
+        assert_eq!(
+            t.output.windows(6).filter(|s| *s == b"<BEEP>").count(),
+            rings
+        );
+    }
+}
