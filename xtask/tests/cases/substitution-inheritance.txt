@@ -6,6 +6,10 @@ read -t 10 -u5 line && print -r -- "$line"
 =====
 trap '' HUP TERM
 trap ':' USR1
-cat <(trap)
+cat <(trap; sh -c 'kill -TERM $$; echo survived')
 setopt POSIXTRAPS
 cat <(trap; sh -c 'kill -TERM $$; echo survived')
+=====
+f() { cat <(cat $1) }; f <(print hi)
+=====
+s() { diff <(sort $1) <(sort $2) && print same }; s <(print b a | tr ' ' '\n') <(print a b | tr ' ' '\n')

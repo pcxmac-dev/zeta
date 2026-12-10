@@ -621,6 +621,7 @@ pub(crate) fn single_threaded() -> bool {
 // fresh owners at the logical redirection numbers (which can overlap sources).
 unsafe fn substitution_fds(
     fds: &Descriptors,
+    pipes: &[Arc<File>],
     inventory: impl FnOnce() -> io::Result<Vec<i32>>,
 ) -> io::Result<Descriptors> {
     let mut copies = Vec::new();
@@ -650,7 +651,8 @@ unsafe fn substitution_fds(
     }
     drop(copies);
     for fd in inventory()? {
-        if !matches!(fds.get(&fd), Some(Some(_))) {
+        // Outer /dev/fd paths keep their original number and File owner.
+        if !matches!(fds.get(&fd), Some(Some(_))) && !pipes.iter().any(|p| p.as_raw_fd() == fd) {
             unsafe { libc::close(fd) };
         }
     }
@@ -669,9 +671,19 @@ unsafe fn substitution_fds(
 pub(crate) fn fork_substitution(
     reader: File,
     output: &Descriptors,
+    pipes: &[Arc<File>],
     group: bool,
     run: impl FnOnce(BlockedSignals, &Descriptors) -> i32,
 ) -> io::Result<(Child, File)> {
+    // A logical redirection must never overwrite a live /dev/fd path.
+    for pipe in pipes {
+        let fd = pipe.as_raw_fd();
+        if output.contains_key(&fd) {
+            return Err(io::Error::other(format!(
+                "descriptor {fd} is in use by process substitution"
+            )));
+        }
+    }
     // Caller owns the process and has checked that no other thread exists.
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     #[cfg(test)]
@@ -697,7 +709,7 @@ pub(crate) fn fork_substitution(
             }
         }
         let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let isolate = || unsafe { substitution_fds(output, open_descriptors) };
+            let isolate = || unsafe { substitution_fds(output, pipes, open_descriptors) };
             #[cfg(feature = "trace-keys")]
             let isolate = || crate::keytrace::isolate_fork(isolate);
             match isolate() {
@@ -734,7 +746,16 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
         (closed, None),
         (i32::MAX, None),
     ]);
-    let child = unsafe { substitution_fds(&fds, || Ok(vec![unused, target, closed])) }.unwrap();
+    let (outer, mut outer_writer) = pipe().unwrap();
+    let outer_fd = outer.as_raw_fd();
+    let pipes = [Arc::new(outer)];
+    let child =
+        unsafe { substitution_fds(&fds, &pipes, || Ok(vec![unused, target, closed, outer_fd])) }
+            .unwrap();
+    outer_writer.write_all(b"o").unwrap();
+    let mut byte = [0];
+    pipes[0].as_ref().read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"o");
     assert!(
         ready(&coproc, std::time::Duration::ZERO).unwrap(),
         "coproc still has a writer"
@@ -742,7 +763,6 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
     assert_eq!(coproc.read(&mut [0]).unwrap(), 0);
     assert!(child[&closed].is_none());
     child[&target].as_deref().unwrap().write_all(b"x").unwrap();
-    let mut byte = [0];
     assert!(ready(&output, std::time::Duration::ZERO).unwrap());
     output.read_exact(&mut byte).unwrap();
     assert_eq!(&byte, b"x");

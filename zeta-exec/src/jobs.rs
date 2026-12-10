@@ -1098,8 +1098,12 @@ impl Shell<'_> {
         #[cfg(unix)]
         if self.owns_process && platform::single_threaded() {
             key_span!("worker", b"fork in place");
-            let (child, reader) =
-                platform::fork_substitution(reader, &output, group, |blocked, fds| {
+            let (child, reader) = platform::fork_substitution(
+                reader,
+                &output,
+                &self.substitution_pipes,
+                group,
+                |blocked, fds| {
                     // Keep the interrupted runtime alive until _exit. Its destructors
                     // own the parent's fd numbers, jobs, PTYs and temporary paths.
                     let mut child = self.clone();
@@ -1110,7 +1114,6 @@ impl Shell<'_> {
                     child.substitutions = Table::default();
                     child.ptys = Default::default();
                     child.substitution_files.clear();
-                    child.substitution_pipes.clear();
                     child.coprocess = None;
                     child.pipeline_result = None;
                     child.source_trace_fd = None;
@@ -1152,7 +1155,8 @@ impl Shell<'_> {
                     } else {
                         child.last
                     }
-                })?;
+                },
+            )?;
             self.substitution_child(child);
             return Ok(reader);
         }
@@ -1161,6 +1165,8 @@ impl Shell<'_> {
         } else {
             platform::Launch::Inherited
         };
+        #[cfg(unix)]
+        self.inherit_substitution_pipes(&mut output)?;
         let child = WorkerLaunch::capture(self, true)?.spawn(code, output, launch, None)?;
         self.substitution_child(child);
         Ok(reader)
@@ -2061,7 +2067,7 @@ mod substitution_routes {
         sh.environment.worker_probe = Some(Arc::new(move |args, _, fds, env, launch| {
             #[cfg(unix)]
             {
-                assert!(fds.get(&sibling).is_none_or(Option::is_none));
+                assert!(fds.get(&sibling).is_some_and(Option::is_some));
                 assert!(env.ignore_interrupt && env.ignore_quit);
                 assert!(matches!(launch, platform::Launch::Inherited));
             }
@@ -2084,7 +2090,10 @@ mod substitution_routes {
                 reader.read_to_end(&mut Vec::new()).unwrap();
             }
         } else {
-            let error = sh.substitution_reader(SCRIPT, &fds).unwrap_err();
+            let script = SCRIPT;
+            #[cfg(unix)]
+            let script = &[format!("true <&{sibling} || exit 18; ").as_bytes(), script].concat();
+            let error = sh.substitution_reader(script, &fds).unwrap_err();
             assert!(error.message.contains("simulated worker launch"));
         }
         check_output(&capture);
