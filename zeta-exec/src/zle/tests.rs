@@ -1307,6 +1307,18 @@ fn first_paint_precedes_standby_preparation() {
 }
 
 #[test]
+fn user_bindings_can_continue_past_an_interrupted_csi() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"bindkey -e; bindkey -s '^[[^X^Y' first; bindkey -s '^[[^Xab' second"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[\x18\x19\x1b[\x18ab\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "firstsecond");
+}
+
+#[test]
 fn csi_followed_immediately_by_the_finish_widget() {
     let mut s = session();
     eval(
