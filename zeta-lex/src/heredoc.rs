@@ -13,6 +13,29 @@ pub struct HereDoc {
 }
 
 impl HereDoc {
+    pub fn raw_delimiter(&self) -> (&[u8], SourceEncoding) {
+        (&self.delimiter_bytes, self.encoding)
+    }
+
+    pub fn from_compiled(
+        raw: &[u8],
+        encoding: SourceEncoding,
+        quoted: bool,
+        strip_tabs: bool,
+        terminated: bool,
+        text: &str,
+    ) -> Self {
+        Self {
+            delimiter: super::decode_source(raw).to_string(),
+            delimiter_bytes: raw.into(),
+            encoding,
+            quoted,
+            strip_tabs,
+            terminated,
+            text: text.into(),
+        }
+    }
+
     pub fn new(raw: &str, strip_tabs: bool, rc_quotes: bool) -> Self {
         Self::with_encoding(raw, strip_tabs, rc_quotes, SourceEncoding::Utf8)
     }

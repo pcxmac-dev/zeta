@@ -47,7 +47,17 @@ fn upstream_chunks() {
         };
         match (result, kind) {
             (Ok(_), Some("xfail")) => errors.push(format!("{} unexpectedly passed", chunk.id)),
-            (Ok(_), _) => suite += 1,
+            (Ok(script), _) => {
+                let payload = zeta_parse::binary::encode(&source, &script)
+                    .unwrap_or_else(|| panic!("{}: could not encode tree", chunk.id));
+                assert_eq!(
+                    zeta_parse::binary::decode(&source, &payload).as_ref(),
+                    Some(&script),
+                    "{}",
+                    chunk.id
+                );
+                suite += 1;
+            }
             (Err(_), Some("xfail")) => {}
             (Err(e), _) => errors.push(format!("{} at {} {}", chunk.id, e.offset, e.message)),
         }

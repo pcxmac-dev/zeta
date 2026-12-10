@@ -48,6 +48,10 @@ pub(crate) use windows::{PathLookup, pty_stdio, receive_fd, system_directory};
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
 pub(crate) use windows::{check_history_replacement, create_private_history, private_history};
+#[cfg(windows)]
+pub(crate) use windows::{
+    create_cache_dir, create_cache_file, private_acl, private_cache_directory,
+};
 #[cfg(all(windows, test))]
 pub(crate) use windows::{fixture_directory, fixture_directory_acl};
 #[derive(Clone, Copy)]

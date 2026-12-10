@@ -397,6 +397,7 @@ pub(super) const OPTION_NAMES: &[&str] = &[
     "warncreateglobal",
     "warnnestedvar",
     "xtrace",
+    "zetacompilecache",
     "zle",
 ];
 
@@ -407,7 +408,7 @@ pub(super) fn option_default(name: &str, mode: &str) -> bool {
         | "casematch" | "clobber" | "debugbeforecmd" | "exec" | "flowcontrol" | "glob"
         | "globalrcs" | "hashcmds" | "hashdirs" | "hashlistall" | "histbeep" | "histsavebycopy"
         | "listambiguous" | "listbeep" | "listtypes" | "multibyte" | "promptcr" | "promptsp"
-        | "rcs" => true,
+        | "rcs" | "zetacompilecache" => true,
         "aliasfuncdef"
         | "appendcreate"
         | "interactivecomments"
@@ -1751,8 +1752,8 @@ impl Shell<'_> {
                             Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
                         })?
                 };
-                let code = zeta_lex::read_script(&path)
-                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                let code =
+                    std::fs::read(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
                 let old = if argv.is_empty() {
                     None
                 } else {
@@ -1763,7 +1764,7 @@ impl Shell<'_> {
                 } else {
                     path.to_string_lossy()
                 };
-                let result = self.evaluate_file(&code, &label, file, fds);
+                let result = self.evaluate_file(code, &label, file, fds);
                 if let Some(old) = old {
                     self.positional = old;
                 }

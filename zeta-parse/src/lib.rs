@@ -1,5 +1,6 @@
 // Follows zsh Src/parse.c; zsh's licence applies, see LICENSE.md.
 pub mod ast;
+pub mod binary;
 mod compound;
 mod condition;
 mod dump;

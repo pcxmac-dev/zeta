@@ -10,6 +10,8 @@ macro_rules! key_span {
 }
 mod arithmetic;
 mod builtins;
+mod cache;
+pub use cache::clear_cache;
 mod commands;
 mod expansion;
 mod fc;
@@ -581,7 +583,14 @@ fn run(
 }
 
 fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
-    runtime_from_environment(name, cwd, args, platform::Environment::inherited())
+    let environment = platform::Environment::inherited();
+    #[cfg(test)]
+    let environment = {
+        let mut e = environment;
+        e.set("ZETA_NO_CACHE", "1".as_ref());
+        e
+    };
+    runtime_from_environment(name, cwd, args, environment)
 }
 
 fn runtime_from_environment(
@@ -862,7 +871,7 @@ impl<'a> Shell<'a> {
                 .cwd
                 .join(word::native(&dir).map_err(|e| io::Error::other(e.message))?)
                 .join(file);
-            let source = match zeta_lex::read_script(&path) {
+            let source = match std::fs::read(&path) {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -870,7 +879,7 @@ impl<'a> Shell<'a> {
             let revision = self.fd_revision;
             let outer = std::mem::take(&mut self.eval_context);
             let result = self.evaluate_file(
-                &source,
+                source,
                 &path.to_string_lossy(),
                 &word::directory_bytes(&path),
                 fds,
@@ -888,7 +897,7 @@ impl<'a> Shell<'a> {
     }
     fn evaluate_file(
         &mut self,
-        source: &[u8],
+        source: Vec<u8>,
         path: &str,
         argzero: &[u8],
         fds: &Descriptors,
@@ -900,7 +909,16 @@ impl<'a> Shell<'a> {
         }
         self.push_frame(path.as_bytes(), (path.into(), 0));
         self.eval_context.push("file".into());
-        let result = self.evaluate(source, path, fds);
+        let result = (|| {
+            let file = self.compile_file(source, path, false)?;
+            match file.tree {
+                Ok(tree) => self.run_tree(&tree, self.parser_options(), path, fds, Some(1)),
+                Err(e) => {
+                    writeln!(platform::file(fds, 2)?, "{path}:{}: {}", e.line, e.message)?;
+                    Ok(1)
+                }
+            }
+        })();
         self.eval_context.pop();
         self.callstack.pop();
         self.argzero = saved;
@@ -1748,11 +1766,12 @@ impl<'a> Shell<'a> {
                     parse_options: self.parse_options,
                     definition: word::bytes(definition, self.encoding).into(),
                     tree: functions::FunctionCode::Parsed(
-                        functions::FunctionTree::compile(
+                        functions::FunctionTree::from_command(
+                            cmd,
                             definition,
                             self.encoding,
                             self.parse_options,
-                            Some(&self.script.documents[documents.clone()]),
+                            &self.script.documents[documents.clone()],
                         )
                         .map_err(|e| Fault::error(e.message))?,
                     ),

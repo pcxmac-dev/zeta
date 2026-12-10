@@ -24,28 +24,128 @@ self_cell::self_cell! {
     }
 }
 impl FunctionTree {
+    fn unpack(raw: &[u8], payload: &[u8]) -> Option<Arc<Self>> {
+        let (size, rest) = payload.split_first_chunk::<4>()?;
+        let size = u32::from_le_bytes(*size);
+        // Only substituted aliases need a separate source buffer on disk.
+        let (input, code) = if size == u32::MAX {
+            (raw, rest)
+        } else {
+            rest.split_at_checked(size as usize)?
+        };
+        let source = zeta_parse::decode_source(input);
+        Self::try_new(Self::source(&source, source.encoding()), |owner| {
+            zeta_parse::binary::decode(&owner.text, code).ok_or(())
+        })
+        .ok()
+        .map(Arc::new)
+    }
+
+    fn source(text: &str, encoding: SourceEncoding) -> FunctionSource {
+        FunctionSource {
+            text: text.into(),
+            newlines: text.match_indices('\n').map(|(i, _)| i).collect(),
+            encoding,
+        }
+    }
+
+    pub(super) fn from_command(
+        cmd: &Command<'_>,
+        text: &str,
+        encoding: SourceEncoding,
+        options: zeta_parse::Options,
+        docs: &[zeta_lex::heredoc::HereDoc],
+    ) -> zeta_parse::Result<Arc<Self>> {
+        Self::try_new(Self::source(text, encoding), |source| {
+            if let Some(script) = zeta_parse::binary::detach_function(cmd, &source.text, docs) {
+                return Ok(script);
+            }
+            let mut script = zeta_parse::parse_with(source, options)?;
+            script.documents = docs.to_vec();
+            Ok(script)
+        })
+        .map(Arc::new)
+    }
+
     pub(super) fn compile(
         text: &str,
         encoding: SourceEncoding,
         options: zeta_parse::Options,
-        documents: Option<&[zeta_lex::heredoc::HereDoc]>,
     ) -> zeta_parse::Result<Arc<Self>> {
         key_span!("compile", b"function");
-        Self::try_new(
-            FunctionSource {
-                text: text.into(),
-                newlines: text.match_indices('\n').map(|(i, _)| i).collect(),
-                encoding,
-            },
-            |source| {
-                let mut script = zeta_parse::parse_with(source, options)?;
-                if let Some(documents) = documents {
-                    script.documents = documents.to_vec();
-                }
-                Ok(script)
-            },
-        )
+        Self::try_new(Self::source(text, encoding), |source| {
+            zeta_parse::parse_with(source, options)
+        })
         .map(Arc::new)
+    }
+}
+
+pub(super) struct FileSyntax {
+    pub line: usize,
+    pub preceding_lines: usize,
+    pub message: String,
+}
+pub(super) struct CompiledFile {
+    bytes: Vec<u8>,
+    pub tree: std::result::Result<Arc<FunctionTree>, FileSyntax>,
+}
+
+impl Shell<'_> {
+    pub(super) fn compile_file(
+        &mut self,
+        raw: Vec<u8>,
+        name: &str,
+        no_alias: bool,
+    ) -> Result<CompiledFile> {
+        let entry = cache::Entry::for_file(self, &raw, no_alias);
+        let bytes = zeta_lex::normalize_script(raw);
+        let cached = {
+            key_span!("cache-load", name.as_bytes());
+            entry.as_ref().and_then(|entry| {
+                let (handle, payload) = entry.load()?;
+                let tree = FunctionTree::unpack(&bytes, &payload)?;
+                cache::hit(handle);
+                Some(tree)
+            })
+        };
+        if let Some(tree) = cached {
+            return Ok(CompiledFile {
+                bytes,
+                tree: Ok(tree),
+            });
+        }
+        let input = if no_alias {
+            bytes.as_slice().into()
+        } else {
+            self.alias_input(&bytes)?
+        };
+        let source = zeta_parse::decode_source(&input);
+        let tree = {
+            let _ = name;
+            key_span!("parse", name.as_bytes());
+            FunctionTree::compile(&source, source.encoding(), self.parser_options())
+        };
+        if let (Some(entry), Ok(tree)) = (entry, &tree)
+            && let Some(code) =
+                zeta_parse::binary::encode(&tree.borrow_owner().text, tree.borrow_dependent())
+        {
+            let mut payload = vec![];
+            match &input {
+                std::borrow::Cow::Borrowed(_) => payload.extend(u32::MAX.to_le_bytes()),
+                std::borrow::Cow::Owned(expanded) => {
+                    payload.extend((expanded.len() as u32).to_le_bytes());
+                    payload.extend(expanded);
+                }
+            }
+            payload.extend(code);
+            let _ = entry.store(&payload);
+        }
+        let tree = tree.map_err(|e| FileSyntax {
+            line: 1 + source[..e.offset].bytes().filter(|&b| b == b'\n').count(),
+            preceding_lines: source[..e.offset].lines().count(),
+            message: e.message,
+        });
+        Ok(CompiledFile { bytes, tree })
     }
 }
 
@@ -63,12 +163,8 @@ impl Definition {
             FunctionCode::Inherited(slot) => slot
                 .get_or_init(|| {
                     let decoded = zeta_parse::decode_source(&self.definition);
-                    let tree = FunctionTree::compile(
-                        &decoded,
-                        decoded.encoding(),
-                        self.parse_options,
-                        None,
-                    )?;
+                    let tree =
+                        FunctionTree::compile(&decoded, decoded.encoding(), self.parse_options)?;
                     if !tree
                         .borrow_dependent()
                         .list
@@ -440,24 +536,20 @@ impl Shell<'_> {
             }
             None => self.function_file(name)?,
         };
-        let bytes = zeta_lex::read_script_from(file)
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut &file, &mut raw)
             .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
-        let input = if no_alias {
-            bytes.as_slice().into()
-        } else {
-            self.alias_input(&bytes)?
-        };
-        let source = zeta_parse::decode_source(&input);
+        let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
+        let bytes = compiled.bytes;
         let options = self.parser_options();
-        let tree =
-            FunctionTree::compile(&source, source.encoding(), options, None).map_err(|e| {
-                Fault::error(format!(
-                    "{}:{}: {}",
-                    path.display(),
-                    source[..e.offset].lines().count(),
-                    e.message
-                ))
-            })?;
+        let tree = compiled.tree.map_err(|e| {
+            Fault::error(format!(
+                "{}:{}: {}",
+                path.display(),
+                e.preceding_lines,
+                e.message
+            ))
+        })?;
         // A file containing just its own definition is accepted in both styles.
         let file = String::from_utf8_lossy(&word::directory_bytes(&path)).into_owned();
         let script = tree.borrow_dependent();
@@ -576,7 +668,7 @@ impl Shell<'_> {
         }
     }
 
-    fn run_tree(
+    pub(super) fn run_tree(
         &mut self,
         tree: &FunctionTree,
         options: zeta_parse::Options,

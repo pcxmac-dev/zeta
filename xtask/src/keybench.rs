@@ -232,6 +232,7 @@ fn measure(
     shell: &OsStr,
     reference: &Path,
     forks: &Path,
+    cache: &Path,
     powerline: bool,
     child_clock: bool,
     trial: Trial,
@@ -262,6 +263,8 @@ fn measure(
         ),
         ("HOME", Some(OsStr::new(&home_var))),
         ("ZDOTDIR", Some(OsStr::new(&home_var))),
+        ("XDG_CACHE_HOME", Some(cache.as_os_str())),
+        ("LOCALAPPDATA", Some(cache.as_os_str())),
         ("ZSH_FORKS", Some(OsStr::new(&plugins))),
         ("TERM", Some(OsStr::new("xterm-256color"))),
         ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
@@ -488,11 +491,20 @@ pub(super) fn run() -> io::Result<bool> {
     let zsh = env::var_os("ZETA_KEYBENCH_ZSH").or_else(|| {
         cfg!(unix).then(|| env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into()))
     });
+    let cache = tempfile::tempdir()?;
     run_trials(
         binary.as_os_str(),
         zsh.as_deref(),
         |shell, powerline, child_clock, trial| {
-            measure(shell, &reference, &forks, powerline, child_clock, trial)
+            measure(
+                shell,
+                &reference,
+                &forks,
+                cache.path(),
+                powerline,
+                child_clock,
+                trial,
+            )
         },
     )
 }

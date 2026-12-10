@@ -103,6 +103,12 @@ fn current_sid_string() -> io::Result<String> {
 const HISTORY_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC;
 
 pub(crate) fn create_private_history(path: &Path) -> io::Result<File> {
+    create_private_file(path, FILE_SHARE_READ | FILE_SHARE_DELETE)
+}
+pub(crate) fn create_cache_file(path: &Path) -> io::Result<File> {
+    create_private_file(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+}
+fn create_private_file(path: &Path, sharing: u32) -> io::Result<File> {
     let sid = current_sid_string()?;
     let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;;0x{HISTORY_ACCESS:x};;;{sid})"))?;
     let sa = SECURITY_ATTRIBUTES {
@@ -115,7 +121,7 @@ pub(crate) fn create_private_history(path: &Path) -> io::Result<File> {
         let handle = CreateFileW(
             path.as_ptr(),
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            sharing,
             &sa,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -133,6 +139,18 @@ pub(crate) fn private_history(file: &File) -> io::Result<bool> {
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    private_acl(file, true)
+}
+
+pub(crate) fn private_cache_directory(path: &Path) -> io::Result<bool> {
+    let file = File::options()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    private_acl(&file, true)
+}
+
+pub(crate) fn private_acl(file: &File, require_protected: bool) -> io::Result<bool> {
     let token = user_token()?;
     unsafe {
         let (mut acl, mut owner, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
@@ -159,7 +177,7 @@ pub(crate) fn private_history(file: &File) -> io::Result<bool> {
         if owner.is_null() || EqualSid(owner, current) == 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if acl.is_null() || control & SE_DACL_PROTECTED == 0 {
+        if acl.is_null() || require_protected && control & SE_DACL_PROTECTED == 0 {
             return Ok(false);
         }
         for index in 0..(*acl).AceCount {
@@ -198,20 +216,26 @@ pub(crate) fn fixture_directory(path: &Path, inherited_access: &str) {
 }
 #[cfg(test)]
 pub(crate) fn fixture_directory_acl(path: &Path, grants: &str) {
-    let sid = current_sid_string().unwrap();
-    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P{grants}(A;OICI;FA;;;{sid})")).unwrap();
+    create_directory_acl(path, grants).unwrap();
+}
+
+pub(crate) fn create_cache_dir(path: &Path) -> io::Result<()> {
+    create_directory_acl(path, "")
+}
+
+fn create_directory_acl(path: &Path, grants: &str) -> io::Result<()> {
+    let sid = current_sid_string()?;
+    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P{grants}(A;OICI;FA;;;{sid})"))?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
         bInheritHandle: 0,
     };
-    let name = wide(path.as_os_str()).unwrap();
-    assert_ne!(
-        unsafe { CreateDirectoryW(name.as_ptr(), &sa) },
-        0,
-        "{}",
-        io::Error::last_os_error()
-    );
+    let name = wide(path.as_os_str())?;
+    if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 pub(crate) fn file_access(
     path: &Path,

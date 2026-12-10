@@ -887,7 +887,7 @@ pub(super) fn write_field(out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
 // Carry ordinary definitions by name without executing an eval or autoload
 // command for each inherited entry. The prelude handles sticky modes, traces,
 // traps and attached here-documents.
-fn write_parser_options(out: &mut Vec<u8>, opts: zeta_parse::Options) {
+pub(super) fn write_parser_options(out: &mut Vec<u8>, opts: zeta_parse::Options) {
     out.extend(
         [
             opts.interactive,

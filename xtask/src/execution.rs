@@ -402,6 +402,9 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     for case in &cases {
         let working = tempdir()?;
         let mut port = Command::new(&zeta);
+        for name in ["HOME", "ZDOTDIR", "LOCALAPPDATA", "XDG_CACHE_HOME"] {
+            port.env(name, working.path());
+        }
         port.arg("-f");
         port.env("PATH", &path)
             .env("LC_ALL", "C")

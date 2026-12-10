@@ -28,6 +28,7 @@ fn fizsh_layout(source: &Path, home: &Path) -> io::Result<()> {
 }
 
 pub fn run() -> io::Result<bool> {
+    let reference = env::var_os("REFDIR").map(PathBuf::from);
     let zeta = super::build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     let test = std::path::absolute(xtask::test_dir())?;
     let forks = env::var_os("ZETA_PLUGIN_DIR")
@@ -92,6 +93,23 @@ pub fn run() -> io::Result<bool> {
             continue;
         }
         let home = tempfile::tempdir()?;
+        if let Some(reference) = &reference {
+            for rc in ["zshenv", "zshrc"] {
+                fs::copy(
+                    reference.join(format!("{rc}.reference")),
+                    home.path().join(format!(".{rc}")),
+                )?;
+            }
+            // -ic uses pipes. Install the editor context before .zshrc loads
+            // plugins, as the PTY startup path does before reading that file.
+            use io::Write;
+            writeln!(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(home.path().join(".zshenv"))?,
+                "\nsetopt zle; zmodload zsh/zle"
+            )?;
+        }
         let plugin = forks.join(name);
         let entry = std::path::absolute(plugin.join(entry))?;
         if !entry.is_file() {
@@ -119,19 +137,34 @@ pub fn run() -> io::Result<bool> {
             }
             _ => {}
         }
-        let code = format!(
-            "setopt zle; zmodload zsh/zle; source \"$T76_ENTRY\" && {{ {check} }} && print T76-PASS"
-        );
+        let supplied_by_rc = reference.is_some()
+            && matches!(
+                name,
+                "zsh-autosuggestions"
+                    | "zsh-history-substring-search"
+                    | "zsh-syntax-highlighting"
+                    | "powerline"
+            );
+        let load = if supplied_by_rc {
+            ""
+        } else {
+            "source \"$T76_ENTRY\" && "
+        };
+        let code = format!("setopt zle; zmodload zsh/zle; {load}{{ {check} }} && print T76-PASS");
+        if reference.is_none() {
+            cmd.env_remove("FPATH");
+        }
         let result = cmd
             .current_dir(home.path())
             .env("HOME", home.path())
             .env("ZDOTDIR", home.path())
             .env("ZETA_ZSH_TEST_DIR", &test)
-            .env_remove("FPATH")
+            .env("XDG_CACHE_HOME", home.path().join("cache"))
+            .env("LOCALAPPDATA", home.path().join("local"))
             .env_remove("TMUX")
             .env("TERM", "xterm")
             .env("T76_ENTRY", entry)
-            .args(["-fic", &code])
+            .args([if reference.is_some() { "-ic" } else { "-fic" }, &code])
             .stdin(Stdio::null())
             .output()?;
         if result.status.success()

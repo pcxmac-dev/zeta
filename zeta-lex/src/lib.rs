@@ -364,15 +364,19 @@ pub fn read_script_from(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = vec![];
     file.read_to_end(&mut bytes)?;
+    Ok(normalize_script(bytes))
+}
+
+pub fn normalize_script(bytes: Vec<u8>) -> Vec<u8> {
     #[cfg(windows)]
     if bytes.windows(2).any(|p| p == b"\r\n") {
-        return Ok(bytes
+        return bytes
             .iter()
             .enumerate()
             .filter_map(|(i, &b)| (!(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'))).then_some(b))
-            .collect());
+            .collect();
     }
-    Ok(bytes)
+    bytes
 }
 
 pub struct DecodedSource<'a>(std::borrow::Cow<'a, str>);

@@ -4,6 +4,16 @@ use std::{
 };
 use tempfile::tempdir;
 const SHELL: &str = env!("CARGO_BIN_EXE_zeta");
+fn shell_command() -> Command {
+    thread_local! { static HOME: tempfile::TempDir = tempdir().unwrap(); }
+    HOME.with(|home| {
+        let mut command = Command::new(SHELL);
+        for name in ["HOME", "ZDOTDIR", "LOCALAPPDATA", "XDG_CACHE_HOME"] {
+            command.env(name, home.path());
+        }
+        command
+    })
+}
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -24,7 +34,7 @@ fn script_parse_only_and_execution_use_the_same_source() {
     let path = tmp.path().join("script with spaces");
     fs::write(&path, b"print ran >marker\nexit 7\n").unwrap();
     let run = |args: &[&str]| {
-        Command::new(SHELL)
+        shell_command()
             .args(args)
             .arg(&path)
             .current_dir(tmp.path())
@@ -45,13 +55,13 @@ fn funcnest_stops_command_script_stdin_and_sh_emulation() {
     fs::write(&path, code).unwrap();
     let sh = format!("emulate sh; {code}");
     for output in [
-        Command::new(SHELL).args(["-f", "-c", code]).output(),
-        Command::new(SHELL).arg("-f").arg(&path).output(),
-        Command::new(SHELL)
+        shell_command().args(["-f", "-c", code]).output(),
+        shell_command().arg("-f").arg(&path).output(),
+        shell_command()
             .arg("-f")
             .stdin(fs::File::open(&path).unwrap())
             .output(),
-        Command::new(SHELL).args(["-f", "-c", &sh]).output(),
+        shell_command().args(["-f", "-c", &sh]).output(),
     ] {
         let out = output.unwrap();
         assert_eq!(out.status.code(), Some(1));
@@ -78,7 +88,7 @@ fn native_children_preserve_argv_and_descriptor_numbers() {
         quote(&child)
     );
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-c", &code])
             .env_remove("ARGV0")
             .current_dir(tmp.path())
@@ -100,10 +110,7 @@ fn named_descriptors_skip_live_substitution_pipes() {
     }
     f <(print collide)"#;
     check(
-        Command::new(SHELL)
-            .args(["-f", "-c", code])
-            .output()
-            .unwrap(),
+        shell_command().args(["-f", "-c", code]).output().unwrap(),
         0,
         b"collide\n",
     );
@@ -114,10 +121,7 @@ fn named_descriptors_skip_live_substitution_pipes() {
 fn external_cat_inherits_substitution_pipes_directly_and_through_a_function() {
     for code in ["cat <(print hi)", r#"f() { cat "$1"; }; f <(print hi)"#] {
         check(
-            Command::new(SHELL)
-                .args(["-f", "-c", code])
-                .output()
-                .unwrap(),
+            shell_command().args(["-f", "-c", code]).output().unwrap(),
             0,
             b"hi\n",
         );
@@ -135,7 +139,7 @@ fn later_children_see_the_original_descriptor_table() {
         cat <(print direct) && ls -1 /proc/self/fd >after_direct
         f() { cat "$1"; }; f <(print function) && ls -1 /proc/self/fd >after_function"#;
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-f", "-c", code])
             .current_dir(dir.path())
             .output()
@@ -160,7 +164,7 @@ fn script_literals_and_heredocs_preserve_source_bytes() {
     )
     .unwrap();
     check(
-        Command::new(SHELL).arg(script).output().unwrap(),
+        shell_command().arg(script).output().unwrap(),
         0,
         b"\xe9 \xc3\xa9\n\xff\xc3\xa9\n",
     );
@@ -178,7 +182,7 @@ fn background_job_owns_file_substitutions_until_wait() {
         wait $! || exit 1
         read -r saved <name && [[ -n $saved && ! -e $saved ]]"#;
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-f", "-c", code])
             .env("PATH", std::path::Path::new(SHELL).parent().unwrap())
             .current_dir(dir.path())
@@ -195,7 +199,7 @@ fn background_file_substitution_is_cleaned_after_the_launching_shell_exits() {
     let code = r#"zeta -f -c 'repeat 10000; do [[ -e ready ]] && break; done
         [[ -e ready ]] || exit 1
         print -r -- "$1" >name; <"$1"' reader =(print bg) &"#;
-    let mut shell = Command::new(SHELL)
+    let mut shell = shell_command()
         .args(["-f", "-c", code])
         .env("PATH", std::path::Path::new(SHELL).parent().unwrap())
         .current_dir(dir.path())
@@ -236,7 +240,7 @@ fn embedded_native_job_retains_expanded_files_without_a_worker() {
 fn unsupported_arguments_fail_before_truncating_output() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("keep"), b"original").unwrap();
-    let out = Command::new(SHELL)
+    let out = shell_command()
         .current_dir(dir.path())
         .args(["-c", "echo ${x:?missing value} >keep; echo lost"])
         .output()
@@ -255,7 +259,7 @@ fn external_stages_stream_to_eof_without_retaining_neighbour_handles() {
     fs::write(tmp.path().join("in"), &text).unwrap();
     let code = format!("{exe} -c '<in' | {exe} -c '<&0' | {exe} -c '<&0'");
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-c", &code])
             .current_dir(tmp.path())
             .output()
@@ -270,7 +274,7 @@ fn lookup_returns_126_and_127() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("plain.txt"), b"plain text").unwrap();
     for (name, code) in [("./missing", 127), ("./plain.txt", 126)] {
-        let out = Command::new(SHELL)
+        let out = shell_command()
             .args(["-c", name])
             .current_dir(dir.path())
             .output()
@@ -288,7 +292,7 @@ fn pathext_uses_shell_cwd_and_native_executables() {
     fs::create_dir(&bin).unwrap();
     fs::copy(SHELL, bin.join("tool.custom")).unwrap();
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-c", "cd bin; tool -c 'echo found'"])
             .current_dir(dir.path())
             .env("PATH", ".")
@@ -316,7 +320,7 @@ fn signal_death_is_reported_in_shell_status() {
     #[cfg(not(target_os = "linux"))]
     let (script, stdout) = ("sh -c 'kill -TERM $$'; echo $?", &b"143\n"[..]);
     check(
-        Command::new(SHELL).args(["-c", script]).output().unwrap(),
+        shell_command().args(["-c", script]).output().unwrap(),
         0,
         stdout,
     );
@@ -333,7 +337,7 @@ fn batch_lookup_inherits_numbered_descriptors_and_shell_environment() {
         b"@echo off\r\necho %T61VALUE% [%~1]>&5\r\nexit /b 33\r\n",
     )
     .unwrap();
-    let out = Command::new(SHELL)
+    let out = shell_command()
         .args([
             "-c",
             "cd bin; for T61VALUE in first second; do helper 'two words' 5>>f; done; print $?; <f",
@@ -351,7 +355,7 @@ fn batch_lookup_inherits_numbered_descriptors_and_shell_environment() {
 #[test]
 fn native_cmd_receives_ordinary_switches_and_exit_arguments() {
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-c", "cmd /d /c exit 37"])
             .output()
             .unwrap(),
@@ -366,7 +370,7 @@ fn exported_values_follow_the_dynamic_function_scope_into_a_nested_shell() {
     let code = r#"export T62CHILD=outer; f() { local -x T62CHILD='two words'; zeta -c 'print -r -- "$T62CHILD"; exit 41'; }; f; print $?; zeta -c 'print -r -- "$T62CHILD"'; unset T62CHILD; zeta -c 'print ${T62CHILD:-absent}'"#;
     let bin = std::path::Path::new(SHELL).parent().unwrap();
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-c", code])
             .current_dir(dir.path())
             .env("PATH", bin)
@@ -398,7 +402,7 @@ fn batch_forwards_tricky_arguments_and_native_status() {
             r#"args.{ext} 'two words' 'x"y' 'a&b' '%T62VALUE%' 'a^b' '' >out; print $?; <out"#
         );
         check(
-            Command::new(SHELL)
+            shell_command()
                 .args(["-c", &code])
                 .env("PATH", &paths)
                 .env("T62VALUE", "expanded")
@@ -417,7 +421,7 @@ fn powershell_pipes_redirects_and_returns_its_status() {
     let dir = tempdir().unwrap();
     let script = r#"print -n 'shell input' | powershell -NoProfile -Command '[Console]::Out.Write([Console]::In.ReadToEnd().ToUpperInvariant()); exit 37' >result; print $pipestatus; powershell -NoProfile -Command '[Console]::Out.Write([Console]::In.ReadToEnd()); exit 29' <result | { <&0; }; print " $pipestatus""#;
     check(
-        Command::new(SHELL)
+        shell_command()
             .args(["-c", script])
             .current_dir(dir.path())
             .output()
@@ -431,7 +435,7 @@ fn powershell_pipes_redirects_and_returns_its_status() {
 #[test]
 fn native_exit_codes_survive_pipelines_and_the_cli() {
     check(
-        Command::new(SHELL)
+        shell_command()
             .args([
                 "-c",
                 "cmd /d /c exit 513 | true; print $pipestatus; cmd /d /c exit 514",

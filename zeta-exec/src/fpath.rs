@@ -16,7 +16,7 @@ pub(super) fn discovered() -> &'static OsString {
 fn trusted(owner: u32, mode: u32) -> bool {
     (owner == 0 || owner == super::platform::identity("EUID")) && mode & 0o022 == 0
 }
-fn linked(meta: &fs::Metadata) -> bool {
+pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -57,6 +57,9 @@ fn trusted_ancestors(dir: &Path) -> bool {
         && dir.ancestors().skip(1).all(|p| directory_trust(p, true))
 }
 fn checked_file(path: &Path) -> io::Result<File> {
+    checked_owner_file(path, true)
+}
+pub(super) fn checked_owner_file(path: &Path, allow_root: bool) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -67,15 +70,31 @@ fn checked_file(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        if !allow_root {
+            options.access_mode(
+                windows_sys::Win32::Foundation::GENERIC_READ
+                    | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+            );
+        }
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
     #[cfg(windows)]
-    let (owner, _, mode) = super::platform::handle_access(&file)?;
+    let (owner, _, mode) = if allow_root {
+        super::platform::handle_access(&file)?
+    } else if super::platform::private_acl(&file, false)? {
+        (super::platform::identity("EUID"), 0, 0o600)
+    } else {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
     #[cfg(unix)]
     let (owner, _, mode) = super::platform::file_access(path, &meta, true)?;
-    if !meta.is_file() || linked(&meta) || !trusted(owner, mode) {
+    if !meta.is_file()
+        || linked(&meta)
+        || !trusted(owner, mode)
+        || !allow_root && owner != super::platform::identity("EUID")
+    {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(file)

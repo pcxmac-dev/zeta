@@ -20,6 +20,10 @@ fn run(
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
+            Some("--clear-cache") => {
+                zeta_exec::clear_cache().map_err(|e| (1, format!("zeta: clear cache: {e}")))?;
+                return Ok(0);
+            }
             Some("--version") => {
                 writeln!(
                     stdout,

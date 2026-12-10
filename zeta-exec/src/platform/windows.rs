@@ -4,6 +4,9 @@ pub(crate) use permissions::{
     ancestor_access, file_access, handle_access, identity, identity_name,
 };
 pub(crate) use permissions::{check_history_replacement, create_private_history, private_history};
+pub(crate) use permissions::{
+    create_cache_dir, create_cache_file, private_acl, private_cache_directory,
+};
 #[cfg(test)]
 pub(crate) use permissions::{fixture_directory, fixture_directory_acl};
 use std::{
