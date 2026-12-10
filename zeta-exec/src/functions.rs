@@ -102,9 +102,9 @@ impl Shell<'_> {
         let cached = {
             key_span!("cache-load", name.as_bytes());
             entry.as_ref().and_then(|entry| {
-                let (handle, payload) = entry.load()?;
-                let tree = FunctionTree::unpack(&bytes, &payload)?;
-                cache::hit(handle);
+                let hit = entry.load()?;
+                let tree = FunctionTree::unpack(&bytes, hit.payload())?;
+                hit.touch();
                 Some(tree)
             })
         };

@@ -29,7 +29,16 @@ impl Drop for Descriptor {
         }
     }
 }
-fn user_token() -> io::Result<Vec<usize>> {
+// TOKEN_USER points into its own allocation. Keep that allocation stationary.
+fn user_token() -> io::Result<&'static [usize]> {
+    static TOKEN: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    if let Some(buf) = TOKEN.get() {
+        return Ok(buf);
+    }
+    let buf = read_user_token()?;
+    Ok(TOKEN.get_or_init(|| buf))
+}
+fn read_user_token() -> io::Result<Vec<usize>> {
     unsafe {
         let mut token = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -81,7 +90,15 @@ impl Descriptor {
     }
 }
 
-fn current_sid_string() -> io::Result<String> {
+fn current_sid_string() -> io::Result<&'static str> {
+    static SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(sid) = SID.get() {
+        return Ok(sid);
+    }
+    let sid = sid_string()?;
+    Ok(SID.get_or_init(|| sid))
+}
+fn sid_string() -> io::Result<String> {
     let token = user_token()?;
     unsafe {
         let mut raw = ptr::null_mut();
@@ -142,12 +159,17 @@ pub(crate) fn private_history(file: &File) -> io::Result<bool> {
     private_acl(file, true)
 }
 
-pub(crate) fn private_cache_directory(path: &Path) -> io::Result<bool> {
+pub(crate) fn private_cache_directory(path: &Path) -> io::Result<File> {
     let file = File::options()
-        .access_mode(READ_CONTROL)
+        .access_mode(READ_CONTROL | FILE_LIST_DIRECTORY)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    private_acl(&file, true)
+    let meta = file.metadata()?;
+    if !meta.is_dir() || crate::fpath::linked(&meta) || !private_acl(&file, true)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
 }
 
 pub(crate) fn private_acl(file: &File, require_protected: bool) -> io::Result<bool> {

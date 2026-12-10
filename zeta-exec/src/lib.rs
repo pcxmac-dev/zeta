@@ -234,6 +234,7 @@ impl<T: Clone> std::ops::DerefMut for Shared<T> {
 
 #[derive(Clone)]
 struct Runtime {
+    compile_dirs: Arc<cache::Directories>,
     pattern_cache: Arc<std::sync::Mutex<pattern::Cache>>,
     command_cache: commands::CommandTable,
     automatic_fpath: Arc<HashSet<PathBuf>>,
@@ -721,6 +722,7 @@ fn runtime_from_environment(
         );
     }
     Runtime {
+        compile_dirs: Default::default(),
         pattern_cache: Default::default(),
         command_cache: Default::default(),
         automatic_fpath: Arc::new(automatic_fpath),

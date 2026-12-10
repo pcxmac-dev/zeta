@@ -1117,6 +1117,8 @@ impl Shell<'_> {
                     child.coprocess = None;
                     child.pipeline_result = None;
                     child.source_trace_fd = None;
+                    // The child remapped its descriptors before resuming here.
+                    child.compile_dirs = Default::default();
                     child.fd_handlers = Default::default();
                     child.permanent_fds = Default::default();
                     child.persistent_relays = Default::default();

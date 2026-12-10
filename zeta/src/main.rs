@@ -21,7 +21,9 @@ fn run(
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
             Some("--clear-cache") => {
-                zeta_exec::clear_cache().map_err(|e| (1, format!("zeta: clear cache: {e}")))?;
+                let path =
+                    zeta_exec::clear_cache().map_err(|e| (1, format!("zeta: clear cache: {e}")))?;
+                writeln!(stdout, "{}", path.display()).map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
             Some("--version") => {

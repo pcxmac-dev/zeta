@@ -57,11 +57,15 @@ fn trusted_ancestors(dir: &Path) -> bool {
         && dir.ancestors().skip(1).all(|p| directory_trust(p, true))
 }
 fn checked_file(path: &Path) -> io::Result<File> {
-    checked_owner_file(path, true)
+    checked_file_options(path, true, false).map(|(file, _)| file)
 }
-pub(super) fn checked_owner_file(path: &Path, allow_root: bool) -> io::Result<File> {
+pub(super) fn checked_file_options(
+    path: &Path,
+    allow_root: bool,
+    write: bool,
+) -> io::Result<(File, fs::Metadata)> {
     let mut options = File::options();
-    options.read(true);
+    options.read(true).write(write);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -70,7 +74,7 @@ pub(super) fn checked_owner_file(path: &Path, allow_root: bool) -> io::Result<Fi
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        if !allow_root {
+        if !allow_root && !write {
             options.access_mode(
                 windows_sys::Win32::Foundation::GENERIC_READ
                     | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
@@ -97,7 +101,7 @@ pub(super) fn checked_owner_file(path: &Path, allow_root: bool) -> io::Result<Fi
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(file)
+    Ok((file, meta))
 }
 pub(super) fn open(
     path: &Path,

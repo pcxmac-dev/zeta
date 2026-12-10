@@ -22,7 +22,8 @@ struct Writer<'a> {
 struct Reader<'a, 'b> {
     source: &'a str,
     bytes: &'b [u8],
-    docs: usize,
+    span: Range<usize>,
+    docs: Range<usize>,
     depth: usize,
 }
 impl Writer<'_> {
@@ -87,6 +88,9 @@ impl<'a> Wire<'a> for &'a str {
     fn get(r: &mut Reader<'a, '_>) -> Result<Self> {
         let start = r.number()?;
         let end = start.checked_add(r.number()?).ok_or(Invalid::Data)?;
+        if !(start == 0 && end == 0) && (start < r.span.start || end > r.span.end) {
+            return Err(Invalid::Data);
+        }
         r.source.get(start..end).ok_or(Invalid::Data)
     }
 }
@@ -99,7 +103,7 @@ impl Wire<'_> for usize {
     }
     fn get(r: &mut Reader<'_, '_>) -> Result<Self> {
         let i = r.number()?;
-        (i < r.docs).then_some(i).ok_or(Invalid::Data)
+        r.docs.contains(&i).then_some(i).ok_or(Invalid::Data)
     }
 }
 impl Wire<'_> for Range<usize> {
@@ -109,7 +113,7 @@ impl Wire<'_> for Range<usize> {
     }
     fn get(r: &mut Reader<'_, '_>) -> Result<Self> {
         let range = r.number()?..r.number()?;
-        (range.start <= range.end && range.end <= r.docs)
+        (r.docs.start <= range.start && range.start <= range.end && range.end <= r.docs.end)
             .then_some(range)
             .ok_or(Invalid::Data)
     }
@@ -189,14 +193,16 @@ impl<'a> Wire<'a> for [&'a str; 3] {
 }
 
 macro_rules! record {
-    ($ty:ty { $($field:ident),+ }) => {
+    ($ty:ty { $($field:ident),+ } $(where $valid:ident)?) => {
         impl<'a> Wire<'a> for $ty {
             fn put(&self, w: &mut Writer<'_>) -> Result<()> {
                 let Self { $($field),+ } = self;
                 $($field.put(w)?;)+ Ok(())
             }
             fn get(r: &mut Reader<'a,'_>) -> Result<Self> {
-                Ok(Self { $($field: Wire::get(r)?),+ })
+                let record = Self { $($field: Wire::get(r)?),+ };
+                $(if !$valid(&record) { return Err(Invalid::Data); })?
+                Ok(record)
             }
         }
     }
@@ -216,7 +222,7 @@ macro_rules! variants {
             fn get(r: &mut Reader<'a,'_>) -> Result<Self> {
                 r.depth = r.depth.checked_sub(1).ok_or(Invalid::Depth)?;
                 let value = match r.byte()? {
-                    $($tag => Self::$variant $((variants!(@read $item r)))? $({$($field: Wire::get(r)?),+})?),+,
+                    $($tag => variants!(@variant r $variant $(($item))? $({$($field),+})?)),+,
                     _ => return Err(Invalid::Data),
                 };
                 r.depth += 1;
@@ -224,11 +230,14 @@ macro_rules! variants {
             }
         }
     };
-    (@read $item:ident $r:ident) => { Wire::get($r)? }
+    (@variant $r:ident Function {$($field:ident),+}) => { read_function($r)? };
+    (@variant $r:ident $variant:ident ($item:ident)) => { Self::$variant(Wire::get($r)?) };
+    (@variant $r:ident $variant:ident {$($field:ident),+}) => { Self::$variant { $($field: Wire::get($r)?),+ } };
+    (@variant $r:ident $variant:ident) => { Self::$variant };
 }
 record!(ListItem<'a> { source, pending_documents, first, rest, end });
-record!(Pipeline<'a> { source, prefix, commands, pipes });
-record!(Command<'a> { source, form, redirections });
+record!(Pipeline<'a> { source, prefix, commands, pipes } where valid_pipeline);
+record!(Command<'a> { source, form, redirections } where valid_command);
 record!(CaseArm<'a> { patterns, body, action });
 record!(Redirect<'a> { fd, operator, target, document });
 variants!(Logic { 0=And, 1=Or });
@@ -247,6 +256,81 @@ variants!(Iteration<'a> { 0=Words { names, words }, 1=Arithmetic(parts) });
 variants!(Condition<'a> { 0=Word(word), 1=Prefix { operator, arguments }, 2=Binary { left, operator, right }, 3=Not(term), 4=And(terms), 5=Or(terms) });
 variants!(Part<'a> { 0=Word(word), 1=Precommand(word), 2=Assignment { name, append, value } });
 variants!(Value<'a> { 0=Scalar(word), 1=Array(words) });
+
+// A detached function borrows only its own definition text and document
+// range. Narrow both bounds while reading every nested word and command.
+fn read_function<'a>(r: &mut Reader<'a, '_>) -> Result<Form<'a>> {
+    let definition = <&str>::get(r)?;
+    let documents = Range::get(r)?;
+    if definition.is_empty() {
+        return Err(Invalid::Data);
+    }
+    let start = definition.as_ptr() as usize - r.source.as_ptr() as usize;
+    let span = std::mem::replace(&mut r.span, start..start + definition.len());
+    let docs = std::mem::replace(&mut r.docs, documents.clone());
+    let form = Form::Function {
+        definition,
+        documents,
+        names: Wire::get(r)?,
+        traced: Wire::get(r)?,
+        body: Wire::get(r)?,
+        arguments: Wire::get(r)?,
+    };
+    r.span = span;
+    r.docs = docs;
+    Ok(form)
+}
+
+fn valid_pipeline(p: &Pipeline<'_>) -> bool {
+    if p.commands.is_empty() {
+        // A bare prefix is a complete pipeline in zsh (upstream A01grammar).
+        return p.pipes.is_empty()
+            && matches!(
+                (&p.prefix, p.source.trim_end()),
+                (Some(Prefix::Not), "!") | (Some(Prefix::Coproc), "coproc")
+            );
+    }
+    p.commands.len() - 1 == p.pipes.len()
+}
+
+fn valid_command(c: &Command<'_>) -> bool {
+    let mut next = c.source.as_ptr() as usize;
+    let end = next + c.source.len();
+    for r in &c.redirections {
+        for token in r.fd.into_iter().chain([r.operator, r.target]) {
+            let start = token.as_ptr() as usize;
+            if token.is_empty() || start < next || start + token.len() > end {
+                return false;
+            }
+            next = start + token.len();
+        }
+        if zeta_lex::redirection_operator(r.operator) != Some(r.operator)
+            || matches!(r.operator, "<<" | "<<-") != r.document.is_some()
+        {
+            return false;
+        }
+    }
+    match &c.form {
+        Form::Function {
+            definition,
+            documents,
+            ..
+        } => {
+            definition.as_ptr() == c.source.as_ptr()
+                && definition.trim_end().len() == c.source.len()
+                && c.redirections
+                    .iter()
+                    .filter_map(|r| r.document)
+                    .all(|i| documents.contains(&i))
+        }
+        Form::For {
+            header: Iteration::Words { names, .. },
+            ..
+        } => !names.is_empty(),
+        Form::If { branches, .. } => !branches.is_empty(),
+        _ => true,
+    }
+}
 
 fn with_stack<T: Send>(work: impl Fn(usize) -> Result<T> + Sync) -> Option<T> {
     match work(8) {
@@ -283,12 +367,13 @@ pub fn decode<'a>(source: &'a str, bytes: &[u8]) -> Option<Script<'a>> {
         let mut r = Reader {
             source,
             bytes,
-            docs: 0,
+            span: 0..source.len(),
+            docs: 0..0,
             depth,
         };
-        r.docs = r.number()?;
+        r.docs = 0..r.number()?;
         let mut documents = Vec::new();
-        for _ in 0..r.docs {
+        for _ in r.docs.clone() {
             let raw = r.blob()?;
             let enc = if bool::get(&mut r)? {
                 SourceEncoding::SingleByte
@@ -336,7 +421,8 @@ pub fn detach_function<'a>(
         let mut r = Reader {
             source,
             bytes: &w.bytes,
-            docs: docs.len(),
+            span: 0..source.len(),
+            docs: 0..docs.len(),
             depth,
         };
         let command = Command::get(&mut r)?;
@@ -356,4 +442,54 @@ pub fn detach_function<'a>(
             documents: docs.to_vec(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reject(source: &str, change: impl FnOnce(&mut Pipeline<'_>)) {
+        let mut tree = crate::parse(source).unwrap();
+        change(&mut tree.list[0].first);
+        assert!(decode(source, &encode(source, &tree).unwrap()).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_pipeline_redirection_and_loop_shapes() {
+        reject("a | b", |p| p.pipes.clear());
+        reject("a", |p| p.commands.clear());
+        reject("a <<E\nx\nE\n", |p| {
+            p.commands[0].redirections[0].document = None
+        });
+        reject("a >x >y", |p| p.commands[0].redirections.swap(0, 1));
+        reject("a >x", |p| p.commands[0].source = &p.source[..1]);
+        reject("for a in b; do :; done", |p| {
+            let Form::For {
+                header: Iteration::Words { names, .. },
+                ..
+            } = &mut p.commands[0].form
+            else {
+                unreachable!()
+            };
+            names.clear();
+        });
+    }
+
+    #[test]
+    fn function_body_must_fit_its_source_and_document_bounds() {
+        let source = "f() { cat <<E\nx\nE\n}; print outside";
+        let mut tree = crate::parse(source).unwrap();
+        let outside = tree.list[1].source;
+        let Form::Function { body, .. } = &mut tree.list[0].first.commands[0].form else {
+            unreachable!()
+        };
+        body[0].source = outside;
+        assert!(decode(source, &encode(source, &tree).unwrap()).is_none());
+        reject(source, |p| {
+            let Form::Function { documents, .. } = &mut p.commands[0].form else {
+                unreachable!()
+            };
+            documents.end = documents.start;
+        });
+    }
 }

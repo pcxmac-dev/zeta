@@ -4,9 +4,10 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 use zeta_parse::binary;
 #[cfg(test)]
@@ -15,6 +16,7 @@ mod tests;
 const MAGIC: &[u8; 8] = b"ZETATREE";
 const HEADER: usize = 8 + 1 + 32 + 32;
 const CAP: u64 = 64 << 20;
+const PRUNE_HEADROOM: u64 = CAP / 8;
 
 fn root(mut var: impl FnMut(&str) -> Option<OsString>) -> Option<PathBuf> {
     let mut absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -27,27 +29,91 @@ fn root(mut var: impl FnMut(&str) -> Option<OsString>) -> Option<PathBuf> {
     Some(root)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || fpath::linked(&meta) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+const TEMP_PREFIX: &str = ".zeta-compile-";
+const STALE_TEMP: Duration = Duration::from_secs(600);
+const TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+struct Directory {
+    path: PathBuf,
+    _pin: fs::File,
+}
+
+impl Directory {
+    fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let pin = platform::private_cache_directory(path)?;
+        #[cfg(unix)]
+        let pin = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if meta.uid() != platform::identity("EUID") || meta.mode() & 0o077 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            file
+        };
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            // Resolve children relative to the verified inode even after a rename.
+            PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = path.to_owned();
+        Ok(Self { path, _pin: pin })
     }
-    #[cfg(windows)]
-    let safe = platform::private_cache_directory(path)?;
-    #[cfg(unix)]
-    let safe = {
-        let (owner, _, mode) = platform::file_access(path, &meta, false)?;
-        owner == platform::identity("EUID") && mode & 0o077 == 0
-    };
-    if !safe {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    fn get(path: &Path, create: bool) -> io::Result<Self> {
+        match Self::open(path) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                ensure_dir(path)?;
+                Self::open(path)
+            }
+            other => other,
+        }
     }
-    Ok(())
 }
 
 struct RootGuard {
+    directory: Directory,
+    shards: [OnceLock<Directory>; 256],
     #[cfg(windows)]
-    handles: Vec<fs::File>,
+    _handles: Vec<fs::File>,
+}
+
+impl RootGuard {
+    fn shard(&self, index: u8, create: bool) -> io::Result<&Directory> {
+        let slot = &self.shards[usize::from(index)];
+        if let Some(dir) = slot.get() {
+            return Ok(dir);
+        }
+        let dir = Directory::get(&self.directory.path.join(format!("{index:02x}")), create)?;
+        Ok(slot.get_or_init(|| dir))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Directories(Mutex<Option<(PathBuf, Arc<RootGuard>)>>);
+
+impl Directories {
+    fn get(&self, path: &Path, create: bool) -> io::Result<Arc<RootGuard>> {
+        // Use persistent pins only where lookups are anchored or renames denied.
+        if cfg!(any(windows, target_os = "linux"))
+            && let Ok(mut cached) = self.0.try_lock()
+        {
+            if let Some((name, guard)) = &*cached
+                && name == path
+            {
+                return Ok(guard.clone());
+            }
+            let guard = Arc::new(open_root(path, create)?);
+            *cached = Some((path.into(), guard.clone()));
+            return Ok(guard);
+        }
+        open_root(path, create).map(Arc::new)
+    }
 }
 
 // On Windows LOCALAPPDATA is the configured storage base. Pin that directory
@@ -62,11 +128,7 @@ fn open_root(root: &Path, create: bool) -> io::Result<RootGuard> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     #[cfg(windows)]
-    let mut guard = RootGuard {
-        handles: Vec::new(),
-    };
-    #[cfg(unix)]
-    let guard = RootGuard {};
+    let mut handles = Vec::new();
     #[cfg(windows)]
     let parents = root.ancestors().take(3);
     #[cfg(unix)]
@@ -80,13 +142,13 @@ fn open_root(root: &Path, create: bool) -> io::Result<RootGuard> {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::*;
             let file = fs::File::options()
-                .access_mode(0)
+                .access_mode(FILE_LIST_DIRECTORY)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .open(path)
                 .map_err(|e| io::Error::new(e.kind(), format!("pin {}: {e}", path.display())))?;
             let meta = file.metadata()?;
-            guard.handles.push(file);
+            handles.push(file);
             meta
         };
         #[cfg(unix)]
@@ -104,13 +166,14 @@ fn open_root(root: &Path, create: bool) -> io::Result<RootGuard> {
             }
         }
     }
-    private_dir(root)?;
-    Ok(guard)
+    Ok(RootGuard {
+        directory: Directory::open(root)?,
+        shards: std::array::from_fn(|_| OnceLock::new()),
+        #[cfg(windows)]
+        _handles: handles,
+    })
 }
 fn ensure_dir(path: &Path) -> io::Result<()> {
-    if private_dir(path).is_ok() {
-        return Ok(());
-    }
     #[cfg(unix)]
     let made = {
         use std::os::unix::fs::DirBuilderExt;
@@ -120,7 +183,7 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     let made = platform::create_cache_dir(path);
     match made {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => private_dir(path),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         other => other,
     }
 }
@@ -131,6 +194,7 @@ fn field(h: &mut blake3::Hasher, data: &[u8]) {
 
 pub(super) struct Entry {
     root: PathBuf,
+    dirs: Arc<Directories>,
     path: PathBuf,
     key: blake3::Hash,
 }
@@ -183,62 +247,69 @@ impl Entry {
         let key = hash.finalize();
         let hex = key.to_hex();
         let path = root.join(&hex[..2]).join(format!("{}.ztc", &hex[2..]));
-        Some(Self { root, path, key })
+        Some(Self {
+            root,
+            dirs: shell.compile_dirs.clone(),
+            path,
+            key,
+        })
     }
-    pub(super) fn load(&self) -> Option<(fs::File, Vec<u8>)> {
-        let _root = open_root(&self.root, false).ok()?;
-        self.load_from_shard()
-    }
-    fn load_from_shard(&self) -> Option<(fs::File, Vec<u8>)> {
-        private_dir(self.path.parent()?).ok()?;
-        let mut file = fpath::checked_owner_file(&self.path, false).ok()?;
-        let len = file.metadata().ok()?.len();
+    pub(super) fn load(&self) -> Option<Hit> {
+        let root = self.dirs.get(&self.root, false).ok()?;
+        let shard = root.shard(self.key.as_bytes()[0], false).ok()?;
+        let path = shard.path.join(self.path.file_name()?);
+        let (mut file, meta) = fpath::checked_file_options(&path, false, false).ok()?;
+        let len = meta.len();
         if !(HEADER as u64..=CAP).contains(&len) {
             return None;
         }
-        let mut header = [0; HEADER];
-        file.read_exact(&mut header).ok()?;
-        if &header[..8] != MAGIC
-            || header[8] != binary::VERSION
-            || &header[9..41] != self.key.as_bytes()
+        let mut bytes = vec![0; len as usize];
+        file.read_exact(&mut bytes).ok()?;
+        if &bytes[..8] != MAGIC
+            || bytes[8] != binary::VERSION
+            || &bytes[9..41] != self.key.as_bytes()
+            || bytes[41..HEADER]
+                != *blake3::keyed_hash(self.key.as_bytes(), &bytes[HEADER..]).as_bytes()
         {
             return None;
         }
-        let mut payload = Vec::with_capacity(len as usize - HEADER);
-        (&mut file)
-            .take(CAP + 1 - HEADER as u64)
-            .read_to_end(&mut payload)
-            .ok()?;
-        if payload.len() + HEADER != len as usize
-            || header[41..] != *blake3::keyed_hash(self.key.as_bytes(), &payload).as_bytes()
-        {
-            return None;
-        }
-        Some((file, payload))
+        Some(Hit {
+            file,
+            modified: meta.modified().ok(),
+            bytes,
+        })
     }
     pub(super) fn store(&self, payload: &[u8]) -> io::Result<()> {
         if payload.len() as u64 + HEADER as u64 > CAP {
             return Ok(());
         }
-        let _root = open_root(&self.root, true)?;
-        let _lock = writer_lock(&self.root)?;
-        // Another shell can finish compiling the same key while we parse.
-        if self
-            .load_from_shard()
-            .is_some_and(|(_, existing)| existing == payload)
-        {
-            return Ok(());
-        }
-        let shard = self.path.parent().unwrap();
-        ensure_dir(shard)?;
-        let mut tmp = tempfile::Builder::new().make_in(shard, create_private_file)?;
+        let root = self.dirs.get(&self.root, true)?;
+        let mut lock = writer_lock(&root.directory.path)?;
+        let shard = root.shard(self.key.as_bytes()[0], true)?;
+        let size = HEADER as u64 + payload.len() as u64;
+        // Reserve before creating the temporary file. Interrupted publications
+        // and replacements can overestimate use until the next reconciliation.
+        let mut counter = [0; 16];
+        let estimate = lock.read_exact(&mut counter).ok().and_then(|()| {
+            let total = u64::from_le_bytes(counter[..8].try_into().unwrap());
+            (counter[8..] == (!total).to_le_bytes()).then_some(total)
+        });
+        let available = CAP - size;
+        let total = match estimate {
+            Some(n) if n <= available => n,
+            _ => prune(&root, Some(available.saturating_sub(PRUNE_HEADROOM)))?,
+        };
+        write_total(&mut lock, total + size)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .make_in(&shard.path, create_private_file)?;
         tmp.write_all(MAGIC)?;
         tmp.write_all(&[binary::VERSION])?;
         tmp.write_all(self.key.as_bytes())?;
         tmp.write_all(blake3::keyed_hash(self.key.as_bytes(), payload).as_bytes())?;
         tmp.write_all(payload)?;
-        tmp.persist(&self.path)?;
-        prune(&self.root, CAP)
+        tmp.persist(shard.path.join(self.path.file_name().unwrap()))?;
+        Ok(())
     }
 }
 
@@ -263,11 +334,11 @@ fn writer_lock(root: &Path) -> io::Result<fs::File> {
     let file = match create_private_file(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fpath::checked_owner_file(&path, false)?
+            fpath::checked_file_options(&path, false, true)?.0
         }
         Err(e) => return Err(e),
     };
-    file.lock()?;
+    file.try_lock()?;
     Ok(file)
 }
 
@@ -276,68 +347,99 @@ fn hex(s: &str, len: usize) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-// Only our hash-shaped entries participate. Other zeta cache users and files
-// being published by a concurrent shell are left alone.
-fn prune(root: &Path, cap: u64) -> io::Result<()> {
+fn write_total(lock: &mut fs::File, total: u64) -> io::Result<()> {
+    lock.rewind()?;
+    let mut counter = [0; 16];
+    counter[..8].copy_from_slice(&total.to_le_bytes());
+    counter[8..].copy_from_slice(&(!total).to_le_bytes());
+    lock.write_all(&counter)
+}
+
+// Caller holds the publication lock. None means an explicit clear.
+fn prune(root: &RootGuard, cap: Option<u64>) -> io::Result<u64> {
     let mut entries = vec![];
     let mut total = 0u64;
-    for shard in fs::read_dir(root)? {
-        let shard = shard?;
-        if !shard.file_name().to_str().is_some_and(|s| hex(s, 2))
-            || private_dir(&shard.path()).is_err()
-        {
+    for shard in fs::read_dir(&root.directory.path)? {
+        let name = shard?.file_name();
+        let Some(name) = name.to_str().filter(|s| hex(s, 2)) else {
             continue;
-        }
-        for entry in fs::read_dir(shard.path())? {
+        };
+        let Ok(dir) = root.shard(u8::from_str_radix(name, 16).unwrap(), false) else {
+            continue;
+        };
+        for entry in fs::read_dir(&dir.path)? {
             let entry = entry?;
-            if !entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".ztc"))
-                .is_some_and(|s| hex(s, 62))
-            {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let temp = [TEMP_PREFIX, ".tmp"].iter().any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            });
+            if !temp && !name.strip_suffix(".ztc").is_some_and(|s| hex(s, 62)) {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(entry.path())?;
             if !meta.is_file() || fpath::linked(&meta) {
                 continue;
             }
-            entries.push((meta.modified()?, entry.path(), meta.len()));
-            total = total.saturating_add(meta.len());
+            let modified = meta.modified()?;
+            if cap.is_none() || temp && modified.elapsed().is_ok_and(|age| age >= STALE_TEMP) {
+                fs::remove_file(entry.path())?;
+            } else {
+                entries.push((modified, entry.path(), meta.len()));
+                total = total.saturating_add(meta.len());
+            }
         }
     }
-    if total > cap || cap == 0 {
+    if let Some(cap) = cap
+        && total > cap
+    {
         entries.sort_unstable();
         for (_, path, size) in entries {
-            if cap != 0 && total <= cap {
+            fs::remove_file(path)?;
+            total -= size;
+            if total <= cap {
                 break;
             }
-            match fs::remove_file(path) {
-                Ok(()) => total -= size,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => total -= size,
-                Err(e) => return Err(e),
-            }
         }
     }
-    Ok(())
+    Ok(total)
 }
-pub fn clear_cache() -> io::Result<()> {
+pub fn clear_cache() -> io::Result<PathBuf> {
     let path = root(|k| env::var_os(k)).ok_or(io::ErrorKind::NotFound)?;
     match open_root(&path, false) {
-        Ok(_root) => {
-            let _lock = writer_lock(&path)?;
-            prune(&path, 0)
+        Ok(root) => {
+            let mut lock = writer_lock(&root.directory.path)?;
+            let total = prune(&root, None)?;
+            write_total(&mut lock, total)?;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
+    Ok(path)
 }
-pub(super) fn hit(file: fs::File) {
-    let _ = file.set_modified(SystemTime::now());
-    #[cfg(test)]
-    HITS.set(HITS.get() + 1);
+
+pub(super) struct Hit {
+    bytes: Vec<u8>,
+    file: fs::File,
+    modified: Option<SystemTime>,
+}
+impl Hit {
+    pub(super) fn payload(&self) -> &[u8] {
+        &self.bytes[HEADER..]
+    }
+    pub(super) fn touch(self) {
+        if self
+            .modified
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= TOUCH_INTERVAL)
+        {
+            let _ = self.file.set_modified(SystemTime::now());
+        }
+        #[cfg(test)]
+        HITS.set(HITS.get() + 1);
+    }
 }
 
 #[cfg(test)]

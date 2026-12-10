@@ -58,7 +58,7 @@ fn file_and_autoload_semantics_across_sessions() {
         );
         let root = root(|_| Some(home.into())).unwrap();
         if root.exists() {
-            prune(&root, 0).unwrap();
+            prune(&open_root(&root, false).unwrap(), None).unwrap();
         }
         HITS.set(0);
         assert_eq!(
@@ -89,6 +89,7 @@ fn fixture(root: &Path, value: u8) -> Entry {
     let hex = key.to_hex();
     Entry {
         root: root.into(),
+        dirs: Default::default(),
         path: root.join(&hex[..2]).join(format!("{}.ztc", &hex[2..])),
         key,
     }
@@ -158,6 +159,8 @@ fn writable_windows_shard_is_refused() {
     e.store(b"ok").unwrap();
     let shard = e.path.parent().unwrap();
     fs::remove_file(&e.path).unwrap();
+    assert!(fs::remove_dir(shard).is_err()); // pinned for this session
+    *e.dirs.0.lock().unwrap() = None;
     fs::remove_dir(shard).unwrap();
     platform::fixture_directory(shard, "FW");
     assert!(e.load().is_none());
@@ -178,11 +181,12 @@ fn truncated_foreign_corrupt_and_concurrent_entries() {
     }
     fs::write(&e.path, &original[..HEADER - 1]).unwrap();
     assert!(e.load().is_none());
+    e.store(b"complete").unwrap();
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
-                e.store(b"complete").unwrap();
-                assert_eq!(e.load().unwrap().1, b"complete");
+                let _ = e.store(b"complete");
+                assert_eq!(e.load().unwrap().payload(), b"complete");
             });
         }
     });
@@ -202,11 +206,11 @@ fn pruning_uses_hit_order_and_preserves_unrelated_files() {
             .unwrap();
     }
     fs::write(root.join("unrelated"), b"keep").unwrap();
-    hit(first.load().unwrap().0);
-    prune(&root, (HEADER + 1) as u64).unwrap();
+    first.load().unwrap().touch();
+    prune(&open_root(&root, false).unwrap(), Some((HEADER + 1) as u64)).unwrap();
     assert!(first.path.exists());
     assert!(!second.path.exists());
-    prune(&root, 0).unwrap();
+    prune(&open_root(&root, false).unwrap(), None).unwrap();
     assert!(!first.path.exists());
     assert_eq!(fs::read(root.join("unrelated")).unwrap(), b"keep");
 }
@@ -224,11 +228,114 @@ fn insecure_modes_and_symlinks_are_misses() {
     fs::set_permissions(&e.path, fs::Permissions::from_mode(0o662)).unwrap();
     assert!(e.load().is_none());
     e.store(b"safe").unwrap();
-    assert_eq!(e.load().unwrap().1, b"safe");
+    assert_eq!(e.load().unwrap().payload(), b"safe");
     let target = tmp.path().join("outside");
     fs::rename(&e.path, &target).unwrap();
     symlink(&target, &e.path).unwrap();
     assert!(e.load().is_none());
     e.store(b"new").unwrap();
     assert!(fs::read(&target).unwrap().ends_with(b"safe"));
+}
+
+#[test]
+fn read_only_cache_runs_source_silently() {
+    let home = tempfile::tempdir().unwrap();
+    let root = root(|_| Some(home.path().into())).unwrap();
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    platform::fixture_directory_acl(&root, "(D;;0x6;;;WD)");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    fs::write(home.path().join("src"), "print read-only").unwrap();
+    let off = run(home.path(), "ZETA_NO_CACHE=1", "source ./src");
+    assert_eq!(
+        (off.0.last, off.1.as_str(), off.2.as_str()),
+        (0, "read-only\n", "")
+    );
+    assert_eq!(run(home.path(), "", "source ./src"), off);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        if platform::identity("EUID") == 0 {
+            return;
+        } // root can write 0500
+    }
+    assert_eq!(root.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn malformed_payloads_are_reparsed_and_repaired() {
+    let home = tempfile::tempdir().unwrap();
+    let source = "print fallback";
+    fs::write(home.path().join("src"), source).unwrap();
+    let execute = |prelude| run(home.path(), prelude, "source ./src");
+    let off = execute("ZETA_NO_CACHE=1");
+    assert_eq!(
+        (off.0.last, off.1.as_str(), off.2.as_str()),
+        (0, "fallback\n", "")
+    );
+    assert_eq!(execute(""), off);
+    let root = root(|_| Some(home.path().into())).unwrap();
+    let entry = root
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().is_dir())
+        .unwrap()
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let valid = fs::read(&entry).unwrap();
+    let mut tree = zeta_parse::parse(source).unwrap();
+    tree.list[0].first.commands.clear();
+    for code in [vec![0xff], binary::encode(source, &tree).unwrap()] {
+        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        payload.extend(code);
+        let mut broken = valid[..41].to_vec();
+        broken.extend(blake3::keyed_hash(valid[9..41].try_into().unwrap(), &payload).as_bytes());
+        broken.extend(payload);
+        fs::write(&entry, broken).unwrap();
+        HITS.set(0);
+        assert_eq!(execute(""), off);
+        assert_eq!(HITS.get(), 0);
+        assert_eq!(fs::read(&entry).unwrap(), valid);
+        assert_eq!(execute(""), off);
+        assert_eq!(HITS.get(), 1);
+    }
+}
+
+#[test]
+fn pressure_reclaims_abandoned_publications_and_counts_recent_ones() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("cache");
+    let e = fixture(&root, 4);
+    e.store(b"first").unwrap();
+    let shard = e.path.parent().unwrap();
+    let stale = shard.join(format!("{TEMP_PREFIX}a123BC"));
+    let fresh = shard.join(format!("{TEMP_PREFIX}b123BC"));
+    fs::File::create(&stale)
+        .unwrap()
+        .set_modified(UNIX_EPOCH)
+        .unwrap();
+    fs::write(&fresh, b"recent").unwrap();
+    e.store(b"second").unwrap();
+    assert!(stale.exists(), "a normal write scanned the cache");
+    let modified = fs::metadata(&e.path).unwrap().modified().unwrap();
+    e.load().unwrap().touch();
+    assert_eq!(fs::metadata(&e.path).unwrap().modified().unwrap(), modified);
+    write_total(&mut writer_lock(&root).unwrap(), CAP).unwrap();
+    e.store(b"third").unwrap();
+    assert!(!stale.exists());
+    let guard = open_root(&root, false).unwrap();
+    assert_eq!(prune(&guard, Some(CAP)).unwrap(), (HEADER + 5 + 6) as u64);
+    assert!(fresh.exists());
 }
