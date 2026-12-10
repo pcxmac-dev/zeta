@@ -1,10 +1,12 @@
 use std::time::{Duration, Instant};
-use zeta_parse::parse;
+use zeta_parse::{binary, parse};
 
 fn check_linear(source: String) {
     let start = Instant::now();
     let script = parse(&source).unwrap();
     let elapsed = start.elapsed();
+    let bytes = binary::encode(&source, &script).unwrap();
+    assert!(binary::decode(&source, &bytes).is_some());
     assert_eq!(script.list.len(), 1);
     if !cfg!(debug_assertions) {
         assert!(

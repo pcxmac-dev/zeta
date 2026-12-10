@@ -59,7 +59,12 @@ impl Directory {
         let path = {
             use std::os::fd::AsRawFd;
             // Resolve children relative to the verified inode even after a rename.
-            PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+            let anchored = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+            if anchored.is_dir() {
+                anchored
+            } else {
+                path.to_owned()
+            }
         };
         #[cfg(not(target_os = "linux"))]
         let path = path.to_owned();
@@ -99,8 +104,8 @@ pub(super) struct Directories(Mutex<Option<(PathBuf, Arc<RootGuard>)>>);
 
 impl Directories {
     fn get(&self, path: &Path, create: bool) -> io::Result<Arc<RootGuard>> {
-        // Use persistent pins only where lookups are anchored or renames denied.
-        if cfg!(any(windows, target_os = "linux"))
+        // Only descriptor-relative lookups can reuse the guard across operations.
+        if cfg!(target_os = "linux")
             && let Ok(mut cached) = self.0.try_lock()
         {
             if let Some((name, guard)) = &*cached
@@ -109,7 +114,9 @@ impl Directories {
                 return Ok(guard.clone());
             }
             let guard = Arc::new(open_root(path, create)?);
-            *cached = Some((path.into(), guard.clone()));
+            if guard.directory.path != path {
+                *cached = Some((path.into(), guard.clone()));
+            }
             return Ok(guard);
         }
         open_root(path, create).map(Arc::new)
@@ -130,7 +137,7 @@ fn open_root(root: &Path, create: bool) -> io::Result<RootGuard> {
     #[cfg(windows)]
     let mut handles = Vec::new();
     #[cfg(windows)]
-    let parents = root.ancestors().take(3);
+    let parents = root.ancestors().skip(1).take(2);
     #[cfg(unix)]
     let parents = root.ancestors();
     for path in parents.collect::<Vec<_>>().into_iter().rev() {
@@ -167,7 +174,7 @@ fn open_root(root: &Path, create: bool) -> io::Result<RootGuard> {
         }
     }
     Ok(RootGuard {
-        directory: Directory::open(root)?,
+        directory: Directory::get(root, create)?,
         shards: std::array::from_fn(|_| OnceLock::new()),
         #[cfg(windows)]
         _handles: handles,
@@ -258,7 +265,10 @@ impl Entry {
         let root = self.dirs.get(&self.root, false).ok()?;
         let shard = root.shard(self.key.as_bytes()[0], false).ok()?;
         let path = shard.path.join(self.path.file_name()?);
-        let (mut file, meta) = fpath::checked_file_options(&path, false, false).ok()?;
+        self.read_hit(&path)
+    }
+    fn read_hit(&self, path: &Path) -> Option<Hit> {
+        let (mut file, meta) = fpath::checked_file_options(path, false, false).ok()?;
         let len = meta.len();
         if !(HEADER as u64..=CAP).contains(&len) {
             return None;
@@ -284,8 +294,30 @@ impl Entry {
             return Ok(());
         }
         let root = self.dirs.get(&self.root, true)?;
-        let mut lock = writer_lock(&root.directory.path)?;
+        match self.store_in(&root, payload) {
+            Err(e) if cfg!(target_os = "linux") && e.kind() == io::ErrorKind::NotFound => {
+                // A removed root or shard cannot accept new children via its old fd.
+                let mut cached = self.dirs.0.lock().unwrap();
+                if cached.as_ref().is_some_and(|(_, g)| Arc::ptr_eq(g, &root)) {
+                    *cached = None;
+                }
+                drop(cached);
+                self.store_in(&*self.dirs.get(&self.root, true)?, payload)
+            }
+            result => result,
+        }
+    }
+    fn store_in(&self, root: &RootGuard, payload: &[u8]) -> io::Result<()> {
+        let mut lock = lock_file(&root.directory.path)?;
+        lock.try_lock()?;
         let shard = root.shard(self.key.as_bytes()[0], true)?;
+        let path = shard.path.join(self.path.file_name().unwrap());
+        if self
+            .read_hit(&path)
+            .is_some_and(|hit| hit.payload() == payload)
+        {
+            return Ok(());
+        }
         let size = HEADER as u64 + payload.len() as u64;
         // Reserve before creating the temporary file. Interrupted publications
         // and replacements can overestimate use until the next reconciliation.
@@ -297,7 +329,7 @@ impl Entry {
         let available = CAP - size;
         let total = match estimate {
             Some(n) if n <= available => n,
-            _ => prune(&root, Some(available.saturating_sub(PRUNE_HEADROOM)))?,
+            _ => prune(root, Some(available.saturating_sub(PRUNE_HEADROOM)))?,
         };
         write_total(&mut lock, total + size)?;
         let mut tmp = tempfile::Builder::new()
@@ -308,7 +340,7 @@ impl Entry {
         tmp.write_all(self.key.as_bytes())?;
         tmp.write_all(blake3::keyed_hash(self.key.as_bytes(), payload).as_bytes())?;
         tmp.write_all(payload)?;
-        tmp.persist(shard.path.join(self.path.file_name().unwrap()))?;
+        tmp.persist(path)?;
         Ok(())
     }
 }
@@ -329,17 +361,14 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
             .open(path)
     }
 }
-fn writer_lock(root: &Path) -> io::Result<fs::File> {
+fn lock_file(root: &Path) -> io::Result<fs::File> {
     let path = root.join(".compile-lock");
-    let file = match create_private_file(&path) {
-        Ok(file) => file,
+    match create_private_file(&path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fpath::checked_file_options(&path, false, true)?.0
+            fpath::checked_file_options(&path, false, true).map(|(file, _)| file)
         }
-        Err(e) => return Err(e),
-    };
-    file.try_lock()?;
-    Ok(file)
+        result => result,
+    }
 }
 
 fn hex(s: &str, len: usize) -> bool {
@@ -408,16 +437,21 @@ fn prune(root: &RootGuard, cap: Option<u64>) -> io::Result<u64> {
 }
 pub fn clear_cache() -> io::Result<PathBuf> {
     let path = root(|k| env::var_os(k)).ok_or(io::ErrorKind::NotFound)?;
-    match open_root(&path, false) {
+    clear_directory(&path)?;
+    Ok(path)
+}
+fn clear_directory(path: &Path) -> io::Result<()> {
+    match open_root(path, false) {
         Ok(root) => {
-            let mut lock = writer_lock(&root.directory.path)?;
+            let mut lock = lock_file(&root.directory.path)?;
+            lock.lock()?;
             let total = prune(&root, None)?;
             write_total(&mut lock, total)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
-    Ok(path)
+    Ok(())
 }
 
 pub(super) struct Hit {

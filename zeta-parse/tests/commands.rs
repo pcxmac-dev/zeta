@@ -1,4 +1,6 @@
-use zeta_parse::{ast::*, parse};
+mod common;
+use common::parse;
+use zeta_parse::ast::*;
 #[test]
 fn lists_and_precedence() {
     let s = parse("! a |& b && coproc c || d &! e").unwrap();
@@ -83,6 +85,8 @@ fn nocorrect_alone_has_no_command() {
     for (source, form) in [
         ("time nocorrect", "(time)"),
         ("coproc nocorrect", "coproc"),
+        ("! nocorrect", "!"),
+        ("cop\\\nroc\t\\\n nocorrect nocorrect", "coproc"),
         ("repeat 3 nocorrect", "(repeat \"3\" (list))"),
         ("{ nocorrect }", "(group (list))"),
     ] {

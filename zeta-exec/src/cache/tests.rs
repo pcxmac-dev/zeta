@@ -159,12 +159,77 @@ fn writable_windows_shard_is_refused() {
     e.store(b"ok").unwrap();
     let shard = e.path.parent().unwrap();
     fs::remove_file(&e.path).unwrap();
-    assert!(fs::remove_dir(shard).is_err()); // pinned for this session
-    *e.dirs.0.lock().unwrap() = None;
     fs::remove_dir(shard).unwrap();
     platform::fixture_directory(shard, "FW");
     assert!(e.load().is_none());
     assert!(e.store(b"unsafe").is_err());
+    assert!(!e.path.exists());
+}
+
+#[test]
+fn same_session_recovers_after_shard_or_root_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = fixture(&tmp.path().join("cache"), 1);
+    e.store(b"first").unwrap();
+    for dir in [e.path.parent().unwrap(), &e.root] {
+        fs::remove_dir_all(dir).unwrap();
+        assert!(e.load().is_none());
+        e.store(b"restored").unwrap();
+        assert_eq!(e.load().unwrap().payload(), b"restored");
+    }
+}
+
+#[test]
+fn identical_publication_preserves_file_and_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = fixture(&tmp.path().join("cache"), 1);
+    let counter = e.root.join(".compile-lock");
+    e.store(b"same").unwrap();
+    let reserved = fs::read(&counter).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&e.path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH)
+        .unwrap();
+    e.store(b"same").unwrap();
+    assert_eq!(
+        fs::metadata(&e.path).unwrap().modified().unwrap(),
+        UNIX_EPOCH
+    );
+    assert_eq!(fs::read(counter).unwrap(), reserved);
+}
+
+#[test]
+fn clear_waits_for_the_active_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = fixture(&tmp.path().join("cache"), 1);
+    e.store(b"old").unwrap();
+    let lock = lock_file(&e.root).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(
+        e.store(b"busy").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    std::thread::scope(|scope| {
+        let (started, ready) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let root = &e.root;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            done.send(clear_directory(root)).unwrap();
+        });
+        ready.recv().unwrap();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(lock);
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    });
     assert!(!e.path.exists());
 }
 #[test]
@@ -332,7 +397,10 @@ fn pressure_reclaims_abandoned_publications_and_counts_recent_ones() {
     let modified = fs::metadata(&e.path).unwrap().modified().unwrap();
     e.load().unwrap().touch();
     assert_eq!(fs::metadata(&e.path).unwrap().modified().unwrap(), modified);
-    write_total(&mut writer_lock(&root).unwrap(), CAP).unwrap();
+    let mut lock = lock_file(&root).unwrap();
+    lock.lock().unwrap();
+    write_total(&mut lock, CAP).unwrap();
+    drop(lock);
     e.store(b"third").unwrap();
     assert!(!stale.exists());
     let guard = open_root(&root, false).unwrap();

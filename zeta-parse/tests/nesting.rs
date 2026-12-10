@@ -1,4 +1,6 @@
-use zeta_parse::{MAX_NESTING, parse};
+mod common;
+use common::parse;
+use zeta_parse::MAX_NESTING;
 
 #[test]
 fn quoted_command_substitutions_count_once_per_shell() {

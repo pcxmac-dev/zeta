@@ -1,4 +1,5 @@
-use zeta_parse::parse;
+mod common;
+use common::parse;
 
 #[test]
 fn escaped_delimiter_and_continued_tabs() {
@@ -112,7 +113,7 @@ fn open_parameter_at_end_of_here_document() {
 
 #[test]
 fn function_definition_retains_its_source_and_document_range() {
-    let script = zeta_parse::parse("<<A\nfirst\nA\nf() { <<B\nsecond\nB\n} >file; f").unwrap();
+    let script = parse("<<A\nfirst\nA\nf() { <<B\nsecond\nB\n} >file; f").unwrap();
     let zeta_parse::ast::Form::Function {
         definition,
         documents,

@@ -1,4 +1,6 @@
-use zeta_parse::{Options, ast::*, parse, parse_with};
+mod common;
+use common::{parse, parse_with};
+use zeta_parse::{Options, ast::*};
 
 #[test]
 fn lexical_options_change_grammar_positions() {

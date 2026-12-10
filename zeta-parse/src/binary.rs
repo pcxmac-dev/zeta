@@ -282,15 +282,39 @@ fn read_function<'a>(r: &mut Reader<'a, '_>) -> Result<Form<'a>> {
 }
 
 fn valid_pipeline(p: &Pipeline<'_>) -> bool {
-    if p.commands.is_empty() {
-        // A bare prefix is a complete pipeline in zsh (upstream A01grammar).
-        return p.pipes.is_empty()
-            && matches!(
-                (&p.prefix, p.source.trim_end()),
-                (Some(Prefix::Not), "!") | (Some(Prefix::Coproc), "coproc")
-            );
+    if !p.commands.is_empty() {
+        return p.commands.len() - 1 == p.pipes.len();
     }
-    p.commands.len() - 1 == p.pipes.len()
+    let prefix = match p.prefix {
+        Some(Prefix::Not) => "!",
+        Some(Prefix::Coproc) => "coproc",
+        None => return false,
+    };
+    // A prefix can stand alone or precede a simple command containing only
+    // nocorrect precommands. Use the lexer's spelling rules for continuations.
+    let mut lex = zeta_lex::Lexer {
+        source: p.source,
+        encoding: SourceEncoding::Utf8,
+        pos: 0,
+        options: Default::default(),
+        depth: 0,
+        depth_limit: 0,
+        substitution: crate::substitution,
+    };
+    let command = zeta_lex::Context::Command;
+    if !p.pipes.is_empty()
+        || !lex
+            .next(command)
+            .is_ok_and(|t| t.start == 0 && t.syntax() == prefix)
+    {
+        return false;
+    }
+    while lex.pos < p.source.len() {
+        if !lex.next(command).is_ok_and(|t| t.raw == "nocorrect") {
+            return false;
+        }
+    }
+    true
 }
 
 fn valid_command(c: &Command<'_>) -> bool {
@@ -458,6 +482,8 @@ mod tests {
     fn rejects_invalid_pipeline_redirection_and_loop_shapes() {
         reject("a | b", |p| p.pipes.clear());
         reject("a", |p| p.commands.clear());
+        reject("! nocorrect echo", |p| p.commands.clear());
+        reject("coproc nocorrect", |p| p.prefix = Some(Prefix::Not));
         reject("a <<E\nx\nE\n", |p| {
             p.commands[0].redirections[0].document = None
         });
