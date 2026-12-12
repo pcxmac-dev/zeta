@@ -15,6 +15,22 @@ const KEYS: &[u8] = b"echo history-li";
 const LIMIT: Duration = Duration::from_millis(2);
 type Packet = (Instant, Vec<u8>);
 
+fn forward(mut output: impl Read, tx: mpsc::SyncSender<Packet>) {
+    let mut buf = [0; 8192];
+    while let Ok(n) = output.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        if tx.try_send((Instant::now(), buf[..n].to_vec())).is_err() {
+            // A lost timestamp invalidates this run. Disconnect the receiver
+            // immediately, then keep draining through ConPTY shutdown.
+            drop(tx);
+            let _ = io::copy(&mut output, &mut io::sink());
+            break;
+        }
+    }
+}
+
 fn settled(
     rx: &Receiver<Packet>,
     input: &mut fs::File,
@@ -46,16 +62,13 @@ fn settled(
                         "compinit rejected the fixture directory permissions",
                     ));
                 }
+                // Keep only the suffix needed to detect a split marker.
+                bytes.drain(..bytes.len().saturating_sub(13));
             }
             Err(RecvTimeoutError::Timeout) if ready && end < deadline => {
                 return Ok(last.unwrap() - start);
             }
-            Err(_) => {
-                return Err(io::Error::other(format!(
-                    "missing or unsettled output ({})",
-                    String::from_utf8_lossy(&bytes)
-                )));
-            }
+            Err(_) => return Err(io::Error::other("missing or unsettled terminal output")),
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other("terminal did not settle"));
@@ -274,19 +287,10 @@ fn measure(
     let start = Instant::now();
     #[cfg(windows)]
     let mut windows = Vec::new();
-    let sample = zeta_exec::drive_pty(shell, home.path(), &env, |mut output, input| {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut buf = [0; 8192];
-            while let Ok(n) = output.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let now = Instant::now();
-                // Keep draining through shell and ConPTY shutdown.
-                let _ = tx.send((now, buf[..n].to_vec()));
-            }
-        });
+    let mut drain = None;
+    let sample = zeta_exec::drive_pty(shell, home.path(), &env, |output, input| {
+        let (tx, rx) = mpsc::sync_channel(128);
+        drain = Some(thread::spawn(move || forward(output, tx)));
         let result = (|| {
             let start = settled(&rx, input, start, true)?;
             if trial.overlap {
@@ -329,15 +333,21 @@ fn measure(
                 keys,
                 child: None,
             })
-        })();
+        })()?;
         // Append a redirection to the measured command. Its output verifies the
         // complete edit after the final sample without warming up the first key.
         let check = b" > \"$ZDOTDIR/keybench.buffer\"; (( $+functions[compdef] && $+functions[_zsh_autosuggest_bound_1_self-insert] && $+functions[_zsh_highlight_highlighter_main_paint] && $+widgets[history-substring-search-up] )) && [[ ${history[(r)*history-line-400]} = *history-line-400 ]] && print -r -- $POWERLINE_COMMAND > $ZDOTDIR/keybench.state; print -rl -- \"${_keybench_prefixes[@]}\" > \"$ZDOTDIR/keybench.requests\"; exit 0";
         input.write_all(b"\x1b[200~")?;
         input.write_all(check)?;
         input.write_all(b"\x1b[201~\r")?;
-        result
-    })?;
+        Ok(result)
+    });
+    if let Some(reader) = drain {
+        reader
+            .join()
+            .map_err(|_| io::Error::other("terminal reader failed"))?;
+    }
+    let sample = sample?;
     if fs::read_to_string(home.path().join("keybench.buffer"))?.trim_end() != "history-li" {
         return Err(io::Error::other(
             "the entered command did not reproduce the measured input",
@@ -607,6 +617,33 @@ fn run_trials(
         }
     }
     Ok(pass)
+}
+
+#[cfg(test)]
+#[test]
+fn full_benchmark_queue_drains_without_printing_the_transcript() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let start = Instant::now();
+    let mut stream = &b"private-marker".repeat(4096)[..];
+    forward(&mut stream, tx);
+    assert!(stream.is_empty());
+    let mut input = tempfile::tempfile().unwrap();
+    assert_eq!(
+        settled(&rx, &mut input, start, true)
+            .unwrap_err()
+            .to_string(),
+        "missing or unsettled terminal output"
+    );
+    let (tx, rx) = mpsc::channel();
+    for bytes in [b"abort comp".as_slice(), b"init"] {
+        tx.send((Instant::now(), bytes.to_vec())).unwrap();
+    }
+    assert!(
+        settled(&rx, &mut input, start, true)
+            .unwrap_err()
+            .to_string()
+            .starts_with("compinit rejected")
+    );
 }
 
 #[cfg(test)]

@@ -1,11 +1,10 @@
 //! Run the upstream tests with their own ztst driver, including
 //! %prep, ordered stateful chunks, pattern records, expected failures and %clean.
-use super::build_bins;
+use super::{build_bins, runner};
 use std::{
     env,
     ffi::OsStr,
-    fs,
-    io::{self, BufRead, Write},
+    fs, io,
     path::Path,
     process::{Command, Stdio},
 };
@@ -139,9 +138,8 @@ fn job_output(input: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn filter() -> io::Result<()> {
-    use io::{Read, Write};
-    let mut raw = vec![];
-    io::stdin().read_to_end(&mut raw)?;
+    use io::Write;
+    let raw = runner::read_output(io::stdin().lock())?;
     io::stdout().write_all(&job_output(&raw))
 }
 
@@ -241,38 +239,22 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             } else {
                 target
             };
-            let mut child = Command::new(interpreter)
-                .arg("-f")
+            let mut cmd = Command::new(interpreter);
+            runner::isolate(&mut cmd, work.path());
+            cmd.arg("-f")
                 .arg(&script)
                 .arg(shell_path(&test))
-                .current_dir(work.path())
-                .env("HOME", work.path())
-                .env("ZDOTDIR", work.path())
-                .env("LOCALAPPDATA", work.path())
-                .env("XDG_CACHE_HOME", work.path())
+                .env("ZETA_ZSH_TEST_DIR", &dir)
                 .env("ZETA_TEST_XTASK", shell_path(&env::current_exe()?))
                 .env("ZETA_TEST_ROOT", shell_path(dir.parent().unwrap()))
                 .env("ZETA_TEST_OBJROOT", shell_path(objroot))
                 .env("ZETA_TEST_WORK", shell_path(work.path()))
                 .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                 .env("ZTST_verbose", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let mut reader = io::BufReader::new(child.stdout.take().unwrap());
-            let mut line = Vec::new();
-            let mut last = Vec::new();
-            let stdout = io::stdout();
-            while reader.read_until(b'\n', &mut line)? != 0 {
-                stdout.lock().write_all(&line)?;
-                std::mem::swap(&mut last, &mut line);
-                line.clear();
-            }
-            let status = child.wait()?;
-            let result = outcome(status.code(), &last, &shell_path(&test));
-            if result == Outcome::Failed {
-                println!("{suite} ({label}) failed ({status}).");
-            }
+                .stdin(Stdio::null());
+            let output = runner::capture(&mut cmd, None)?;
+            let result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
+            println!("{suite} ({label}) {result:?} ({})", output.status);
             ok &= result != Outcome::Failed;
             candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
         }

@@ -1,8 +1,42 @@
+use super::runner;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
+
+fn check(name: &str, result: &Output) -> Result<(), String> {
+    if result.status.success()
+        && result
+            .stdout
+            .split(|b| *b == b'\n')
+            .any(|line| line == b"T76-PASS")
+        && result.stderr.is_empty()
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "FAIL {name} ({})",
+            runner::summary(result.status, &result.stdout, &result.stderr)
+        ))
+    }
+}
+
+#[test]
+fn plugin_failure_reports_no_child_output() {
+    let mut result = Output {
+        status: std::process::ExitStatus::default(),
+        stdout: b"private-out\nT76-PASS\n".into(),
+        stderr: b"private-err".into(),
+    };
+    let message = check("fixture", &result).unwrap_err();
+    assert!(message.starts_with("FAIL fixture"));
+    assert!(!message.contains("private"));
+    result.stderr.clear();
+    assert!(check("fixture", &result).is_ok());
+    result.stdout = b"T76-PASS suffix".into();
+    assert!(check("fixture", &result).is_err());
+}
 
 // The fizsh launcher installs these scripts together under its private ZDOTDIR.
 fn fizsh_layout(source: &Path, home: &Path) -> io::Result<()> {
@@ -40,7 +74,7 @@ pub fn run() -> io::Result<bool> {
     let mut passed = 0;
     let mut failed = 0;
     let mut skipped = 0;
-    for (name, entry, check) in [
+    for (name, entry, assertion) in [
         (
             "zsh-autosuggestions",
             "zsh-autosuggestions.plugin.zsh",
@@ -113,11 +147,13 @@ pub fn run() -> io::Result<bool> {
         let plugin = forks.join(name);
         let entry = std::path::absolute(plugin.join(entry))?;
         if !entry.is_file() {
-            println!("FAIL {name} (missing {})", entry.display());
+            println!("FAIL {name} (missing entry point)");
             failed += 1;
             continue;
         }
         let mut cmd = Command::new(&zeta);
+        runner::isolate(&mut cmd, home.path());
+        cmd.env("ZSH_FORKS", std::path::absolute(&forks)?);
         match name {
             "fizsh" => {
                 fizsh_layout(&plugin.join("scripts"), home.path())?;
@@ -126,9 +162,7 @@ pub fn run() -> io::Result<bool> {
             "antigen" => {
                 fs::create_dir_all(home.path().join(".antigen/bundles"))?;
                 cmd.env("ANTIGEN_CACHE", "false")
-                    .env("ADOTDIR", home.path().join(".antigen"))
-                    .env_remove("ANTIGEN_BUNDLES")
-                    .env_remove("ANTIGEN_COMPDUMP");
+                    .env("ADOTDIR", home.path().join(".antigen"));
             }
             "powerline" => {
                 // Exercise the binding's prompt-enabled configuration without a renderer.
@@ -150,40 +184,22 @@ pub fn run() -> io::Result<bool> {
         } else {
             "source \"$T76_ENTRY\" && "
         };
-        let code = format!("setopt zle; zmodload zsh/zle; {load}{{ {check} }} && print T76-PASS");
-        if reference.is_none() {
-            cmd.env_remove("FPATH");
-        }
-        let result = cmd
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env("ZDOTDIR", home.path())
-            .env("ZETA_ZSH_TEST_DIR", &test)
+        let code =
+            format!("setopt zle; zmodload zsh/zle; {load}{{ {assertion} }} && print T76-PASS");
+        cmd.env("ZETA_ZSH_TEST_DIR", &test)
             .env("XDG_CACHE_HOME", home.path().join("cache"))
             .env("LOCALAPPDATA", home.path().join("local"))
-            .env_remove("TMUX")
             .env("TERM", "xterm")
             .env("T76_ENTRY", entry)
             .args([if reference.is_some() { "-ic" } else { "-fic" }, &code])
-            .stdin(Stdio::null())
-            .output()?;
-        if result.status.success()
-            && result
-                .stdout
-                .split(|b| *b == b'\n')
-                .any(|line| line == b"T76-PASS")
-            && result.stderr.is_empty()
-        {
+            .stdin(Stdio::null());
+        let result = runner::capture(&mut cmd, None)?;
+        if let Err(message) = check(name, &result) {
+            println!("{message}");
+            failed += 1;
+        } else {
             println!("PASS {name}");
             passed += 1;
-        } else {
-            println!(
-                "FAIL {name} ({})\n{}{}",
-                result.status,
-                String::from_utf8_lossy(&result.stderr),
-                String::from_utf8_lossy(&result.stdout)
-            );
-            failed += 1;
         }
     }
     println!("{passed} passed, {failed} failed, {skipped} skipped");

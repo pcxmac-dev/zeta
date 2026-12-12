@@ -1,47 +1,53 @@
 mod execution;
 mod keybench;
 mod plugins;
+mod runner;
 mod terminal;
 use std::{
     env,
     ffi::OsString,
-    fs,
-    io::{self, Write},
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     process::{Command, ExitCode, Output, Stdio},
 };
 use xtask::{case_chunks, corpus};
 
 /// The native zsh to compare against: `ZETA_ORACLE_ZSH` (a path inside WSL on Windows), else `zsh`.
-fn native() -> Command {
+fn native(home: &Path) -> Command {
     let zsh = env::var("ZETA_ORACLE_ZSH").unwrap_or_else(|_| "zsh".to_owned());
+    let mut cmd = Command::new(if cfg!(windows) { "wsl.exe" } else { &zsh });
+    runner::isolate(&mut cmd, home);
     if cfg!(windows) {
-        let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", "Ubuntu", "--exec", "env", "LC_ALL=C"])
+        // WSL creates its own environment. Start clean there too and obtain
+        // the absolute Linux spelling of the scratch directory from the shell.
+        cmd.args(["-d", "Ubuntu", "--cd"])
+            .arg(home)
+            .args([
+                "--exec",
+                "/usr/bin/env",
+                "-i",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "LC_ALL=C",
+            ])
             .arg(format!("ZTST_zsh={zsh}"))
+            .args([
+                "/bin/sh",
+                "-c",
+                r#"export HOME="$PWD" ZDOTDIR="$PWD" XDG_CACHE_HOME="$PWD"; exec "$@""#,
+                "sh",
+            ])
             .arg(&zsh);
-        cmd
     } else {
-        let mut cmd = Command::new(&zsh);
         cmd.env("LC_ALL", "C").env("ZTST_zsh", &zsh);
-        cmd
     }
+    cmd
 }
 
-fn check(mut command: Command, code: &[u8]) -> io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let result = child.stdin.take().unwrap().write_all(code);
-    let output = child.wait_with_output()?;
-    if let Err(e) = result
-        && e.kind() != io::ErrorKind::BrokenPipe
-    {
-        return Err(e);
-    }
-    Ok(output)
+fn probe(flags: &str) -> io::Result<bool> {
+    let home = tempfile::tempdir()?;
+    let mut cmd = native(home.path());
+    cmd.args([flags, "-c", ":"]).stdin(Stdio::null());
+    Ok(runner::capture(&mut cmd, None)?.status.success())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,8 +129,7 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
     if chunks.is_empty() {
         return Err(io::Error::other("no oracle cases found"));
     }
-    let probe = native().args(["-fn", "-c", ":"]).output()?;
-    if !probe.status.success() {
+    if !probe("-fn")? {
         return Err(io::Error::other(
             "native zsh probe failed; check access to zsh (WSL Ubuntu on Windows)",
         ));
@@ -132,23 +137,22 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
     let zeta = build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     let mut differences = 0;
     for chunk in &chunks {
-        let mut zsh = native();
+        let oracle_home = tempfile::tempdir()?;
+        let mut zsh = native(oracle_home.path());
         zsh.arg("-fn");
-        let a = check(zsh, &chunk.code)?;
+        let a = runner::capture(&mut zsh, Some(&chunk.code))?;
+        let port_home = tempfile::tempdir()?;
         let mut port = Command::new(&zeta);
+        runner::isolate(&mut port, port_home.path());
         port.env("LC_ALL", "C").arg("-fn");
-        let b = check(port, &chunk.code)?;
+        let b = runner::capture(&mut port, Some(&chunk.code))?;
         if !mode.agrees(&a, &b) {
             differences += 1;
             println!(
-                "{}  zsh status {:?} stderr {:?} stdout {:?}, zeta status {:?} stderr {:?} stdout {:?}",
+                "{}  zsh {}, zeta {}",
                 chunk.id,
-                a.status.code(),
-                String::from_utf8_lossy(&a.stderr),
-                String::from_utf8_lossy(&a.stdout),
-                b.status.code(),
-                String::from_utf8_lossy(&b.stderr),
-                String::from_utf8_lossy(&b.stdout)
+                runner::summary(a.status, &a.stdout, &a.stderr),
+                runner::summary(b.status, &b.stdout, &b.stderr)
             );
         }
     }
@@ -185,6 +189,35 @@ mod tests {
     #[cfg(windows)]
     use std::os::windows::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    #[test]
+    fn native_oracle_uses_the_scratch_profile_on_both_sides_of_wsl() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cmd = native(scratch.path());
+        let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        for key in ["HOME", "ZDOTDIR", "XDG_CACHE_HOME"] {
+            assert_eq!(
+                vars[std::ffi::OsStr::new(key)],
+                Some(scratch.path().as_os_str())
+            );
+        }
+        #[cfg(windows)]
+        {
+            let args: Vec<_> = cmd.get_args().collect();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--cd" && pair[1] == scratch.path())
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "/usr/bin/env" && pair[1] == "-i")
+            );
+            assert!(args.iter().any(|s| {
+                s.to_string_lossy()
+                    .contains(r#"HOME="$PWD" ZDOTDIR="$PWD""#)
+            }));
+        }
+    }
 
     #[test]
     fn cases_compare_only_exit_status() {

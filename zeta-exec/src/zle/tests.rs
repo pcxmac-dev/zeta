@@ -490,9 +490,72 @@ fn file_listing_sorts_literal_names_before_display_quoting() {
     assert!(screen.contains(&rows), "{screen:?}");
 }
 #[test]
+fn plugin_entry_points_use_local_fixtures() {
+    // Exercise the same registration, asynchronous response and widget checks
+    // without running files from any plugin checkout.
+    let tmp = tempdir().unwrap();
+    for (name, setup) in [
+        (
+            "zsh-autosuggestions",
+            r#"
+            _zsh_autosuggest_strategy_history() { suggestion=${history[(r)$1*]} }
+            _zsh_autosuggest_async_response() {
+                local line
+                read -u "$1" line
+                POSTDISPLAY=${line#$BUFFER}
+                zle -F "$1"
+            }
+            _zsh_autosuggest_bound_1_self-insert() {
+                zle .self-insert
+                _zsh_autosuggest_strategy_history "$BUFFER"
+                POSTDISPLAY=${suggestion#$BUFFER}
+            }
+            _zsh_autosuggest_start() { zle -N self-insert _zsh_autosuggest_bound_1_self-insert }
+        "#,
+        ),
+        (
+            "zsh-syntax-highlighting",
+            r#"
+            _zsh_highlight_highlighter_main_paint() { region_highlight=('0 5 fg=green') }
+            zle -N zle-line-pre-redraw _zsh_highlight_highlighter_main_paint
+            preexec_functions+=(_zsh_highlight_preexec_hook)
+        "#,
+        ),
+        ("zsh-completions", "fpath+=(zsh-completions/src)"),
+    ] {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join(format!("{name}.plugin.zsh")), setup).unwrap();
+    }
+    plugin_entry_points(tmp.path());
+}
+
+#[test]
+#[ignore = "explicit integration with trusted sibling plugin checkouts"]
 fn plugin_entry_points_from_the_sibling_checkouts() {
     let testdir = xtask::test_dir().canonicalize().unwrap();
     let forks = testdir.parent().unwrap().parent().unwrap();
+    plugin_entry_points(forks);
+    compinit_with_plugin(&forks.join("zsh-completions"));
+}
+
+fn plugin_session(home: &std::path::Path) -> Interactive {
+    let mut s = session();
+    let mut env = platform::Environment::inherited();
+    for name in env.names().map(str::to_owned).collect::<Vec<_>>() {
+        env.remove(&name);
+    }
+    for key in ["HOME", "ZDOTDIR", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        env.set(key, home.as_os_str());
+    }
+    env.set("ZETA_NO_CACHE", "1".as_ref());
+    *s.shell = crate::runtime_from_environment("zsh", home.into(), &[], env);
+    s.shell.options.insert("interactive");
+    s.shell.options.insert("hashdirs");
+    s
+}
+
+fn plugin_entry_points(forks: &std::path::Path) {
     for (plugin, checks) in [
         (
             "zsh-autosuggestions",
@@ -515,10 +578,14 @@ fn plugin_entry_points_from_the_sibling_checkouts() {
         ),
     ] {
         let entry = forks.join(plugin).join(format!("{plugin}.plugin.zsh"));
-        if !entry.exists() {
-            continue;
-        }
-        let mut s = session();
+        assert!(entry.is_file(), "missing plugin fixture for {plugin}");
+        let home = tempdir().unwrap();
+        let mut s = plugin_session(home.path());
+        assert_eq!(
+            s.shell.environment.get("HOME"),
+            Some(home.path().as_os_str())
+        );
+        assert!(s.shell.environment.get("HISTFILE").is_none());
         s.shell.cwd = forks.into();
         eval(
             &mut s,
@@ -615,7 +682,23 @@ fn prompt_substitution_and_percent_escapes_can_be_controlled_independently() {
 
 #[test]
 fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
-    let mut s = session();
+    let plugin = tempdir().unwrap();
+    let src = plugin.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        plugin.path().join("zsh-completions.plugin.zsh"),
+        "fpath+=(./src)",
+    )
+    .unwrap();
+    fs::write(
+        src.join("_hello"),
+        "_arguments '--traditional[use traditional mode]'",
+    )
+    .unwrap();
+    compinit_with_plugin(plugin.path());
+}
+
+fn compinit_with_plugin(plugins: &std::path::Path) {
     let root = xtask::test_dir().canonicalize().unwrap();
     let dir = root.parent().unwrap().join("Completion");
     let dir = dir
@@ -625,7 +708,7 @@ fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
         .trim_start_matches("//?/")
         .replace('\'', "'\\''");
     let tmp = tempdir().unwrap();
-    s.shell.cwd = tmp.path().into();
+    let mut s = plugin_session(tmp.path());
     eval(
         &mut s,
         &format!(
@@ -699,23 +782,15 @@ fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
         );
     }
     assert_eq!(output(&s, 2), "");
-    let plugins = root
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("zsh-completions");
-    if plugins.is_dir() {
-        s.shell.cwd = plugins;
-        eval(
-            &mut s,
-            "source ./zsh-completions.plugin.zsh; autoload -Uz _hello; compdef _hello hello",
-        );
-        let mut t = Scripted::default();
-        t.keys(b"hello --trad\t");
-        assert_eq!(play(&mut s, &mut t, false).0, "hello --traditional ");
-        assert_eq!(output(&s, 2), "");
-    }
+    s.shell.cwd = plugins.into();
+    eval(
+        &mut s,
+        "source ./zsh-completions.plugin.zsh; autoload -Uz _hello; compdef _hello hello",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"hello --trad\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "hello --traditional ");
+    assert_eq!(output(&s, 2), "");
 }
 #[test]
 fn user_widget_parameters_are_live_and_scoped() {

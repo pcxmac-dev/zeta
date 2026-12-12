@@ -1,5 +1,5 @@
 // Follows zsh Test/ztst.zsh's %test status and stream records. See LICENSE.md.
-use super::{build_bins, native};
+use super::{build_bins, native, probe, runner};
 use std::{
     collections::BTreeMap,
     env, fs, io,
@@ -353,7 +353,7 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
     if case.title == "FUNCTION_ARGZERO option" {
         cmd.arg("(anon)");
     }
-    Ok(cmd.stdin(input).output()?.into())
+    Ok(runner::capture(cmd.stdin(input), None)?.into())
 }
 
 pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
@@ -378,7 +378,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     if cases.is_empty() {
         return Err(io::Error::other("no execution cases found"));
     }
-    if compare && !native().args(["-f", "-c", ":"]).status()?.success() {
+    if compare && !probe("-f")? {
         return Err(io::Error::other("native zsh probe failed"));
     }
     let bins = build_bins(true)?;
@@ -402,9 +402,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
     for case in &cases {
         let working = tempdir()?;
         let mut port = Command::new(&zeta);
-        for name in ["HOME", "ZDOTDIR", "LOCALAPPDATA", "XDG_CACHE_HOME"] {
-            port.env(name, working.path());
-        }
+        runner::isolate(&mut port, working.path());
         port.arg("-f");
         port.env("PATH", &path)
             .env("LC_ALL", "C")
@@ -426,7 +424,7 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
                 }
             }
-            let mut zsh = native();
+            let mut zsh = native(working.path());
             zsh.arg("-f");
             oracle = collect(zsh, case, working.path())?;
             &oracle
@@ -451,15 +449,11 @@ pub(super) fn run(compare: bool, custom: Option<PathBuf>) -> io::Result<bool> {
             passed += 1;
         } else {
             eprintln!(
-                "{} {}: expected status {}, stdout {:?}, stderr {:?}; got status {}, stdout {:?}, stderr {:?}",
+                "{} {}: expected {}, got {}",
                 case.id,
                 case.title,
-                expected.status,
-                String::from_utf8_lossy(&expected.stdout),
-                String::from_utf8_lossy(&expected.stderr),
-                result.status,
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
+                runner::summary(expected.status, &expected.stdout, &expected.stderr),
+                runner::summary(result.status, &result.stdout, &result.stderr)
             );
         }
     }

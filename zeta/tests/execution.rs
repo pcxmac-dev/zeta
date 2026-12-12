@@ -1,3 +1,4 @@
+mod common;
 use std::{
     fs,
     process::{Command, Output},
@@ -8,11 +9,43 @@ fn shell_command() -> Command {
     thread_local! { static HOME: tempfile::TempDir = tempdir().unwrap(); }
     HOME.with(|home| {
         let mut command = Command::new(SHELL);
-        for name in ["HOME", "ZDOTDIR", "LOCALAPPDATA", "XDG_CACHE_HOME"] {
-            command.env(name, home.path());
-        }
+        common::isolate(&mut command, home.path());
         command
     })
+}
+
+#[test]
+fn cli_fixture_discards_parent_history_trace_and_startup_settings() {
+    let home = tempdir().unwrap();
+    let parent = tempdir().unwrap();
+    let mut cmd = Command::new(SHELL);
+    for name in [
+        "HISTFILE",
+        "ZETA_TRACE_KEYS",
+        "FPATH",
+        "ZETA_FPATH",
+        "ZDOTDIR",
+    ] {
+        cmd.env(name, parent.path());
+    }
+    cmd.env("SAVEHIST", "10");
+    common::isolate(&mut cmd, home.path());
+    let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+    for name in [
+        "HISTFILE",
+        "SAVEHIST",
+        "ZETA_TRACE_KEYS",
+        "FPATH",
+        "ZETA_FPATH",
+    ] {
+        assert!(!vars.contains_key(std::ffi::OsStr::new(name)), "{name}");
+    }
+    for name in ["HOME", "ZDOTDIR", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        assert_eq!(
+            vars[std::ffi::OsStr::new(name)],
+            Some(home.path().as_os_str())
+        );
+    }
 }
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))

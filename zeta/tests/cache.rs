@@ -1,14 +1,16 @@
+mod common;
 use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    time::{Duration, Instant, SystemTime},
+    time::SystemTime,
 };
 
 struct Fixture {
     home: tempfile::TempDir,
     root: PathBuf,
+    capture: fn(&mut Command) -> std::io::Result<Output>,
 }
 
 impl Fixture {
@@ -18,33 +20,23 @@ impl Fixture {
             .path()
             .join(if cfg!(windows) { "zeta/cache" } else { "zeta" });
         fs::write(home.path().join("src"), "print cached").unwrap();
-        Self { home, root }
+        Self {
+            home,
+            root,
+            capture: Command::output,
+        }
     }
 
     fn run(&self, args: &[&str], disabled: bool) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zeta"));
-        for var in ["HOME", "ZDOTDIR", "LOCALAPPDATA", "XDG_CACHE_HOME"] {
-            command.env(var, self.home.path());
-        }
-        let mut child = command
+        common::isolate(&mut command, self.home.path());
+        // Command::output drains both pipes while waiting for a graceful exit.
+        command
             .current_dir(self.home.path())
             .env("ZETA_NO_CACHE", if disabled { "1" } else { "0" })
             .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("shell did not exit while another process held the file");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let out = child.wait_with_output().unwrap();
+            .stdin(Stdio::null());
+        let out = (self.capture)(&mut command).unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(out.stderr.is_empty(), "{out:?}");
         out
@@ -71,6 +63,25 @@ impl Fixture {
         assert!(entries.next().is_none());
         entry
     }
+}
+
+#[test]
+fn cache_fixture_uses_one_capture_for_both_pipes_and_status() {
+    let mut f = Fixture::new();
+    f.capture = |cmd| {
+        assert_eq!(cmd.get_args().next().unwrap(), "--clear-cache");
+        let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            vars[std::ffi::OsStr::new("HOME")],
+            cmd.get_current_dir().map(Path::as_os_str)
+        );
+        Ok(Output {
+            status: std::process::ExitStatus::default(),
+            stdout: vec![b'x'; 256 * 1024],
+            stderr: Vec::new(),
+        })
+    };
+    assert_eq!(f.run(&["--clear-cache"], false).stdout.len(), 256 * 1024);
 }
 
 #[test]
