@@ -118,7 +118,32 @@ fn reset_prompt_reexpands_both_sides_during_the_current_edit() {
 }
 
 #[test]
-fn keymap_select_reports_each_vi_switch_and_does_not_recurse() {
+fn keymap_change_runs_the_hook_before_the_caller_continues() {
+    let (_dir, mut s) = session();
+    eval(
+        &mut s,
+        r#"
+        trace=''
+        zle-keymap-select() {
+            trace+="[$1->$KEYMAP]"
+            if [[ $KEYMAP = emacs ]]; then zle -K viins; fi
+        }
+        zle -N zle-keymap-select
+        go() { zle -K vicmd; zle -K emacs; saved=$trace }
+        zle -N go
+        bindkey '^T' go
+    "#,
+    );
+    let mut term = PromptTerminal::new(b"\x14\x04", 40);
+    s.edit(&mut term).unwrap();
+    assert_eq!(
+        s.shell.get("saved").unwrap().scalar(),
+        b"[main->vicmd][vicmd->emacs][emacs->viins]"
+    );
+}
+
+#[test]
+fn keymap_select_reports_each_vi_switch_including_insert_as_main() {
     let (_dir, mut s) = session();
     eval(
         &mut s,
@@ -140,7 +165,7 @@ fn keymap_select_reports_each_vi_switch_and_does_not_recurse() {
     s.edit(&mut term).unwrap();
     assert_eq!(
         s.shell.get("changes").unwrap().scalar(),
-        b"[1,main,vicmd][1,vicmd,viins][1,viins,emacs][1,viins,vicmd][1,vicmd,viins]"
+        b"[1,main,vicmd][1,vicmd,main][1,main,emacs][1,emacs,viins][1,viins,vicmd][1,vicmd,main]"
     );
 }
 
@@ -184,7 +209,79 @@ fn right_prompt_respects_the_indent_parameter() {
         let output = String::from_utf8_lossy(&term.output);
         let expected = format!("L{}R", " ".repeat(spaces));
         assert!(output.contains(&expected), "indent {value}: {output:?}");
+        if matches!(value, "0" | "-2") {
+            let parked = format!("L{}R\r\r\x1b[1C", " ".repeat(10));
+            assert!(
+                output.contains(&parked),
+                "indent {value} leaves the cursor on the last column: {output:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn right_prompt_indent_is_read_on_every_refresh() {
+    let (_scratch, mut s) = session();
+    eval(
+        &mut s,
+        r#"
+        PS1=L RPS1=R ZLE_RPROMPT_INDENT=4
+        refresh() {
+            ZLE_RPROMPT_INDENT=0
+            zle -R
+            unset ZLE_RPROMPT_INDENT
+            zle -R
+        }
+        zle -N refresh
+        bindkey '^T' refresh
+    "#,
+    );
+    let mut term = PromptTerminal::new(b"\x14\x04", 12);
+    s.edit(&mut term).unwrap();
+    let output = String::from_utf8_lossy(&term.output);
+    // Width 12. Indent 4 places R at column 7, so the following cells are
+    // rewritten in place: four spaces reach indent 0, then column 10 is indent 1.
+    assert!(
+        output.contains("\x1b[7C    R"),
+        "zle -R kept the old indent: {output:?}"
+    );
+    assert!(
+        output.contains("\x1b[10CR\x1b[K"),
+        "unset indent did not return to one column: {output:?}"
+    );
+}
+
+#[test]
+fn reset_prompt_expands_for_the_terminal_width() {
+    let (_scratch, mut s) = session();
+    eval(
+        &mut s,
+        r#"
+        setopt promptsubst
+        PS1=OLD
+        refresh() {
+            unset COLUMNS
+            PS1='C${COLUMNS}C'
+            zle reset-prompt
+            PS1='%-90(l.WIDE.NARROW)'
+            zle reset-prompt
+        }
+        zle -N refresh
+        bindkey '^T' refresh
+    "#,
+    );
+    let mut term = PromptTerminal::new(b"\x14\x04", 100);
+    s.edit(&mut term).unwrap();
+    let output = String::from_utf8_lossy(&term.output);
+    assert!(
+        output.contains("C100C"),
+        "prompt expanded without the terminal width: {output:?}"
+    );
+    assert!(
+        output.contains("WIDE"),
+        "percent width did not follow the terminal: {output:?}"
+    );
+    assert_eq!(s.shell.get("COLUMNS").unwrap().scalar(), b"100");
 }
 
 #[test]

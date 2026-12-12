@@ -33,14 +33,15 @@ pub use terminal::{Console, Input, Terminal};
 
 // A normal refresh reuses the current prompts. Only reset-prompt supplies
 // new expansions, including when a widget asks to paint before it returns.
+// The right-prompt indent is sampled when the repaint is built.
 struct EditorPrompts {
     left: String,
     right: String,
-    indent: usize,
 }
 pub(super) struct Repaint {
     frame: Redisplay,
     prompts: Option<EditorPrompts>,
+    indent: usize,
 }
 type TerminalPaint<'a> = dyn FnMut(&mut dyn Terminal, Repaint) -> io::Result<()> + Send + 'a;
 type Paint<'a> = dyn Fn(Repaint) -> io::Result<()> + Sync + 'a;
@@ -166,10 +167,16 @@ impl Shell<'_> {
         }
     }
     fn editor_dimensions(&mut self, (cols, rows): (usize, usize)) {
+        self.terminal_size = Some((cols, rows));
         for (name, size) in [("COLUMNS", cols), ("LINES", rows)] {
             self.variables.get_or_default(name).data =
                 crate::Data::Scalar(size.to_string().into_bytes());
         }
+    }
+    fn rprompt_indent(&mut self) -> usize {
+        self.setting("ZLE_RPROMPT_INDENT", "1")
+            .parse::<isize>()
+            .map_or(1, |value| value.max(0) as usize)
     }
     fn setting(&mut self, name: &str, default: &str) -> String {
         self.get(name).map_or_else(
@@ -198,15 +205,7 @@ impl Shell<'_> {
     fn editor_prompts(&mut self, columns: usize, fds: &Descriptors) -> EditorPrompts {
         let continuation = !self.editor.as_ref().unwrap().prebuffer.is_empty();
         let (left, right) = self.prompts(continuation, columns, fds);
-        let indent = self
-            .setting("ZLE_RPROMPT_INDENT", "1")
-            .parse::<isize>()
-            .map_or(1, |value| value.max(0) as usize);
-        EditorPrompts {
-            left,
-            right,
-            indent,
-        }
+        EditorPrompts { left, right }
     }
     fn substitute_prompt(&mut self, text: String, fds: &Descriptors) -> String {
         if !self.options.contains_id(opt!("promptsubst")) {
@@ -497,7 +496,21 @@ impl Shell<'_> {
                 if self.keymaps.get(&key).is_none() {
                     return Err(Fault::error("no such keymap"));
                 }
-                self.editor.as_mut().unwrap().map = key.into_owned();
+                let key = key.into_owned();
+                let old = {
+                    let editor = self.editor.as_mut().unwrap();
+                    if editor.map == key {
+                        None
+                    } else {
+                        Some(std::mem::replace(&mut editor.map, key))
+                    }
+                };
+                let Some(old) = old else {
+                    return Ok(0);
+                };
+                // selectkeymap runs zle-keymap-select before it returns, and a
+                // change made by the hook goes through here again.
+                self.note_keymap(old, fds);
                 Ok(0)
             }
             b"-R" => self.refresh_editor(None),
@@ -525,10 +538,12 @@ impl Shell<'_> {
     }
     fn refresh_editor(&mut self, prompts: Option<EditorPrompts>) -> Result<i32> {
         if let Some(output) = self.widget_refresh.clone() {
+            let indent = self.rprompt_indent();
             let last_prompt = self.options.contains("alwayslastprompt");
             let frame = Repaint {
                 frame: Redisplay::take(self.editor.as_mut().unwrap(), last_prompt),
                 prompts,
+                indent,
             };
             match output {
                 Refresh::Direct(draw) => draw(frame)?,
@@ -544,6 +559,44 @@ impl Shell<'_> {
             }
         }
         Ok(0)
+    }
+    fn note_keymap(&mut self, old: String, fds: &Descriptors) {
+        let unchanged = self.editor.as_ref().is_none_or(|editor| editor.map == old);
+        if unchanged || !self.widgets.contains_key("zle-keymap-select") {
+            return;
+        }
+        if self.widget_refresh.is_some() {
+            let status = self.last;
+            let pipeline = self.pipeline.clone();
+            if let Err(error) = self.invoke("zle-keymap-select", &[old.into_bytes()], fds) {
+                self.report(error, fds, None);
+            }
+            self.last = status;
+            self.pipeline = pipeline;
+        } else if self.pending_keymap.is_none() {
+            self.pending_keymap = Some(old);
+        }
+    }
+    // Vi text entry selects main, the same name startvitext uses. Explicit
+    // `zle -K viins` does not come through here.
+    fn settle_vi_insert(&mut self, widget: &str, previous: &str) {
+        let text_entry = matches!(
+            widget,
+            "vi-insert"
+                | "vi-add-next"
+                | "vi-insert-bol"
+                | "vi-add-eol"
+                | "vi-replace"
+                | "vi-open-line-above"
+                | "vi-open-line-below"
+                | "vi-change-eol"
+                | "vi-substitute"
+                | "vi-change-whole-line"
+        );
+        let editor = self.editor.as_mut().unwrap();
+        if editor.map == "viins" && (text_entry || previous != "viins") {
+            editor.map = "main".into();
+        }
     }
     fn keymap_select(
         &mut self,
@@ -570,17 +623,11 @@ impl Shell<'_> {
         term: &mut impl Terminal,
         paint: &mut TerminalPaint<'_>,
     ) {
-        if self.widgets.contains_key(name) {
-            let old_map =
-                (name != "zle-keymap-select").then(|| self.editor.as_ref().unwrap().map.clone());
-            if let Err(error) =
+        if self.widgets.contains_key(name)
+            && let Err(error) =
                 self.with_refresh(|sh| sh.invoke(name, args, fds), term, &mut *paint)
-            {
-                self.report(error, fds, None);
-            }
-            if let Some(old) = old_map {
-                self.keymap_select(old, fds, term, paint);
-            }
+        {
+            self.report(error, fds, None);
         }
     }
     // A shell widget can refresh the screen and then block in read -k.
@@ -635,7 +682,13 @@ impl Shell<'_> {
         } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
             self.complete(&base, Some(&func), fds)
         } else if w.trim_start_matches('.') == "reset-prompt" {
-            let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+            // Expand for the terminal width zrefresh uses, not a stale COLUMNS.
+            let columns = if let Some(size) = self.terminal_size {
+                self.editor_dimensions(size);
+                size.0
+            } else {
+                80
+            };
             let prompts = self.editor_prompts(columns, fds);
             self.refresh_editor(Some(prompts))
         } else if completion::widget(w.trim_start_matches('.')) {
@@ -663,15 +716,24 @@ impl Shell<'_> {
                 _ => Ok(i32::from(!magic)),
             }
         } else {
+            let previous_map = self.editor.as_ref().unwrap().map.clone();
             let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
-            let s = &mut *self.state;
-            Ok(i32::from(!s.editor.as_mut().unwrap().builtin(
-                w.trim_start_matches('.'),
-                args,
-                &s.history,
-                &words,
-                s.options.contains("extendedglob"),
-            )))
+            let extended = self.options.contains("extendedglob");
+            let name = w.trim_start_matches('.');
+            let code = {
+                let s = &mut *self.state;
+                i32::from(
+                    !s.editor
+                        .as_mut()
+                        .unwrap()
+                        .builtin(name, args, &s.history, &words, extended),
+                )
+            };
+            self.settle_vi_insert(name, &previous_map);
+            if self.editor.as_ref().unwrap().map != previous_map {
+                self.note_keymap(previous_map, fds);
+            }
+            Ok(code)
         };
         self.editor.as_mut().unwrap().widget = previous;
         result
@@ -759,7 +821,6 @@ fn perform<T: Terminal>(
             }
         }
         dispatched = true;
-        let old_map = shell.editor.as_ref().unwrap().map.clone();
         let result = shell.with_refresh(
             |sh| {
                 if *widget {
@@ -775,7 +836,6 @@ fn perform<T: Terminal>(
             shell.report(e, fds, None);
             shell.fd_handlers.remove(&fd);
         }
-        shell.keymap_select(old_map, fds, t, &mut paint);
     }
     let beep = shell.options.contains_id(opt!("beep"));
     let zbeep = shell.get("ZBEEP").map(|v| v.scalar());
@@ -805,6 +865,10 @@ fn perform<T: Terminal>(
             e.record_literal(&bytes);
             let old_map = e.map.clone();
             let ok = e.literal(&w, c);
+            // A completed vi-change enters insert through main, not viins.
+            if e.map == "viins" && old_map != "viins" {
+                e.map = "main".into();
+            }
             e.finish_change(ok);
             if !ok {
                 bell(t)?;
@@ -1066,7 +1130,6 @@ fn perform<T: Terminal>(
         let text = decoder.paste(t, &keys)?;
         shell.editor.as_mut().unwrap().insert(&text);
     } else {
-        let old_map = shell.editor.as_ref().unwrap().map.clone();
         let result = if shell.widgets.contains_key(&w)
             || w.trim_start_matches('.') == "reset-prompt"
             || shell.completion_widgets.contains_key(&w)
@@ -1084,7 +1147,9 @@ fn perform<T: Terminal>(
         if code != 0 {
             bell(t)?;
         }
-        shell.keymap_select(old_map, fds, t, &mut paint);
+        if let Some(old) = shell.pending_keymap.take() {
+            shell.keymap_select(old, fds, t, &mut paint);
+        }
     }
     shell.last = status;
     shell.pipeline = pipeline;
@@ -1184,7 +1249,7 @@ impl Interactive {
                         &mut display,
                         &prompts.left,
                         &prompts.right,
-                        prompts.indent,
+                        update.indent,
                     )
                 };
                 self.shell
@@ -1197,6 +1262,7 @@ impl Interactive {
                     editor.queued = decoder.queued();
                     self.shell
                         .editor_hook("zle-line-pre-redraw", &[], &self.fds, term, &mut paint);
+                    let indent = self.shell.rprompt_indent();
                     let last_prompt = self.shell.options.contains_id(opt!("alwayslastprompt"));
                     let e = self.shell.editor.as_mut().unwrap();
                     let frame = Redisplay::take(e, last_prompt);
@@ -1205,6 +1271,7 @@ impl Interactive {
                         Repaint {
                             frame,
                             prompts: None,
+                            indent,
                         },
                     )?;
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
