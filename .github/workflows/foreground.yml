@@ -18,6 +18,14 @@ jobs:
           repository: pcxmac-dev/zsh
           ref: a37653f18db2cc0cc05378b3d6d21d95bcd6f7de
           path: upstream
+      # The Windows workspace is on D:, where BUILTIN\Users may add files to
+      # every folder; fpath discovery (compaudit's rule) rightly refuses such
+      # a tree, so name the fixture's function folders explicitly there.
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          r="$GITHUB_WORKSPACE/upstream"
+          echo "ZETA_FPATH=$r/Functions/Misc;$r/Functions/VCS_Info;$r/Functions/VCS_Info/Backends;$r/Completion;$r/Completion/Base/Core;$r/Completion/Base/Utility" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo build --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
