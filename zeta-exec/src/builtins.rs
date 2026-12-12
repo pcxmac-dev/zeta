@@ -2828,7 +2828,7 @@ impl Shell<'_> {
             for name in names {
                 let (key, invert) = option_key(name);
                 let enabled = self.options.contains(key) != invert;
-                let default = option_default(name, &self.emulation);
+                let default = option_default(name, self.emulation);
                 if ksh {
                     let label = if default {
                         format!("no{name}")

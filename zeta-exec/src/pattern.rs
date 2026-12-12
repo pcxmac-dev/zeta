@@ -816,7 +816,11 @@ impl CacheGen {
             .find(|(g, _)| *g == group)
             .and_then(|(_, m)| m.get(source))
     }
-    fn remove_entry(&mut self, group: (bool, Flags), source: &[u8]) -> Option<(Box<[u8]>, Pattern)> {
+    fn remove_entry(
+        &mut self,
+        group: (bool, Flags),
+        source: &[u8],
+    ) -> Option<(Box<[u8]>, Pattern)> {
         let (_, map) = self.groups.iter_mut().find(|(g, _)| *g == group)?;
         let entry = map.remove_entry(source)?;
         self.count -= 1;
@@ -1154,9 +1158,17 @@ fn pattern_cache_caches_static_classes_separates_options_and_bypasses_dynamic_cl
     assert!(!sh.compile_pattern(b"[[:WORD:]]").unwrap().matches(b"-"));
 
     sh.evaluate(b"IFS=$' \\t'", "test", &fds).unwrap();
-    assert!(sh.compile_pattern(b"[[:IFSSPACE:]]").unwrap().matches(b"\t"));
+    assert!(
+        sh.compile_pattern(b"[[:IFSSPACE:]]")
+            .unwrap()
+            .matches(b"\t")
+    );
     sh.evaluate(b"IFS=' '", "test", &fds).unwrap();
-    assert!(!sh.compile_pattern(b"[[:IFSSPACE:]]").unwrap().matches(b"\t"));
+    assert!(
+        !sh.compile_pattern(b"[[:IFSSPACE:]]")
+            .unwrap()
+            .matches(b"\t")
+    );
 }
 
 #[cfg(test)]

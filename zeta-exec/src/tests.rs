@@ -4236,6 +4236,9 @@ fn release_profile_enables_fat_lto_and_keeps_unwinding() {
             .iter()
             .any(|line| line.trim() == r#"panic = "abort""#)
     );
+}
+
+#[test]
 fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
     expect(
         "zmodload zsh/zutil zsh/datetime; zmodload; zmodload -L",
