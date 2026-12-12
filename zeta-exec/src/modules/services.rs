@@ -326,7 +326,7 @@ impl Shell<'_> {
                     .chain(self.modules.builtin_names())
                     .map(|n| (n, "defined")),
             ),
-            "modules" => assoc(self.modules.loaded.keys().map(|n| (n.as_str(), "loaded"))),
+            "modules" => assoc(self.modules.loaded_names().map(|n| (n, "loaded"))),
             "widgets" => {
                 let mut map: BTreeMap<_, _> = zle::builtin_widgets()
                     .map(|n| (n.as_bytes().to_vec(), b"builtin".to_vec()))
@@ -520,28 +520,38 @@ impl Shell<'_> {
             _ => return Err(wrong()),
         }))
     }
-    pub(crate) fn module_builtin(
+    pub(crate) fn module_builtin_id(
         &mut self,
+        id: builtins::BuiltinId,
         name: &str,
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        match name {
-            "zpty" => self.zpty(args, fds),
-            "compdescribe" | "compgroups" | "comptags" | "comptry" | "compvalues"
-            | "comparguments" | "compfiles" | "compquote" => self.computil(name, args, fds),
-            "compadd" | "compset" => self.completion_builtin(name, args, fds),
-            "zregexparse" => self.zregexparse(args, fds),
-            "zformat" => self.zformat(args, fds).map_err(|e| Fault {
+        use builtins::BuiltinId;
+        match id {
+            BuiltinId::Zpty => self.zpty(args, fds),
+            BuiltinId::Compdescribe
+            | BuiltinId::Compgroups
+            | BuiltinId::Comptags
+            | BuiltinId::Comptry
+            | BuiltinId::Compvalues
+            | BuiltinId::Comparguments
+            | BuiltinId::Compfiles
+            | BuiltinId::Compquote => self.computil(name, args, fds),
+            BuiltinId::Compadd | BuiltinId::Compset => self.completion_builtin(name, args, fds),
+            BuiltinId::Zregexparse => self.zregexparse(args, fds),
+            BuiltinId::Zformat => self.zformat(args, fds).map_err(|e| Fault {
                 builtin: Some("zformat"),
                 ..e
             }),
-            "zstyle" => self.zstyle(args, fds),
-            "zparseopts" => self.zparseopts(args, fds),
-            "strftime" => self.strftime(args, fds),
-            "sysopen" => self.sysopen(args, fds),
-            "sysread" | "syswrite" | "sysseek" => self.sysio(name, args, fds),
-            "syserror" => {
+            BuiltinId::Zstyle => self.zstyle(args, fds),
+            BuiltinId::Zparseopts => self.zparseopts(args, fds),
+            BuiltinId::Strftime => self.strftime(args, fds),
+            BuiltinId::Sysopen => self.sysopen(args, fds),
+            BuiltinId::Sysread | BuiltinId::Syswrite | BuiltinId::Sysseek => {
+                self.sysio(name, args, fds)
+            }
+            BuiltinId::Syserror => {
                 let [code] = args else {
                     return Err(Fault::error("errno required"));
                 };
@@ -553,7 +563,7 @@ impl Shell<'_> {
                 )?;
                 Ok(0)
             }
-            "echoti" => {
+            BuiltinId::Echoti => {
                 let [cap] = args else {
                     return Err(Fault::error("capability name required"));
                 };
