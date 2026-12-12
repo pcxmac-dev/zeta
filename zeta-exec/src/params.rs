@@ -382,8 +382,8 @@ impl Shell<'_> {
         let sign = if value < 0 { "-" } else { "" };
         let mut text = sign.to_owned();
         if prefix {
-            match (self.options.contains("cbases"), base) {
-                (true, 8) if self.options.contains("octalzeroes") => text.push('0'),
+            match (self.options.contains_id(opt!("cbases")), base) {
+                (true, 8) if self.options.contains_id(opt!("octalzeroes")) => text.push('0'),
                 (true, 16) => text.push_str("0x"),
                 _ => text.push_str(&format!("{base}#")),
             }
@@ -598,7 +598,7 @@ impl Shell<'_> {
             "?" | "status" => self.last.to_string(),
             "#" | "ARGC" => self.positional.len().to_string(),
             "@" | "*" | "argv" => return Some(Data::Array(self.positional.clone())),
-            "0" if self.options.contains("posixargzero") => {
+            "0" if self.options.contains_id(opt!("posixargzero")) => {
                 return Some(Data::Scalar(self.invocation_name.clone()));
             }
             "0" => return Some(Data::Scalar(self.argzero.clone())),
@@ -607,17 +607,17 @@ impl Shell<'_> {
             "!" => self.last_pid.to_string(),
             "-" => {
                 let mut flags = String::from("569F");
-                if self.options.contains("ignorebraces") {
+                if self.options.contains_id(opt!("ignorebraces")) {
                     flags.push('I');
                 }
                 flags.push('X');
-                for (key, f) in [
-                    ("allexport", 'a'),
-                    ("norcs", 'f'),
-                    ("nounset", 'u'),
-                    ("shwordsplit", 'y'),
+                for (id, f) in [
+                    (opt!("allexport"), 'a'),
+                    (opt!("norcs"), 'f'),
+                    (opt!("nounset"), 'u'),
+                    (opt!("shwordsplit"), 'y'),
                 ] {
-                    if self.options.contains(key) {
+                    if self.options.contains_id(id) {
                         flags.push(f);
                     }
                 }
@@ -647,7 +647,7 @@ impl Shell<'_> {
             }
             "LINENO" => self.line.to_string(),
             "KEYTIMEOUT" | "WORDCHARS"
-                if self.options.contains("interactive")
+                if self.options.contains_id(opt!("interactive"))
                     && !self.variables.contains_key(name)
                     && self.environment.get(name).is_none() =>
             {
@@ -913,8 +913,8 @@ impl Shell<'_> {
         if let Some(&storage) = prompts.first() {
             return self.variables.get(name).cloned().unwrap_or_else(|| {
                 let default = match storage {
-                    "PS1" if self.options.contains("interactive") => "%m%# ",
-                    "PS2" if self.options.contains("interactive") => "%_> ",
+                    "PS1" if self.options.contains_id(opt!("interactive")) => "%m%# ",
+                    "PS2" if self.options.contains_id(opt!("interactive")) => "%_> ",
                     "PS3" => "?# ",
                     "PS4" => "+%N:%i> ",
                     _ => "",
@@ -1105,7 +1105,7 @@ impl Shell<'_> {
             && let Ok(i) = name.parse::<usize>()
         {
             let slot = if i == 0 {
-                if self.options.contains("posixargzero") {
+                if self.options.contains_id(opt!("posixargzero")) {
                     return Err(Fault::error("read-only variable: 0"));
                 }
                 &mut self.argzero
@@ -1141,7 +1141,7 @@ impl Shell<'_> {
                     .is_some_and(|p| p.reference_depth.is_some())
             })
             && !matches!(data, Data::Array(_))
-            && !self.options.contains("allexport")
+            && !self.options.contains_id(opt!("allexport"))
             && let Some(p) = self.variables.get(name)
             && !p.readonly
             && !p.unset
@@ -1188,7 +1188,7 @@ impl Shell<'_> {
                 ));
             }
         }
-        param.exported |= self.options.contains("allexport");
+        param.exported |= self.options.contains_id(opt!("allexport"));
         if param.readonly && param.unset {
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"
@@ -1201,7 +1201,7 @@ impl Shell<'_> {
             && matches!(param.data, Data::Association(_))
             && matches!(data, Data::Scalar(_))
             && !param.live_options
-            && !self.options.contains("ksharrays")
+            && !self.options.contains_id(opt!("ksharrays"))
         {
             param.data = Data::default();
         }
@@ -1211,7 +1211,8 @@ impl Shell<'_> {
                 None
             }
             (Data::Array(_), None)
-                if matches!(data, Data::Scalar(_)) && self.options.contains("ksharrays") =>
+                if matches!(data, Data::Scalar(_))
+                    && self.options.contains_id(opt!("ksharrays")) =>
             {
                 Some("0")
             }
@@ -1425,8 +1426,8 @@ impl Shell<'_> {
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
             return Err(Fault::error("invalid subscript"));
         }
-        let ksh = self.options.contains("ksharrays");
-        let zero = self.options.contains("kshzerosubscript");
+        let ksh = self.options.contains_id(opt!("ksharrays"));
+        let zero = self.options.contains_id(opt!("kshzerosubscript"));
         let index = |n: i64| {
             if n < 0 {
                 (len as i64).saturating_add(n)
@@ -1665,8 +1666,10 @@ impl Shell<'_> {
                     .nth(skip as usize)
             };
             let found = found.or_else(|| {
-                (flag == "R" && self.options.contains("kshzerosubscript") && !fields.is_empty())
-                    .then_some(0)
+                (flag == "R"
+                    && self.options.contains_id(opt!("kshzerosubscript"))
+                    && !fields.is_empty())
+                .then_some(0)
             });
             return Ok(if index_only || flag.eq_ignore_ascii_case("i") {
                 Some(Data::Scalar(

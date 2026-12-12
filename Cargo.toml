@@ -9,3 +9,7 @@ license-file = "LICENSE.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

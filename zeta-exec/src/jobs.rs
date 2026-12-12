@@ -50,7 +50,7 @@ struct WorkerLaunch {
 
 impl WorkerLaunch {
     fn capture(sh: &Shell<'_>, substitution: bool) -> Result<Self> {
-        let async_substitution = substitution && !sh.options.contains("monitor");
+        let async_substitution = substitution && !sh.options.contains_id(opt!("monitor"));
         let state = WorkerState::capture(sh, substitution);
         #[allow(unused_mut)]
         let mut env = sh.child_environment();
@@ -166,7 +166,7 @@ fn substitution_dispositions(sh: &Shell<'_>) -> BTreeMap<i32, bool> {
         {
             dispositions.insert(
                 sig as i32,
-                body.is_empty() && sh.options.contains("posixtraps"),
+                body.is_empty() && sh.options.contains_id(opt!("posixtraps")),
             );
         }
     }
@@ -174,7 +174,7 @@ fn substitution_dispositions(sh: &Shell<'_>) -> BTreeMap<i32, bool> {
 }
 
 fn worker_ignores<'s>(sh: &'s Shell<'_>, substitution: bool) -> impl Iterator<Item = &'s String> {
-    let posix = sh.options.contains("posixtraps");
+    let posix = sh.options.contains_id(opt!("posixtraps"));
     sh.traps
         .iter()
         .filter(move |(name, body)| {
@@ -1092,7 +1092,7 @@ impl Shell<'_> {
         let (reader, writer) = platform::pipe()?;
         let mut output = fds.clone();
         output.insert(1, Some(Arc::new(writer)));
-        let group = self.options.contains("monitor");
+        let group = self.options.contains_id(opt!("monitor"));
         let terminal = substitution_terminal(fds, &self.environment);
         substitution_stdin(&mut output, group, terminal)?;
         #[cfg(unix)]
@@ -1124,13 +1124,13 @@ impl Shell<'_> {
                     child.persistent_relays = Default::default();
                     child.math_fds.clear();
                     child.defer_exit = false;
-                    child.options.remove("monitor");
-                    child.options.remove("interactive");
-                    child.options.remove("zle");
+                    child.options.remove_id(opt!("monitor"));
+                    child.options.remove_id(opt!("interactive"));
+                    child.options.remove_id(opt!("zle"));
                     child.ancestor_loops |= child.loops != 0;
                     child.loops = 0;
                     child.explicit_exit_status = None;
-                    let posix = child.options.contains("posixtraps");
+                    let posix = child.options.contains_id(opt!("posixtraps"));
                     child.environment.substitution_dispositions = substitution_dispositions(self);
                     child
                         .traps
@@ -1196,15 +1196,16 @@ impl Shell<'_> {
     }
     pub(super) fn warn_jobs(&mut self, fds: &Descriptors) -> Result<bool> {
         if self.job_warning_delay > 0
-            || !self.options.contains("interactive")
-            || !self.options.contains("checkjobs")
+            || !self.options.contains_id(opt!("interactive"))
+            || !self.options.contains_id(opt!("checkjobs"))
         {
             return Ok(false);
         }
+        let running = self.options.contains_id(opt!("checkrunningjobs"));
         for job in self.jobs.entries.values() {
             let what = match job.state(false)? {
                 JobState::Stopped(_) => "suspended",
-                JobState::Running if self.options.contains("checkrunningjobs") => "running",
+                JobState::Running if running => "running",
                 _ => continue,
             };
             writeln!(platform::file(fds, 2)?, "zsh: you have {what} jobs.")?;
@@ -1214,7 +1215,7 @@ impl Shell<'_> {
         Ok(false)
     }
     pub(super) fn hangup_jobs(&self, fds: &Descriptors) {
-        if self.options.contains("interactive") && self.options.contains("hup") {
+        if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("hup")) {
             let mut signalled = 0;
             for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
                 if matches!(job.state(false), Ok(JobState::Running)) && job.signal(1).is_ok() {
@@ -1229,10 +1230,12 @@ impl Shell<'_> {
         }
     }
     pub(super) fn notify_jobs(&mut self, fds: &Descriptors) {
-        if !self.options.contains("interactive") || !self.options.contains("monitor") {
+        if !self.options.contains_id(opt!("interactive"))
+            || !self.options.contains_id(opt!("monitor"))
+        {
             return;
         }
-        let long = self.options.contains("longlistjobs");
+        let long = self.options.contains_id(opt!("longlistjobs"));
         let mut changed = Vec::new();
         for (&id, j) in &mut self.jobs.entries {
             if let Ok(state) = j.state(false)
@@ -1283,14 +1286,14 @@ impl Shell<'_> {
             let mut io = Redirections::new(fds.clone(), Connected::new());
             io.apply(self, &cmd.redirections)?;
             let disown = item.end == Terminator::Disown;
-            let restore = disown && self.options.insert("autocontinue");
+            let restore = disown && self.options.insert_id(opt!("autocontinue"));
             let result = self.job_builtin(
                 if disown { "disown" } else { "bg" },
                 &prepared.words,
                 &io.fds,
             );
             if restore {
-                self.options.remove("autocontinue");
+                self.options.remove_id(opt!("autocontinue"));
             }
             io.finish()?;
             return result.map(|_| ());
@@ -1304,7 +1307,7 @@ impl Shell<'_> {
             source.push(b'\n');
         }
         let mut child_fds = fds.clone();
-        if !self.options.contains("monitor") {
+        if !self.options.contains_id(opt!("monitor")) {
             let null = std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" })?;
             child_fds.insert(0, Some(Arc::new(null)));
         }
@@ -1344,7 +1347,7 @@ impl Shell<'_> {
             .insert(&runtime.cwd, item.source.into(), child, JobState::Running);
         if item.end == Terminator::Disown {
             self.jobs.remove(id);
-        } else if self.options.contains("monitor") {
+        } else if self.options.contains_id(opt!("monitor")) {
             writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
         }
         Ok(())
@@ -1433,8 +1436,8 @@ impl Shell<'_> {
     }
     pub(super) fn monitor_foreground(&self) -> bool {
         cfg!(unix)
-            && self.options.contains("monitor")
-            && self.options.contains("interactive")
+            && self.options.contains_id(opt!("monitor"))
+            && self.options.contains_id(opt!("interactive"))
             && !self.in_pipeline
     }
     pub(super) fn job_builtin(
@@ -1448,7 +1451,7 @@ impl Shell<'_> {
             .map(|s| String::from_utf8_lossy(s))
             .collect::<Vec<_>>();
         let args = args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>();
-        if matches!(name, "fg" | "bg") && !self.options.contains("monitor") {
+        if matches!(name, "fg" | "bg") && !self.options.contains_id(opt!("monitor")) {
             return Err(Fault {
                 builtin: Some(if name == "fg" { "fg" } else { "bg" }),
                 ..Fault::error("no job control in this shell")
@@ -1506,7 +1509,7 @@ impl Shell<'_> {
                 match self.jobs.resolve(s) {
                     Ok(i) => ids.push(i),
                     Err(_) if name == "wait" => {
-                        if self.options.contains("posixbuiltins") {
+                        if self.options.contains_id(opt!("posixbuiltins")) {
                             return Ok(127);
                         }
                         let message = match s.strip_prefix('%') {
@@ -1580,15 +1583,12 @@ impl Shell<'_> {
                     if (!flags.contains('r') || state == JobState::Running)
                         && (!flags.contains('s') || matches!(state, JobState::Stopped(_)))
                     {
+                        let long =
+                            flags.contains('l') || self.options.contains_id(opt!("longlistjobs"));
                         writeln!(
                             platform::file(fds, 1)?,
                             "{}",
-                            self.jobs.line(
-                                id,
-                                state,
-                                flags.contains('l') || self.options.contains("longlistjobs"),
-                                flags.contains('p')
-                            )
+                            self.jobs.line(id, state, long, flags.contains('p'))
                         )?;
                         if flags.contains('d') {
                             let home = self.current("HOME").data.scalar();
@@ -1616,7 +1616,7 @@ impl Shell<'_> {
                         self.jobs.entries.get_mut(&id).unwrap().no_hup = true;
                     } else {
                         if matches!(state, JobState::Stopped(_))
-                            && self.options.contains("autocontinue")
+                            && self.options.contains_id(opt!("autocontinue"))
                         {
                             job.signal(18)?;
                         }
@@ -1631,7 +1631,7 @@ impl Shell<'_> {
                 }
                 "wait" | "fg" => {
                     let tty = if name == "fg"
-                        && self.options.contains("monitor")
+                        && self.options.contains_id(opt!("monitor"))
                         && state.exit_status().is_none()
                     {
                         Foreground::take(job.pid)?
@@ -1779,8 +1779,8 @@ impl Shell<'_> {
                     && sig > 0
                     && (self.dispatch_trap(signals::NAMES[sig as usize], fds)
                         || sig == 3
-                        || sig == 15 && self.options.contains("interactive")
-                        || matches!(sig, 20..=22) && self.options.contains("monitor"))
+                        || sig == 15 && self.options.contains_id(opt!("interactive"))
+                        || matches!(sig, 20..=22) && self.options.contains_id(opt!("monitor")))
                 {
                     if self.jump.is_some() {
                         return Ok(self.last);
@@ -1869,7 +1869,7 @@ mod tests {
             .collect();
         let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
         let shell = &mut session.shell;
-        shell.options.insert("monitor");
+        shell.options.insert_id(opt!("monitor"));
         let fds = &session.fds;
         let signals = Arc::new(Mutex::new(Vec::new()));
         for (pid, state, name) in [
@@ -2032,7 +2032,7 @@ mod substitution_routes {
             Interactive::with_io(env::current_dir().unwrap(), Descriptors::new(), false).unwrap();
         let sh = &mut session.shell;
         sh.host = None;
-        sh.options.remove("monitor");
+        sh.options.remove_id(opt!("monitor"));
         sh.worker = Some("unused".into());
         sh.environment.substitution_tty = Some(true);
         sh.evaluate(
@@ -2159,10 +2159,10 @@ mod substitution_routes {
                 )
                 .unwrap();
                 if posix {
-                    sh.options.insert("posixtraps");
+                    sh.options.insert_id(opt!("posixtraps"));
                 }
                 if monitor {
-                    sh.options.insert("monitor");
+                    sh.options.insert_id(opt!("monitor"));
                 }
                 sh.environment.worker_probe = Some(Arc::new(|args, _, fds, _, _| {
                     let fd = args[1].to_str().unwrap().parse().unwrap();

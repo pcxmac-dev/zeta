@@ -211,7 +211,7 @@ impl Entry {
         raw: &[u8],
         suppress_alias: bool,
     ) -> Option<Self> {
-        if !shell.options.contains("zetacompilecache")
+        if !shell.options.contains_id(opt!("zetacompilecache"))
             || shell
                 .get("ZETA_NO_CACHE")
                 .is_some_and(|v| v.scalar() == b"1")
@@ -229,19 +229,20 @@ impl Entry {
         field(&mut hash, shell.emulation.as_bytes());
         let mut flags = vec![binary::VERSION];
         jobs::write_parser_options(&mut flags, shell.parser_options());
-        for name in [
-            "aliases",
-            "aliasfuncdef",
-            "posixaliases",
-            "ksharrays",
-            "shglob",
-            "multifuncdef",
-            "shortloops",
-            "shortrepeat",
+        for id in [
+            opt!("aliases"),
+            opt!("aliasfuncdef"),
+            opt!("posixaliases"),
+            opt!("ksharrays"),
+            opt!("shglob"),
+            opt!("multifuncdef"),
+            opt!("shortloops"),
+            opt!("shortrepeat"),
         ] {
-            flags.push(u8::from(shell.options.contains(name)));
+            flags.push(u8::from(shell.options.contains_id(id)));
         }
-        let aliases = !suppress_alias && !shell.no_alias && shell.options.contains("aliases");
+        let aliases =
+            !suppress_alias && !shell.no_alias && shell.options.contains_id(opt!("aliases"));
         flags.push(u8::from(aliases));
         field(&mut hash, &flags);
         if aliases {

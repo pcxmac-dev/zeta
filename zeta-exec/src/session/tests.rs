@@ -44,7 +44,7 @@ fn interactive_and_command_input_expand_startup_global_aliases() {
 fn stdin_script_shares_its_offset_with_shell_reads() {
     let dir = tempdir().unwrap();
     let mut s = session(dir.path());
-    s.shell.options.remove("interactive");
+    s.shell.options.remove_id(opt!("interactive"));
     let mut input = platform::file(&s.fds, 0).unwrap();
     input.write_all(b"f() {\nread -r line\nprint -- \"$line\"\n}\nprint $LINENO\nf\nthis is data\nexit 7\nprint unreachable\n").unwrap();
     input.rewind().unwrap();
