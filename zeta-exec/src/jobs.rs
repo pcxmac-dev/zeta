@@ -20,6 +20,30 @@ const ASYNC_SUBSTITUTION: u8 = 5;
 const STANDBY: u8 = 4;
 const ASYNC_STANDBY: u8 = 6;
 const MONITORED_SUBSTITUTION: u8 = 7;
+const MAX_PACKET: u64 = 128 << 20;
+
+fn send_packet(mut stream: impl Write, data: &[u8]) -> io::Result<()> {
+    if data.len() as u64 > MAX_PACKET {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    stream.write_all(&(data.len() as u32).to_le_bytes())?;
+    stream.write_all(data)
+}
+
+fn receive_packet(mut stream: impl Read) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as u64;
+    if length > MAX_PACKET {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // A failed writer must never cause a partial command to be evaluated.
+    let bytes = zeta_lex::read_bounded(stream, length)?;
+    if bytes.len() as u64 != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
 
 struct WorkerState {
     ignored: Vec<String>,
@@ -87,7 +111,7 @@ impl WorkerLaunch {
         pipeline_result: Option<&Arc<std::fs::File>>,
     ) -> Result<platform::Child> {
         let async_substitution = self.mode == ASYNC_SUBSTITUTION;
-        let mut file = tempfile::tempfile()?;
+        let mut file = Vec::new();
         if let Some(result) = pipeline_result {
             let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
             child_fds.insert(fd, Some(result.clone()));
@@ -124,9 +148,17 @@ impl WorkerLaunch {
         }
         self.state.write(&mut file, async_substitution)?;
         file.write_all(source)?;
-        file.rewind()?;
+        if file.len() as u64 > MAX_PACKET {
+            return Err(Fault::error("worker state too large"));
+        }
+        let (input, output) = platform::pipe()?;
+        // The reader can run synchronously during launch. Let it drain larger
+        // packets concurrently, without blocking on the pipe's capacity.
+        thread::Builder::new()
+            .name("zeta-worker-input".into())
+            .spawn(move || send_packet(output, &file))?;
         let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
-        child_fds.insert(fd, Some(Arc::new(file)));
+        child_fds.insert(fd, Some(Arc::new(input)));
         let num = fd.to_string();
         key_span!(Worker);
         let child = platform::spawn(
@@ -385,6 +417,48 @@ mod worker_associations {
     use super::*;
 
     #[test]
+    fn worker_state_uses_a_pipe_and_rejects_incomplete_commands() {
+        let mut packet = vec![];
+        send_packet(&mut packet, b"example").unwrap();
+        packet.pop();
+        assert_eq!(
+            receive_packet(packet.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut parent =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut parent.shell;
+        sh.worker = Some("simulated".into());
+        sh.environment.worker_probe = Some(Arc::new(|args, _, fds, _, _| {
+            let fd = args[1].to_str().unwrap().parse().unwrap();
+            let input = platform::file(fds, fd).unwrap();
+            let bytes = receive_packet(input).unwrap();
+            #[cfg(windows)]
+            assert!(matches!(
+                platform::read_event(input, Duration::ZERO).unwrap(),
+                Some(platform::ReadEvent::Hangup)
+            ));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                assert!(input.metadata().unwrap().file_type().is_fifo());
+            }
+            assert!(bytes.ends_with(&vec![b'x'; 128 << 10]));
+            Err(io::Error::other("simulated launch"))
+        }));
+        let error = sh
+            .spawn_worker(
+                &vec![b'x'; 128 << 10],
+                Descriptors::new(),
+                platform::Launch::Group,
+            )
+            .err()
+            .unwrap();
+        assert!(error.message.contains("simulated launch"));
+    }
+
+    #[test]
     fn worker_keeps_pinned_autoload_selection_and_flags() {
         let dir = tempfile::tempdir().unwrap();
         for (folder, status) in [("first", 7), ("second", 8)] {
@@ -564,13 +638,58 @@ impl Job {
         Ok(())
     }
 }
+const SAVED_STATUSES: usize = 256;
+#[derive(Clone, Copy)]
+struct FinishedJob {
+    id: usize,
+    pid: u32,
+    last_pid: u32,
+    status: i32,
+}
 #[derive(Clone, Default)]
 pub(super) struct Table {
     entries: BTreeMap<usize, Job>,
     order: Vec<usize>,
+    recent: std::collections::VecDeque<FinishedJob>,
+    #[cfg(windows)]
+    pending_child_event: bool,
     subshell: bool,
 }
 impl Table {
+    fn retire(&mut self, id: usize, status: i32) {
+        let job = &self.entries[&id];
+        #[cfg(windows)]
+        {
+            self.pending_child_event |= !job.child_event_reported;
+        }
+        if self.recent.len() == SAVED_STATUSES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(FinishedJob {
+            id,
+            pid: job.pid,
+            last_pid: job.last_pid,
+            status,
+        });
+        self.remove(id);
+    }
+
+    fn recent_job(&self, spec: &str) -> Option<FinishedJob> {
+        if let Some(number) = spec.strip_prefix('%') {
+            let id = number.parse::<usize>().ok()?;
+            if id == 0 {
+                return None;
+            }
+            self.recent.iter().rev().find(|job| job.id == id).copied()
+        } else {
+            let pid = spec.parse::<u32>().ok()?;
+            self.recent
+                .iter()
+                .find(|job| job.pid == pid || job.last_pid == pid)
+                .copied()
+        }
+    }
+
     pub(super) fn count(&self) -> usize {
         self.entries.len()
     }
@@ -597,7 +716,7 @@ impl Table {
     // once, even if a preceding jobs or editor notification already polled it.
     #[cfg(windows)]
     pub(super) fn completed_children(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.pending_child_event);
         for job in self.entries.values_mut() {
             if !job.child_event_reported && matches!(job.state(false), Ok(JobState::Done(_))) {
                 job.child_event_reported = true;
@@ -642,6 +761,16 @@ impl Table {
         // The subshell itself occupies the first slot of its local job table.
         let first = if self.subshell { 2 } else { 1 };
         let id = (first..).find(|i| !self.entries.contains_key(i)).unwrap();
+        // A reused PID or job number now refers to the new job. Keep older
+        // results available by PID when only the job number was reused.
+        self.recent.retain_mut(|old| {
+            if old.id == id {
+                old.id = 0;
+            }
+            ![child.pid(), child.last_pid()]
+                .iter()
+                .any(|p| *p == old.pid || *p == old.last_pid)
+        });
         self.entries.insert(
             id,
             Job {
@@ -751,7 +880,7 @@ fn state_name(state: JobState) -> String {
     }
 }
 
-// A worker reads its script from an anonymous inherited file so the command
+// A worker reads its script from an anonymous inherited pipe so the command
 // line length and the child's standard input are independent of shell state.
 pub fn execute_worker(fd: i32) -> io::Result<i32> {
     #[cfg(feature = "trace-keys")]
@@ -767,7 +896,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         .remove(&fd)
         .flatten()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let bytes = zeta_lex::read_bounded(file.as_ref(), 128 << 20)?;
+    let bytes = receive_packet(file.as_ref())?;
     drop(file);
     let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
     let mut bytes = bytes;
@@ -1326,6 +1455,9 @@ impl Shell<'_> {
         }
     }
     pub(super) fn notify_jobs(&mut self, fds: &Descriptors) {
+        self.report_jobs(fds, true);
+    }
+    fn report_jobs(&mut self, fds: &Descriptors, retire: bool) {
         if !self.options.contains("interactive") || !self.options.contains("monitor") {
             return;
         }
@@ -1339,9 +1471,20 @@ impl Shell<'_> {
                 changed.push((id, state));
             }
         }
-        if let Ok(mut out) = platform::file(fds, 2) {
-            for (id, state) in changed {
+        for (id, state) in changed {
+            if let Ok(mut out) = platform::file(fds, 2) {
                 let _ = writeln!(out, "{}", self.jobs.line(id, state, long, false));
+            }
+        }
+        if retire {
+            let finished = self
+                .jobs
+                .entries
+                .iter()
+                .filter_map(|(&id, j)| Some((id, j.reported.exit_status()?)))
+                .collect::<Vec<_>>();
+            for (id, status) in finished {
+                self.jobs.retire(id, status);
             }
         }
     }
@@ -1597,12 +1740,20 @@ impl Shell<'_> {
         if name == "jobs" {
             self.job_warning_delay = 2;
         }
+        enum Target {
+            Live(usize),
+            Finished(FinishedJob),
+        }
         let ids = if !args.is_empty() {
             let mut ids = vec![];
             for &s in args {
                 match self.jobs.resolve(s) {
-                    Ok(i) => ids.push(i),
+                    Ok(i) => ids.push(Target::Live(i)),
                     Err(_) if name == "wait" => {
+                        if let Some(job) = self.jobs.recent_job(s) {
+                            ids.push(Target::Finished(job));
+                            continue;
+                        }
                         if self.options.contains("posixbuiltins") {
                             return Ok(127);
                         }
@@ -1623,17 +1774,33 @@ impl Shell<'_> {
             }
             ids
         } else if matches!(name, "jobs" | "wait") || flags.contains(['a', 'r']) {
-            self.jobs.entries.keys().copied().collect()
+            if name == "wait" {
+                if flags.contains('n') {
+                    if let Some(job) = self.jobs.recent.pop_front() {
+                        return Ok(job.status);
+                    }
+                } else {
+                    self.jobs.recent.clear();
+                }
+            }
+            self.jobs
+                .entries
+                .keys()
+                .copied()
+                .map(Target::Live)
+                .collect()
         } else {
-            vec![self.jobs.resolve("%+").map_err(|_| Fault {
-                builtin: match name {
-                    "disown" => Some("disown"),
-                    "fg" => Some("fg"),
-                    "bg" => Some("bg"),
-                    _ => None,
-                },
-                ..Fault::error("no current job")
-            })?]
+            vec![Target::Live(self.jobs.resolve("%+").map_err(|_| {
+                Fault {
+                    builtin: match name {
+                        "disown" => Some("disown"),
+                        "fg" => Some("fg"),
+                        "bg" => Some("bg"),
+                        _ => None,
+                    },
+                    ..Fault::error("no current job")
+                }
+            })?)]
         };
         if name == "wait" && flags.contains('n') {
             if ids.is_empty() {
@@ -1647,13 +1814,20 @@ impl Shell<'_> {
                     return Ok(self.last);
                 }
                 let mut remaining = false;
-                for &id in &ids {
+                for target in &ids {
+                    let id = match target {
+                        Target::Live(id) => *id,
+                        Target::Finished(job) => {
+                            self.jobs.recent.retain(|j| j.pid != job.pid);
+                            return Ok(job.status);
+                        }
+                    };
                     let Some(job) = self.jobs.entries.get(&id) else {
                         continue;
                     };
                     remaining = true;
                     if let Some(code) = job.state(false)?.exit_status() {
-                        self.notify_jobs(fds);
+                        self.report_jobs(fds, false);
                         #[cfg(windows)]
                         self.child_trap(fds);
                         self.jobs.remove(id);
@@ -1667,7 +1841,15 @@ impl Shell<'_> {
             }
         }
         let mut result = 0;
-        for id in ids {
+        for target in ids {
+            let id = match target {
+                Target::Live(id) => id,
+                Target::Finished(job) => {
+                    self.jobs.recent.retain(|j| j.pid != job.pid);
+                    result = job.status;
+                    continue;
+                }
+            };
             let Some(job) = self.jobs.entries.get(&id).cloned() else {
                 continue;
             };
@@ -1759,7 +1941,7 @@ impl Shell<'_> {
                             }
                             finished @ (JobState::Done(_) | JobState::Signaled(_)) => {
                                 if name == "wait" {
-                                    self.notify_jobs(fds);
+                                    self.report_jobs(fds, false);
                                 }
                                 #[cfg(windows)]
                                 self.child_trap(fds);
@@ -1957,6 +2139,40 @@ mod tests {
             };
             Ok(())
         }
+    }
+    #[test]
+    fn notified_jobs_release_text_and_keep_only_recent_wait_statuses() {
+        let log = Arc::new(tempfile::tempfile().unwrap());
+        let fds = Descriptors::from([(2, Some(log.clone()))]);
+        let mut session =
+            Interactive::with_io(env::current_dir().unwrap(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.options.insert("monitor");
+        sh.options.insert("interactive");
+        for n in 0..=SAVED_STATUSES {
+            sh.jobs.insert(
+                Path::new("work"),
+                "finished".into(),
+                Box::new(Finished(1000 + n as u32, 7)),
+                JobState::Running,
+            );
+            sh.notify_jobs(&fds);
+        }
+        let length = log.metadata().unwrap().len();
+        assert!(length > 0);
+        sh.notify_jobs(&fds);
+        assert_eq!(log.metadata().unwrap().len(), length);
+        assert_eq!(sh.jobs.count(), 0);
+        assert_eq!(sh.jobs.recent.len(), SAVED_STATUSES);
+        assert!(sh.jobs.recent_job("1000").is_none());
+        assert!(sh.jobs.recent_job("%0").is_none());
+        assert_eq!(
+            sh.job_builtin("wait", &[b"1001".to_vec()], &fds).unwrap(),
+            7
+        );
+        assert_eq!(sh.job_builtin("wait", &[b"%1".to_vec()], &fds).unwrap(), 7);
+        assert!(sh.jobs.recent_job("1001").is_none());
+        assert!(sh.jobs.recent_job("%1").is_none());
     }
     #[test]
     fn job_builtins_filter_resume_wait_and_disown() {

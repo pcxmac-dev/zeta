@@ -164,7 +164,7 @@ impl Shell<'_> {
                 platform::Launch::Group,
             )?;
             drop(inherited);
-            state_writer.write_all(&packet)?;
+            send_packet(&mut state_writer, &packet)?;
             drop(state_writer);
             // The child has finished restoring the baseline and owns its
             // control pipe. EOF here sends dispatch to the ordinary launcher.
@@ -333,8 +333,7 @@ pub(super) fn run_job(
     control: &File,
     shell_pid: u32,
 ) -> io::Result<i32> {
-    let mut job = vec![];
-    (&*control).read_to_end(&mut job)?;
+    let job = zeta_lex::read_bounded(control, MAX_PACKET)?;
     if job.is_empty() {
         return Ok(0);
     }
