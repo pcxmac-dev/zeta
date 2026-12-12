@@ -414,12 +414,12 @@ impl Environment {
     }
     pub fn get(&self, name: &str) -> Option<&OsStr> {
         #[cfg(windows)]
-        let key = Self::key(OsStr::new(name));
+        let owned = Self::key(OsStr::new(name));
+        #[cfg(windows)]
+        let key: &OsStr = owned.as_ref();
         #[cfg(unix)]
         let key = OsStr::new(name);
-        self.values
-            .get(key.as_ref() as &OsStr)
-            .map(|(_, v)| v.as_os_str())
+        self.values.get(key).map(|(_, v)| v.as_os_str())
     }
     pub(crate) fn search_path(&self) -> impl Iterator<Item = PathBuf> {
         self.get("PATH")
