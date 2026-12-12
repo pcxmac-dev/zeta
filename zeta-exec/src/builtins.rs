@@ -65,6 +65,413 @@ pub(super) const BUILTINS: &[&str] = &[
     "rehash",
     "unhash",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum BuiltinId {
+    Colon,
+    True,
+    False,
+    Echo,
+    Exit,
+    Return,
+    Cd,
+    Dot,
+    Bracket,
+    Alias,
+    Autoload,
+    Bg,
+    Break,
+    Continue,
+    Dirs,
+    Disown,
+    Emulate,
+    Enable,
+    Eval,
+    Fc,
+    Fg,
+    Functions,
+    Getopts,
+    Hash,
+    History,
+    Jobs,
+    Kill,
+    Let,
+    Popd,
+    Print,
+    Printf,
+    Pushd,
+    Pwd,
+    R,
+    Read,
+    Rehash,
+    Set,
+    Setopt,
+    Shift,
+    Source,
+    Suspend,
+    Test,
+    Times,
+    Trap,
+    Type,
+    #[cfg(target_os = "linux")]
+    Umask,
+    Unalias,
+    Unfunction,
+    Unhash,
+    Unset,
+    Unsetopt,
+    Wait,
+    Whence,
+    Which,
+    Zmodload,
+    Bindkey,
+    Compadd,
+    Comparguments,
+    Compdescribe,
+    Compfiles,
+    Compgroups,
+    Compquote,
+    Compset,
+    Comptags,
+    Comptry,
+    Compvalues,
+    Echoti,
+    #[cfg(target_os = "linux")]
+    Limit,
+    Strftime,
+    Syserror,
+    Sysopen,
+    Sysread,
+    Sysseek,
+    Syswrite,
+    #[cfg(target_os = "linux")]
+    Ulimit,
+    #[cfg(target_os = "linux")]
+    Unlimit,
+    Zformat,
+    Zle,
+    Zparseopts,
+    Zpty,
+    Zregexparse,
+    Zstyle,
+}
+
+pub(crate) const BUILTIN_MAP: &[(&str, BuiltinId)] = &[
+    (".", BuiltinId::Dot),
+    (":", BuiltinId::Colon),
+    ("[", BuiltinId::Bracket),
+    ("alias", BuiltinId::Alias),
+    ("autoload", BuiltinId::Autoload),
+    ("bg", BuiltinId::Bg),
+    ("bindkey", BuiltinId::Bindkey),
+    ("break", BuiltinId::Break),
+    ("cd", BuiltinId::Cd),
+    ("compadd", BuiltinId::Compadd),
+    ("comparguments", BuiltinId::Comparguments),
+    ("compdescribe", BuiltinId::Compdescribe),
+    ("compfiles", BuiltinId::Compfiles),
+    ("compgroups", BuiltinId::Compgroups),
+    ("compquote", BuiltinId::Compquote),
+    ("compset", BuiltinId::Compset),
+    ("comptags", BuiltinId::Comptags),
+    ("comptry", BuiltinId::Comptry),
+    ("compvalues", BuiltinId::Compvalues),
+    ("continue", BuiltinId::Continue),
+    ("dirs", BuiltinId::Dirs),
+    ("disown", BuiltinId::Disown),
+    ("echo", BuiltinId::Echo),
+    ("echoti", BuiltinId::Echoti),
+    ("emulate", BuiltinId::Emulate),
+    ("enable", BuiltinId::Enable),
+    ("eval", BuiltinId::Eval),
+    ("exit", BuiltinId::Exit),
+    ("false", BuiltinId::False),
+    ("fc", BuiltinId::Fc),
+    ("fg", BuiltinId::Fg),
+    ("functions", BuiltinId::Functions),
+    ("getopts", BuiltinId::Getopts),
+    ("hash", BuiltinId::Hash),
+    ("history", BuiltinId::History),
+    ("jobs", BuiltinId::Jobs),
+    ("kill", BuiltinId::Kill),
+    ("let", BuiltinId::Let),
+    #[cfg(target_os = "linux")]
+    ("limit", BuiltinId::Limit),
+    ("popd", BuiltinId::Popd),
+    ("print", BuiltinId::Print),
+    ("printf", BuiltinId::Printf),
+    ("pushd", BuiltinId::Pushd),
+    ("pwd", BuiltinId::Pwd),
+    ("r", BuiltinId::R),
+    ("read", BuiltinId::Read),
+    ("rehash", BuiltinId::Rehash),
+    ("return", BuiltinId::Return),
+    ("set", BuiltinId::Set),
+    ("setopt", BuiltinId::Setopt),
+    ("shift", BuiltinId::Shift),
+    ("source", BuiltinId::Source),
+    ("strftime", BuiltinId::Strftime),
+    ("suspend", BuiltinId::Suspend),
+    ("syserror", BuiltinId::Syserror),
+    ("sysopen", BuiltinId::Sysopen),
+    ("sysread", BuiltinId::Sysread),
+    ("sysseek", BuiltinId::Sysseek),
+    ("syswrite", BuiltinId::Syswrite),
+    ("test", BuiltinId::Test),
+    ("times", BuiltinId::Times),
+    ("trap", BuiltinId::Trap),
+    ("true", BuiltinId::True),
+    ("type", BuiltinId::Type),
+    #[cfg(target_os = "linux")]
+    ("ulimit", BuiltinId::Ulimit),
+    #[cfg(target_os = "linux")]
+    ("umask", BuiltinId::Umask),
+    ("unalias", BuiltinId::Unalias),
+    ("unfunction", BuiltinId::Unfunction),
+    ("unhash", BuiltinId::Unhash),
+    #[cfg(target_os = "linux")]
+    ("unlimit", BuiltinId::Unlimit),
+    ("unset", BuiltinId::Unset),
+    ("unsetopt", BuiltinId::Unsetopt),
+    ("wait", BuiltinId::Wait),
+    ("whence", BuiltinId::Whence),
+    ("which", BuiltinId::Which),
+    ("zformat", BuiltinId::Zformat),
+    ("zle", BuiltinId::Zle),
+    ("zmodload", BuiltinId::Zmodload),
+    ("zparseopts", BuiltinId::Zparseopts),
+    ("zpty", BuiltinId::Zpty),
+    ("zregexparse", BuiltinId::Zregexparse),
+    ("zstyle", BuiltinId::Zstyle),
+];
+
+impl BuiltinId {
+    #[inline]
+    pub(crate) const fn lookup(name: &str) -> Option<Self> {
+        match name.as_bytes() {
+            b"." => Some(Self::Dot),
+            b":" => Some(Self::Colon),
+            b"[" => Some(Self::Bracket),
+            b"alias" => Some(Self::Alias),
+            b"autoload" => Some(Self::Autoload),
+            b"bg" => Some(Self::Bg),
+            b"bindkey" => Some(Self::Bindkey),
+            b"break" => Some(Self::Break),
+            b"cd" => Some(Self::Cd),
+            b"compadd" => Some(Self::Compadd),
+            b"comparguments" => Some(Self::Comparguments),
+            b"compdescribe" => Some(Self::Compdescribe),
+            b"compfiles" => Some(Self::Compfiles),
+            b"compgroups" => Some(Self::Compgroups),
+            b"compquote" => Some(Self::Compquote),
+            b"compset" => Some(Self::Compset),
+            b"comptags" => Some(Self::Comptags),
+            b"comptry" => Some(Self::Comptry),
+            b"compvalues" => Some(Self::Compvalues),
+            b"continue" => Some(Self::Continue),
+            b"dirs" => Some(Self::Dirs),
+            b"disown" => Some(Self::Disown),
+            b"echo" => Some(Self::Echo),
+            b"echoti" => Some(Self::Echoti),
+            b"emulate" => Some(Self::Emulate),
+            b"enable" => Some(Self::Enable),
+            b"eval" => Some(Self::Eval),
+            b"exit" => Some(Self::Exit),
+            b"false" => Some(Self::False),
+            b"fc" => Some(Self::Fc),
+            b"fg" => Some(Self::Fg),
+            b"functions" => Some(Self::Functions),
+            b"getopts" => Some(Self::Getopts),
+            b"hash" => Some(Self::Hash),
+            b"history" => Some(Self::History),
+            b"jobs" => Some(Self::Jobs),
+            b"kill" => Some(Self::Kill),
+            b"let" => Some(Self::Let),
+            #[cfg(target_os = "linux")]
+            b"limit" => Some(Self::Limit),
+            b"popd" => Some(Self::Popd),
+            b"print" => Some(Self::Print),
+            b"printf" => Some(Self::Printf),
+            b"pushd" => Some(Self::Pushd),
+            b"pwd" => Some(Self::Pwd),
+            b"r" => Some(Self::R),
+            b"read" => Some(Self::Read),
+            b"rehash" => Some(Self::Rehash),
+            b"return" => Some(Self::Return),
+            b"set" => Some(Self::Set),
+            b"setopt" => Some(Self::Setopt),
+            b"shift" => Some(Self::Shift),
+            b"source" => Some(Self::Source),
+            b"strftime" => Some(Self::Strftime),
+            b"suspend" => Some(Self::Suspend),
+            b"syserror" => Some(Self::Syserror),
+            b"sysopen" => Some(Self::Sysopen),
+            b"sysread" => Some(Self::Sysread),
+            b"sysseek" => Some(Self::Sysseek),
+            b"syswrite" => Some(Self::Syswrite),
+            b"test" => Some(Self::Test),
+            b"times" => Some(Self::Times),
+            b"trap" => Some(Self::Trap),
+            b"true" => Some(Self::True),
+            b"type" => Some(Self::Type),
+            #[cfg(target_os = "linux")]
+            b"ulimit" => Some(Self::Ulimit),
+            #[cfg(target_os = "linux")]
+            b"umask" => Some(Self::Umask),
+            b"unalias" => Some(Self::Unalias),
+            b"unfunction" => Some(Self::Unfunction),
+            b"unhash" => Some(Self::Unhash),
+            #[cfg(target_os = "linux")]
+            b"unlimit" => Some(Self::Unlimit),
+            b"unset" => Some(Self::Unset),
+            b"unsetopt" => Some(Self::Unsetopt),
+            b"wait" => Some(Self::Wait),
+            b"whence" => Some(Self::Whence),
+            b"which" => Some(Self::Which),
+            b"zformat" => Some(Self::Zformat),
+            b"zle" => Some(Self::Zle),
+            b"zmodload" => Some(Self::Zmodload),
+            b"zparseopts" => Some(Self::Zparseopts),
+            b"zpty" => Some(Self::Zpty),
+            b"zregexparse" => Some(Self::Zregexparse),
+            b"zstyle" => Some(Self::Zstyle),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_simple(self) -> bool {
+        matches!(
+            self,
+            Self::Colon
+                | Self::True
+                | Self::False
+                | Self::Echo
+                | Self::Exit
+                | Self::Return
+                | Self::Cd
+        )
+    }
+
+    #[inline]
+    pub(crate) const fn module_feature(self) -> Option<usize> {
+        match self {
+            Self::Bindkey => Some(const { modules::feature_id('b', "bindkey") }),
+            Self::Compadd => Some(const { modules::feature_id('b', "compadd") }),
+            Self::Comparguments => Some(const { modules::feature_id('b', "comparguments") }),
+            Self::Compdescribe => Some(const { modules::feature_id('b', "compdescribe") }),
+            Self::Compfiles => Some(const { modules::feature_id('b', "compfiles") }),
+            Self::Compgroups => Some(const { modules::feature_id('b', "compgroups") }),
+            Self::Compquote => Some(const { modules::feature_id('b', "compquote") }),
+            Self::Compset => Some(const { modules::feature_id('b', "compset") }),
+            Self::Comptags => Some(const { modules::feature_id('b', "comptags") }),
+            Self::Comptry => Some(const { modules::feature_id('b', "comptry") }),
+            Self::Compvalues => Some(const { modules::feature_id('b', "compvalues") }),
+            Self::Echoti => Some(const { modules::feature_id('b', "echoti") }),
+            #[cfg(target_os = "linux")]
+            Self::Limit => Some(const { modules::feature_id('b', "limit") }),
+            Self::Strftime => Some(const { modules::feature_id('b', "strftime") }),
+            Self::Syserror => Some(const { modules::feature_id('b', "syserror") }),
+            Self::Sysopen => Some(const { modules::feature_id('b', "sysopen") }),
+            Self::Sysread => Some(const { modules::feature_id('b', "sysread") }),
+            Self::Sysseek => Some(const { modules::feature_id('b', "sysseek") }),
+            Self::Syswrite => Some(const { modules::feature_id('b', "syswrite") }),
+            #[cfg(target_os = "linux")]
+            Self::Ulimit => Some(const { modules::feature_id('b', "ulimit") }),
+            #[cfg(target_os = "linux")]
+            Self::Unlimit => Some(const { modules::feature_id('b', "unlimit") }),
+            Self::Zformat => Some(const { modules::feature_id('b', "zformat") }),
+            Self::Zle => Some(const { modules::feature_id('b', "zle") }),
+            Self::Zparseopts => Some(const { modules::feature_id('b', "zparseopts") }),
+            Self::Zpty => Some(const { modules::feature_id('b', "zpty") }),
+            Self::Zregexparse => Some(const { modules::feature_id('b', "zregexparse") }),
+            Self::Zstyle => Some(const { modules::feature_id('b', "zstyle") }),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_core(self) -> bool {
+        self.module_feature().is_none()
+    }
+}
+
+#[inline]
+pub(crate) const fn is_core_builtin(name: &str) -> bool {
+    matches!(BuiltinId::lookup(name), Some(id) if id.is_core())
+}
+
+const fn builtin_str_lt(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut i = 0;
+    let len = if a.len() < b.len() { a.len() } else { b.len() };
+    while i < len {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+const _: () = {
+    let mut i = 0;
+    let mut core_count = 0;
+    let mut module_count = 0;
+    while i < BUILTIN_MAP.len() {
+        let (name, id) = BUILTIN_MAP[i];
+        if i > 0 {
+            assert!(
+                builtin_str_lt(BUILTIN_MAP[i - 1].0, name),
+                "BUILTIN_MAP must be sorted"
+            );
+        }
+        assert!(
+            matches!(BuiltinId::lookup(name), Some(found) if found as u8 == id as u8),
+            "BuiltinId::lookup must match BUILTIN_MAP"
+        );
+        if id.is_core() {
+            core_count += 1;
+        } else {
+            module_count += 1;
+        }
+        i += 1;
+    }
+    assert!(
+        core_count == BUILTINS.len(),
+        "core BuiltinId count must match BUILTINS"
+    );
+    let mut b = 0;
+    while b < BUILTINS.len() {
+        assert!(
+            is_core_builtin(BUILTINS[b]),
+            "every BUILTINS entry must be a core BuiltinId"
+        );
+        b += 1;
+    }
+    let mut f = 0;
+    let mut module_builtins = 0;
+    while f < modules::FEATURES.len() {
+        let feat = modules::FEATURES[f];
+        if feat.kind == 'b' {
+            module_builtins += 1;
+            assert!(
+                matches!(
+                    BuiltinId::lookup(feat.name),
+                    Some(id) if matches!(id.module_feature(), Some(fid) if fid == f)
+                ),
+                "every module builtin feature must map to a BuiltinId"
+            );
+        }
+        f += 1;
+    }
+    assert!(
+        module_count == module_builtins,
+        "module BuiltinId count must match catalog b: features"
+    );
+};
 enum Initializer {
     Globbed(Data),
     Value(Data),
@@ -1508,23 +1915,33 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Option<Result<i32>> {
         let name = std::str::from_utf8(name).ok()?;
-        let module = self.modules.resolve('b', name);
-        if !module && !BUILTINS.contains(&name)
-            || matches!(
-                name,
-                ":" | "true" | "false" | "exit" | "return" | "cd" | "echo"
-            )
-        {
+        let Some(id) = BuiltinId::lookup(name) else {
+            if self.modules.has_extra_autoloads() && self.modules.resolve('b', name) {
+                return Some(Err(Fault::error(format!("{name}: unsupported operation"))));
+            }
             return None;
-        }
-        let (name, args) = if name == "unset" && args.first().is_some_and(|a| a == b"-f") {
-            ("unfunction", &args[1..])
-        } else {
-            (name, args)
         };
-        Some((|| match name {
-            "dirs" => self.dirs(args, fds),
-            "pushd" => {
+        if let Some(fid) = id.module_feature() {
+            if !self.modules.resolve_feature(fid) {
+                return None;
+            }
+        } else {
+            if self.modules.has_extra_autoloads() {
+                self.modules.resolve('b', name);
+            }
+            if id.is_simple() {
+                return None;
+            }
+        }
+        let (id, name, args) = if id == BuiltinId::Unset && args.first().is_some_and(|a| a == b"-f")
+        {
+            (BuiltinId::Unfunction, "unfunction", &args[1..])
+        } else {
+            (id, name, args)
+        };
+        Some((|| match id {
+            BuiltinId::Dirs => self.dirs(args, fds),
+            BuiltinId::Pushd => {
                 let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
                 let default;
                 let args = if args.is_empty() {
@@ -1539,7 +1956,7 @@ impl Shell<'_> {
                 stack.insert(0, word::directory_bytes(&self.cwd));
                 self.change_directory(args, fds, Some(stack))
             }
-            "popd" => {
+            BuiltinId::Popd => {
                 if !args.is_empty() {
                     return Err(Fault::unsupported("popd with arguments"));
                 }
@@ -1550,7 +1967,7 @@ impl Shell<'_> {
                 self.change_directory(&[b"--".to_vec(), first.clone()], fds, Some(rest.to_vec()))
             }
             #[cfg(target_os = "linux")]
-            "umask" => {
+            BuiltinId::Umask => {
                 match args {
                     [] => {
                         let mask = match self.environment.creation_mask {
@@ -1578,42 +1995,49 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
+            BuiltinId::Zmodload => self.zmodload(args, fds).map_err(|e| Fault {
                 builtin: Some("zmodload"),
                 ..e
             }),
-            "bindkey" => self
-                .keymaps
-                .command(args, platform::file(fds, 1)?)
-                .map_err(|e| Fault {
-                    builtin: Some("bindkey"),
-                    ..e
-                }),
-            "zle" => self.zle_command(args, fds).map_err(|e| Fault {
+            BuiltinId::Bindkey => {
+                self.keymaps
+                    .command(args, platform::file(fds, 1)?)
+                    .map_err(|e| Fault {
+                        builtin: Some("bindkey"),
+                        ..e
+                    })
+            }
+            BuiltinId::Zle => self.zle_command(args, fds).map_err(|e| Fault {
                 builtin: Some("zle"),
                 ..e
             }),
-            "fc" | "history" | "r" => self.fc(name, args, fds).map_err(|e| Fault {
-                builtin: Some("fc"),
-                ..e
-            }),
-            "functions" | "autoload" => self.function_builtin(name, args, fds),
-            "emulate" => self.emulate(args, fds),
-            "jobs" | "wait" | "fg" | "bg" | "disown" | "kill" | "suspend" => {
-                self.job_builtin(name, args, fds)
+            BuiltinId::Fc | BuiltinId::History | BuiltinId::R => {
+                self.fc(name, args, fds).map_err(|e| Fault {
+                    builtin: Some("fc"),
+                    ..e
+                })
             }
+            BuiltinId::Functions | BuiltinId::Autoload => self.function_builtin(name, args, fds),
+            BuiltinId::Emulate => self.emulate(args, fds),
+            BuiltinId::Jobs
+            | BuiltinId::Wait
+            | BuiltinId::Fg
+            | BuiltinId::Bg
+            | BuiltinId::Disown
+            | BuiltinId::Kill
+            | BuiltinId::Suspend => self.job_builtin(name, args, fds),
             #[cfg(target_os = "linux")]
-            "ulimit" | "limit" | "unlimit" => {
+            BuiltinId::Ulimit | BuiltinId::Limit | BuiltinId::Unlimit => {
                 self.resource_builtin(name, args, fds).map_err(|e| Fault {
-                    builtin: Some(match name {
-                        "ulimit" => "ulimit",
-                        "limit" => "limit",
+                    builtin: Some(match id {
+                        BuiltinId::Ulimit => "ulimit",
+                        BuiltinId::Limit => "limit",
                         _ => "unlimit",
                     }),
                     ..e
                 })
             }
-            "times" if args.is_empty() => {
+            BuiltinId::Times if args.is_empty() => {
                 let times = platform::cpu_times()?;
                 let clock = |seconds: f64| {
                     let cs = (seconds * 100.0) as u64;
@@ -1625,14 +2049,16 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            "times" => Err(Fault::error("too many arguments")),
-            "trap" => self.trap_builtin(args, fds),
-            "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
-            "enable" => Err(Fault::error("unsupported arguments")),
-            "alias" | "unalias" => self.alias_command(name, args, fds),
-            "hash" | "unhash" | "rehash" => self.directory_hash(name, args, fds),
-            "getopts" => self.getopts(args, fds),
-            "continue" | "break" => {
+            BuiltinId::Times => Err(Fault::error("too many arguments")),
+            BuiltinId::Trap => self.trap_builtin(args, fds),
+            BuiltinId::Enable if args.first().is_some_and(|v| v == b"-p") => Ok(0),
+            BuiltinId::Enable => Err(Fault::error("unsupported arguments")),
+            BuiltinId::Alias | BuiltinId::Unalias => self.alias_command(name, args, fds),
+            BuiltinId::Hash | BuiltinId::Unhash | BuiltinId::Rehash => {
+                self.directory_hash(name, args, fds)
+            }
+            BuiltinId::Getopts => self.getopts(args, fds),
+            BuiltinId::Continue | BuiltinId::Break => {
                 let n = match args {
                     [] => 1,
                     [n] => self.math(&String::from_utf8_lossy(n))?.integer(),
@@ -1654,21 +2080,23 @@ impl Shell<'_> {
                         Jump::Exit
                     });
                     return Err(Fault {
-                        builtin: Some(if name == "break" { "break" } else { "continue" }),
+                        builtin: Some(if id == BuiltinId::Break {
+                            "break"
+                        } else {
+                            "continue"
+                        }),
                         ..Fault::error(message)
                     });
                 }
                 let n = usize::try_from(n).unwrap_or(usize::MAX).min(self.loops);
-                self.jump = Some(if name == "continue" {
+                self.jump = Some(if id == BuiltinId::Continue {
                     Jump::Continue(n)
                 } else {
                     Jump::Break(n)
                 });
                 Ok(0)
             }
-            "unfunction" | "unset"
-                if name == "unfunction" || args.first().is_some_and(|a| a == b"-f") =>
-            {
+            BuiltinId::Unfunction => {
                 let mut status = 0;
                 for name in args
                     .iter()
@@ -1686,7 +2114,7 @@ impl Shell<'_> {
                 }
                 Ok(status)
             }
-            "pwd" => {
+            BuiltinId::Pwd => {
                 let path = if args.first().is_some_and(|s| s == b"-P") {
                     platform::physical_directory(&self.cwd)?
                 } else {
@@ -1697,10 +2125,12 @@ impl Shell<'_> {
                 writeln!(out)?;
                 Ok(0)
             }
-            "print" | "printf" => self.print_formatted(name, args, fds),
-            "read" => self.read(args, fds),
-            "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
-            "unset" => {
+            BuiltinId::Print | BuiltinId::Printf => self.print_formatted(name, args, fds),
+            BuiltinId::Read => self.read(args, fds),
+            BuiltinId::Set | BuiltinId::Setopt | BuiltinId::Unsetopt => {
+                self.set_options(name, args, fds)
+            }
+            BuiltinId::Unset => {
                 let mut indirect = true;
                 let mut patterns = false;
                 let mut args = args;
@@ -1747,8 +2177,8 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            "shift" => self.shift(args, fds),
-            "let" => {
+            BuiltinId::Shift => self.shift(args, fds),
+            BuiltinId::Let => {
                 let mut truth = false;
                 for arg in args {
                     truth = self
@@ -1758,9 +2188,13 @@ impl Shell<'_> {
                 }
                 Ok(i32::from(!truth))
             }
-            "test" | "[" => {
-                let builtin = Some(if name == "[" { "[" } else { "test" });
-                let args = if name == "[" {
+            BuiltinId::Test | BuiltinId::Bracket => {
+                let builtin = Some(if id == BuiltinId::Bracket {
+                    "["
+                } else {
+                    "test"
+                });
+                let args = if id == BuiltinId::Bracket {
                     args.strip_suffix(&[b"]".to_vec()]).ok_or_else(|| Fault {
                         code: 2,
                         builtin,
@@ -1771,7 +2205,7 @@ impl Shell<'_> {
                 };
                 Ok(i32::from(!self.test(args, builtin)?))
             }
-            "eval" => {
+            BuiltinId::Eval => {
                 let outer = std::mem::replace(&mut self.in_eval, true);
                 self.eval_context.push("eval".into());
                 let saved_line = self.eval_line;
@@ -1791,14 +2225,14 @@ impl Shell<'_> {
                 }
                 result
             }
-            "." | "source" => {
+            BuiltinId::Dot | BuiltinId::Source => {
                 let Some((file, argv)) = args.split_first() else {
                     return Err(Fault::error("not enough arguments"));
                 };
                 let native = word::native(file)?;
                 let direct = word::file_path(&self.cwd, native);
                 let path = if std::path::Path::new(native).file_name() != Some(native)
-                    || name == "source" && direct.is_file()
+                    || id == BuiltinId::Source && direct.is_file()
                 {
                     direct
                 } else {
@@ -1831,8 +2265,17 @@ impl Shell<'_> {
                 }
                 result
             }
-            "type" | "which" | "whence" => self.describe_commands(name, args, fds, false),
-            _ => self.module_builtin(name, args, fds),
+            BuiltinId::Type | BuiltinId::Which | BuiltinId::Whence => {
+                self.describe_commands(name, args, fds, false)
+            }
+            BuiltinId::Colon
+            | BuiltinId::True
+            | BuiltinId::False
+            | BuiltinId::Echo
+            | BuiltinId::Exit
+            | BuiltinId::Return
+            | BuiltinId::Cd => unreachable!(),
+            other => self.module_builtin_id(other, name, args, fds),
         })())
     }
     pub(super) fn describe_commands(
@@ -1874,7 +2317,7 @@ impl Shell<'_> {
             let (category, path) = if !external && self.functions.contains_key(arg) {
                 ("function", None)
             } else if !external
-                && (BUILTINS.contains(&&*n)
+                && (is_core_builtin(&n)
                     || DECLARATIONS.contains(&&*n)
                     || self.modules.available('b', &n))
             {
@@ -3124,5 +3567,37 @@ impl Shell<'_> {
             }
         }
         Ok(i32::from(ended))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_builtin_id_map_covers_core_and_module_builtins() {
+        assert!(BUILTIN_MAP.windows(2).all(|w| w[0].0 < w[1].0));
+        for &(name, id) in BUILTIN_MAP {
+            assert_eq!(BuiltinId::lookup(name), Some(id), "{name}");
+            assert_eq!(is_core_builtin(name), id.is_core(), "{name}");
+        }
+        for &name in BUILTINS {
+            let id = BuiltinId::lookup(name).expect("core builtin must have an id");
+            assert!(id.is_core(), "{name}");
+            assert_eq!(id.module_feature(), None, "{name}");
+        }
+        for (fid, feat) in modules::FEATURES.iter().enumerate() {
+            if feat.kind == 'b' {
+                let id = BuiltinId::lookup(feat.name).expect("module builtin must have an id");
+                assert!(!id.is_core(), "{}", feat.name);
+                assert_eq!(id.module_feature(), Some(fid), "{}", feat.name);
+            }
+        }
+        for &decl in DECLARATIONS {
+            assert_eq!(BuiltinId::lookup(decl), None, "{decl}");
+            assert!(!is_core_builtin(decl), "{decl}");
+        }
+        assert_eq!(BuiltinId::lookup("not_a_builtin"), None);
+        assert!(!is_core_builtin("not_a_builtin"));
     }
 }

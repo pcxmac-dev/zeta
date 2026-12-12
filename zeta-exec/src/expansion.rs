@@ -1753,7 +1753,7 @@ impl Shell<'_> {
                     "builtins" => std::str::from_utf8(&key)
                         .ok()
                         .filter(|name| {
-                            crate::builtins::BUILTINS.contains(name)
+                            crate::builtins::is_core_builtin(name)
                                 || self.modules.available('b', name)
                         })
                         .map(|_| b"defined".to_vec()),
