@@ -157,13 +157,22 @@ impl Decoder {
             if best.as_ref().is_some_and(|(n, _)| *n > 2) {
                 csi = false;
             }
+            // A finished CSI is one key unless these bytes prefix a longer
+            // binding. The longer one still uses the KEYTIMEOUT wait below.
+            let prefix = longer(base) || local.is_some_and(longer);
             let interrupted = csi && !matches!(seq.last(), Some(0x20..=0x7e));
             if interrupted {
                 csi = false;
             } else if csi && matches!(seq.last(), Some(0x40..=0x7e)) {
-                return Ok(Key::Bound(seq, Binding::name("undefined-key")));
+                csi = false;
+                if !prefix {
+                    return Ok(Key::Bound(seq, Binding::name("undefined-key")));
+                }
+                if best.is_none() {
+                    best = Some((seq.len(), Binding::name("undefined-key")));
+                }
             }
-            if !longer(base) && !local.is_some_and(longer) && !(csi && seq.len() < 128) {
+            if !prefix && !(csi && seq.len() < 128) {
                 if interrupted {
                     self.queue.push_front(seq.pop().unwrap());
                 }
