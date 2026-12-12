@@ -349,8 +349,7 @@ enum ErrorSuppression {
 }
 
 fn empty_scope() -> Shared<HashMap<String, Saved>> {
-    static EMPTY: std::sync::OnceLock<Shared<HashMap<String, Saved>>> =
-        std::sync::OnceLock::new();
+    static EMPTY: std::sync::OnceLock<Shared<HashMap<String, Saved>>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(Shared::default).clone()
 }
 
