@@ -154,41 +154,97 @@ pub(super) struct Prepared {
     pub(super) precommand: Option<&'static str>,
 }
 
+const _: () = assert!(OPTION_NAMES.len() <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptionId(u16);
+
+impl OptionId {
+    pub(crate) const fn from_name(name: &str) -> Self {
+        let want = name.as_bytes();
+        let mut i = 0;
+        while i < OPTION_NAMES.len() {
+            let candidate = OPTION_NAMES[i].as_bytes();
+            if candidate.len() == want.len() {
+                let mut j = 0;
+                let mut eq = true;
+                while j < want.len() {
+                    if candidate[j] != want[j] {
+                        eq = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if eq {
+                    return Self(i as u16);
+                }
+            }
+            i += 1;
+        }
+        panic!("unknown shell option")
+    }
+
+    pub(crate) const fn from_index(index: usize) -> Self {
+        assert!(index < OPTION_NAMES.len());
+        Self(index as u16)
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 // Each invocation saves the option set for LOCAL_OPTIONS. The option names
 // are fixed, so copying three words suffices even for deeply nested widgets.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ShellOptions([u64; OPTION_NAMES.len().div_ceil(64)]);
 impl ShellOptions {
-    fn index(name: &str) -> Option<usize> {
-        static INDEX: std::sync::LazyLock<HashMap<&str, usize>> = std::sync::LazyLock::new(|| {
-            OPTION_NAMES
-                .iter()
-                .enumerate()
-                .map(|(i, &s)| (s, i))
-                .collect()
-        });
+    fn index(name: &str) -> Option<OptionId> {
+        static INDEX: std::sync::LazyLock<HashMap<&str, OptionId>> =
+            std::sync::LazyLock::new(|| {
+                OPTION_NAMES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, OptionId::from_index(i)))
+                    .collect()
+            });
         INDEX.get(name).copied()
     }
-    pub fn contains(&self, name: &str) -> bool {
-        Self::index(name).is_some_and(|i| self.0[i / 64] & (1 << (i % 64)) != 0)
+    #[inline]
+    pub(crate) fn contains_id(&self, id: OptionId) -> bool {
+        let i = id.index();
+        self.0[i / 64] & (1 << (i % 64)) != 0
     }
-    pub fn insert(&mut self, name: &str) -> bool {
-        let Some(i) = Self::index(name) else {
-            return false;
-        };
+    #[inline]
+    pub(crate) fn insert_id(&mut self, id: OptionId) -> bool {
+        let i = id.index();
         let bit = 1 << (i % 64);
         let old = self.0[i / 64];
         self.0[i / 64] |= bit;
         old & bit == 0
     }
-    pub fn remove(&mut self, name: &str) -> bool {
-        let Some(i) = Self::index(name) else {
-            return false;
-        };
+    #[inline]
+    pub(crate) fn remove_id(&mut self, id: OptionId) -> bool {
+        let i = id.index();
         let bit = 1 << (i % 64);
         let old = self.0[i / 64];
         self.0[i / 64] &= !bit;
         old & bit != 0
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        Self::index(name).is_some_and(|id| self.contains_id(id))
+    }
+    pub fn insert(&mut self, name: &str) -> bool {
+        let Some(id) = Self::index(name) else {
+            return false;
+        };
+        self.insert_id(id)
+    }
+    pub fn remove(&mut self, name: &str) -> bool {
+        let Some(id) = Self::index(name) else {
+            return false;
+        };
+        self.remove_id(id)
     }
     pub(super) fn apply(&mut self, mask: Self, values: Self) {
         for ((word, mask), value) in self.0.iter_mut().zip(mask.0).zip(values.0) {
@@ -517,7 +573,7 @@ impl Shell<'_> {
                         item.value.filenames(
                             self,
                             fds,
-                            self.options.contains("glob"),
+                            self.options.contains_id(opt!("glob")),
                             &mut group,
                             &mut values,
                         )?;
@@ -546,7 +602,7 @@ impl Shell<'_> {
         let fields = self.fields(raw, fds, expansion::Mode::GlobAssignment)?;
         if !fields
             .first()
-            .is_some_and(|f| f.assignment_pattern(self.options.contains("extendedglob")))
+            .is_some_and(|f| f.assignment_pattern(self.options.contains_id(opt!("extendedglob"))))
         {
             let value = fields
                 .into_iter()
@@ -727,7 +783,7 @@ impl Shell<'_> {
                 if let Some((key, cat)) = item.key {
                     let key = String::from_utf8_lossy(&key);
                     let n = self.math(&key)?.integer();
-                    next = if self.options.contains("ksharrays") && n >= 0 {
+                    next = if self.options.contains_id(opt!("ksharrays")) && n >= 0 {
                         n as usize
                     } else if n > 0 {
                         (n - 1) as usize
@@ -773,7 +829,7 @@ impl Shell<'_> {
         let mut precommand = None;
         let mut pending = Vec::new();
         let mut group = glob::Group::default();
-        let mut generate = self.options.contains("glob");
+        let mut generate = self.options.contains_id(opt!("glob"));
         for part in parts {
             match part {
                 Part::Precommand("noglob") => generate = false,
@@ -787,7 +843,7 @@ impl Shell<'_> {
                     if pending.is_empty()
                         && precommand.is_none()
                         && !self.no_alias
-                        && self.options.contains("aliases")
+                        && self.options.contains_id(opt!("aliases"))
                         && self.aliases.contains_key(w.as_bytes())
                         && !self.active_aliases.contains(w.as_bytes())
                     {
@@ -859,7 +915,7 @@ impl Shell<'_> {
         // Prefix assignment RHSs expand in order after command arguments.
         for (name, value, append) in prefix {
             let data = match value {
-                Value::Scalar(raw) if generate && self.options.contains("globassign") => {
+                Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
                     self.glob_assignment(raw, fds)?
                 }
                 _ => self.assignment_value(name, value, append, fds)?.data,
@@ -877,7 +933,7 @@ impl Shell<'_> {
                 // after expanding the RHS, so a whole array can be shadowed by a scalar.
                 if !declaring
                     && base == name
-                    && self.options.contains("ksharrays")
+                    && self.options.contains_id(opt!("ksharrays"))
                     && matches!(data, Initializer::Value(Data::Scalar(_)))
                     && let Some(old) = self.variables.get(base)
                     && matches!(old.data, Data::Array(_) | Data::Association(_))
@@ -889,7 +945,7 @@ impl Shell<'_> {
                 }
             }
             self.initialize(name, data, append, fds)?;
-            if !declaring && !words.is_empty() || self.options.contains("allexport") {
+            if !declaring && !words.is_empty() || self.options.contains_id(opt!("allexport")) {
                 let mut p = self.current(base);
                 p.exported = true;
                 self.store_param(base, p, fds)?;
@@ -907,9 +963,9 @@ impl Shell<'_> {
     pub(super) fn trace_simple(&mut self, cmd: &Prepared, fds: &Descriptors) -> Result<()> {
         let prompt = self.current("PS4").data.scalar();
         // Expanding PS4 can itself evaluate commands.
-        self.options.remove("xtrace");
+        self.options.remove_id(opt!("xtrace"));
         let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
-        self.options.insert("xtrace");
+        self.options.insert_id(opt!("xtrace"));
         let Some(mut out) = self
             .source_trace_fd
             .as_deref()
@@ -1109,7 +1165,7 @@ impl Shell<'_> {
                         writeln!(out)?;
                         continue;
                     }
-                    if self.options.contains("posixbuiltins") && kind == "typeset" {
+                    if self.options.contains_id(opt!("posixbuiltins")) && kind == "typeset" {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         let description = p.type_description(name, local);
                         let mut out = platform::file(fds, 1)?;
@@ -1245,7 +1301,7 @@ impl Shell<'_> {
                     .is_none_or(|scope| scope.contains_key(name))
                 && self.get(name).is_some()
             {
-                if !self.options.contains("typesetsilent") && !p.hide_value {
+                if !self.options.contains_id(opt!("typesetsilent")) && !p.hide_value {
                     let mut out = platform::file(fds, 1)?;
                     out.write_all(&p.assignment_text(name, false, true))?;
                     writeln!(out)?;
@@ -1253,7 +1309,7 @@ impl Shell<'_> {
                 continue;
             }
             let mut declare_unset = value.is_none()
-                && self.options.contains("typesettounset")
+                && self.options.contains_id(opt!("typesettounset"))
                 && self.get(name).is_none();
             if flags.contains('n') && target != name {
                 return Err(Fault::error(format!(
@@ -1265,7 +1321,7 @@ impl Shell<'_> {
                 || kind != "local"
                     && flags.contains('x')
                     && !remove.contains('g')
-                    && self.options.contains("globalexport");
+                    && self.options.contains_id(opt!("globalexport"));
             if !self.scopes.is_empty() && !global {
                 if target != name && !self.scopes.last().unwrap().contains_key(name) {
                     return Err(Fault {
@@ -1279,7 +1335,8 @@ impl Shell<'_> {
                 {
                     entry.insert(saved);
                     p = Parameter::default();
-                    declare_unset = value.is_none() && self.options.contains("typesettounset");
+                    declare_unset =
+                        value.is_none() && self.options.contains_id(opt!("typesettounset"));
                 }
             }
             if p.readonly && (value.is_some() || remove.contains('r')) {
@@ -1307,8 +1364,8 @@ impl Shell<'_> {
                             }
                         }
                         let mut target = sh.current(dest);
-                        target.unset |=
-                            sh.options.contains("typesettounset") && sh.get(dest).is_none();
+                        target.unset |= sh.options.contains_id(opt!("typesettounset"))
+                            && sh.get(dest).is_none();
                         target.tagged = flags == "t";
                         sh.store_single(dest, target)
                     })?;
@@ -1718,7 +1775,8 @@ impl Shell<'_> {
                 let outer = std::mem::replace(&mut self.in_eval, true);
                 self.eval_context.push("eval".into());
                 let saved_line = self.eval_line;
-                self.eval_line = (!self.options.contains("evallineno")).then_some(self.line);
+                self.eval_line =
+                    (!self.options.contains_id(opt!("evallineno"))).then_some(self.line);
                 let name = if self.eval_line.is_some() {
                     self.name
                 } else {
@@ -1887,7 +1945,10 @@ impl Shell<'_> {
         Ok(status)
     }
     pub(super) fn alias_input<'s>(&self, source: &'s [u8]) -> Result<std::borrow::Cow<'s, [u8]>> {
-        if self.no_alias || !self.options.contains("aliases") || self.global_aliases.is_empty() {
+        if self.no_alias
+            || !self.options.contains_id(opt!("aliases"))
+            || self.global_aliases.is_empty()
+        {
             return Ok(source.into());
         }
         self.expand_global_aliases(source, &mut vec![])
@@ -1993,8 +2054,8 @@ impl Shell<'_> {
                 out.write_all(b"=")?;
                 out.write_all(&expansion::display_quoted(
                     v,
-                    self.options.contains("extendedglob"),
-                    self.options.contains("rcquotes"),
+                    self.options.contains_id(opt!("extendedglob")),
+                    self.options.contains_id(opt!("rcquotes")),
                 ))?;
                 writeln!(out)?;
             } else {
@@ -2131,7 +2192,7 @@ impl Shell<'_> {
         })
     }
     fn getopts(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let mut posix = self.options.contains("posixbuiltins");
+        let mut posix = self.options.contains_id(opt!("posixbuiltins"));
         while let Some((option, rest)) = args.split_first() {
             let Some(flags) = option.strip_prefix(b"-") else {
                 break;
@@ -2319,7 +2380,7 @@ impl Shell<'_> {
                 .collect();
             names.sort_unstable();
             let set = cmd == "setopt";
-            let ksh = self.options.contains("kshoptionprint");
+            let ksh = self.options.contains_id(opt!("kshoptionprint"));
             let mut out = platform::file(fds, 1)?;
             for name in names {
                 let (key, invert) = option_key(name);
@@ -2416,7 +2477,7 @@ impl Shell<'_> {
         let (key, invert) = option_key(&normalized);
         enable ^= invert;
         if key == "interactive" {
-            return if enable == self.options.contains(key) {
+            return if enable == self.options.contains_id(opt!("interactive")) {
                 Ok(())
             } else {
                 Err(Fault::error(format!("can't change option: {name}")))
@@ -2508,10 +2569,10 @@ impl Shell<'_> {
         };
         let mut options =
             RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
-        if !self.options.contains("casematch") {
+        if !self.options.contains_id(opt!("casematch")) {
             options |= RegexOptions::REGEX_OPTION_IGNORECASE;
         }
-        let encoding = if self.options.contains("multibyte")
+        let encoding = if self.options.contains_id(opt!("multibyte"))
             && std::str::from_utf8(pattern).is_ok()
             && std::str::from_utf8(text).is_ok()
         {
@@ -2564,9 +2625,9 @@ impl Shell<'_> {
         let mut groups = vec![];
         let mut starts = vec![];
         let mut ends = vec![];
-        let origin = i64::from(!self.options.contains("ksharrays"));
-        let bash = self.options.contains("bashrematch");
-        let multibyte = self.options.contains("multibyte");
+        let origin = i64::from(!self.options.contains_id(opt!("ksharrays")));
+        let bash = self.options.contains_id(opt!("bashrematch"));
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         let offset = |i| {
             (if multibyte {
                 String::from_utf8_lossy(&text[..i]).chars().count()
@@ -2788,7 +2849,7 @@ impl Shell<'_> {
         let mut timeout = None;
         let mut from_stack = false;
         let (mut fd, mut delim, mut count) = (0, &b"\n"[..], None);
-        let multibyte = self.options.contains("multibyte");
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         let (mut raw, mut array, mut echo, mut assign, mut query) =
             (false, false, false, true, false);
         while let Some((arg, tail)) = args.split_first() {
@@ -2892,7 +2953,7 @@ impl Shell<'_> {
         if let Some(prompt) = args
             .first()
             .and_then(|a| a.iter().position(|&b| b == b'?').map(|i| &a[i + 1..]))
-            && self.options.contains("interactive")
+            && self.options.contains_id(opt!("interactive"))
         {
             platform::file(fds, 2)?.write_all(prompt)?;
         }

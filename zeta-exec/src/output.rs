@@ -793,7 +793,9 @@ impl Shell<'_> {
                 let mut length = text.len();
                 if matches!(spec, b's' | b'b') {
                     let limit = precision.unwrap_or(usize::MAX);
-                    if self.options.contains("multibyte") && (width != 0 || precision.is_some()) {
+                    if self.options.contains_id(opt!("multibyte"))
+                        && (width != 0 || precision.is_some())
+                    {
                         let units = text.utf8_chunks().flat_map(|chunk| {
                             chunk
                                 .valid()

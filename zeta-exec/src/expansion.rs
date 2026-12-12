@@ -464,8 +464,8 @@ impl Field {
         let mut pending = vec![self];
         while let Some(mut field) = pending.pop() {
             if let Some((open, close, values)) = field.alternatives(
-                sh.options.contains("braceccl"),
-                sh.options.contains("multibyte"),
+                sh.options.contains_id(opt!("braceccl")),
+                sh.options.contains_id(opt!("multibyte")),
             )? {
                 if pending.len() + out.len() + values.len() > 100_000 {
                     return Err(Fault::error("brace expansion too large"));
@@ -483,7 +483,7 @@ impl Field {
                 if bytes.starts_with(b"=")
                     && bytes.len() > 1
                     && field.syntax.first() == Some(&0)
-                    && sh.options.contains("equals")
+                    && sh.options.contains_id(opt!("equals"))
                 {
                     let end = field
                         .syntax
@@ -500,7 +500,7 @@ impl Field {
                                 *i = *i - end + replacement.len();
                             }
                             bytes.splice(..end, replacement);
-                        } else if sh.options.contains("nomatch") {
+                        } else if sh.options.contains_id(opt!("nomatch")) {
                             return Err(Fault::error(format!(
                                 "{} not found",
                                 name.to_string_lossy()
@@ -517,7 +517,7 @@ impl Field {
                         _ => sh.named_directory(name).map(Data::Scalar),
                     };
                     let Some(home) = home else {
-                        if !sh.options.contains("nomatch") {
+                        if !sh.options.contains_id(opt!("nomatch")) {
                             out.push(field);
                             continue;
                         }
@@ -583,7 +583,7 @@ fn visible_byte(byte: u8) -> Vec<u8> {
 }
 impl Shell<'_> {
     fn name_len(&self, s: &str) -> usize {
-        let posix = self.options.contains("posixidentifiers");
+        let posix = self.options.contains_id(opt!("posixidentifiers"));
         if s.starts_with(['?', '#', '@', '*', '!', '$', '-']) {
             1
         } else if s.starts_with(|c: char| c.is_ascii_digit()) {
@@ -751,7 +751,7 @@ impl Shell<'_> {
             field.filenames(
                 self,
                 fds,
-                self.options.contains("glob"),
+                self.options.contains_id(opt!("glob")),
                 &mut group,
                 &mut out,
             )?;
@@ -830,7 +830,7 @@ impl Shell<'_> {
                 child.variables.remove(name);
                 child.environment.remove(name);
             }
-            child.options.remove("cshnullcmd");
+            child.options.remove_id(opt!("cshnullcmd"));
         }
         child.last = child.evaluate(code, self.name, &cloned)?;
         child.dispatch_trap("EXIT", &cloned);
@@ -1012,7 +1012,7 @@ impl Shell<'_> {
                     } else if n == '\'' {
                         let mut bytes =
                             zeta_lex::heredoc::dollar_quoted_bytes(&tail[1..j + 1], self.encoding);
-                        if self.options.contains("posixstrings")
+                        if self.options.contains_id(opt!("posixstrings"))
                             && let Some(end) = bytes.iter().position(|&b| b == 0)
                         {
                             bytes.truncate(end);
@@ -1027,8 +1027,9 @@ impl Shell<'_> {
             }
             let quoted = quote.is_some() || single;
             let mut cross = false;
-            let mut glob_subst =
-                matches!(c, '$' | '`') && quote.is_none() && self.options.contains("globsubst");
+            let mut glob_subst = matches!(c, '$' | '`')
+                && quote.is_none()
+                && self.options.contains_id(opt!("globsubst"));
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
                     let mut code = String::new();
@@ -1088,7 +1089,7 @@ impl Shell<'_> {
                                 && self.name_len(&tail[1..]) > 0,
                         );
                     let mut n = prefix + self.name_len(&tail[prefix..]);
-                    if !self.options.contains("ksharrays") && tail[n..].starts_with('[') {
+                    if !self.options.contains_id(opt!("ksharrays")) && tail[n..].starts_with('[') {
                         n += balanced(&tail[n..], '[', ']')?;
                     }
                     (&tail[..n], n)
@@ -1100,7 +1101,8 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument;
                     name
                 } else {
-                    cross = mode == Mode::Argument && self.options.contains("rcexpandparam");
+                    cross =
+                        mode == Mode::Argument && self.options.contains_id(opt!("rcexpandparam"));
                     expr
                 };
                 let force_glob = expr.starts_with('~');
@@ -1193,7 +1195,9 @@ impl Shell<'_> {
                 }
                 if quote.is_none()
                     && (c == '~'
-                        || c == '=' && field.bytes.is_empty() && self.options.contains("equals")
+                        || c == '='
+                            && field.bytes.is_empty()
+                            && self.options.contains_id(opt!("equals"))
                         || matches!(
                             mode,
                             Mode::Pattern
@@ -1205,8 +1209,8 @@ impl Shell<'_> {
                             && pattern::META.contains(&(c as u8))
                         || !single
                             && ("{,}.".contains(c)
-                                || c == '-' && self.options.contains("braceccl"))
-                            && !self.options.contains("ignorebraces"))
+                                || c == '-' && self.options.contains_id(opt!("braceccl")))
+                            && !self.options.contains_id(opt!("ignorebraces")))
                 {
                     field.syntax.push(field.bytes.len());
                 }
@@ -1355,7 +1359,8 @@ impl Shell<'_> {
         Ok((out, raw[end..].strip_prefix('/').unwrap_or("")))
     }
     fn nofork(&mut self, expr: &str, quoted: bool, mode: Mode, fds: &Descriptors) -> Result<Data> {
-        let split = !quoted && mode == Mode::Argument && self.options.contains("shwordsplit");
+        let split =
+            !quoted && mode == Mode::Argument && self.options.contains_id(opt!("shwordsplit"));
         let trim_all = self.emulation != "zsh";
         let capture = expr.starts_with(char::is_whitespace);
         let (parameter, code) = if expr.starts_with('{') {
@@ -1532,7 +1537,7 @@ impl Shell<'_> {
                         let width = i32::try_from(width)
                             .map_err(|_| Fault::error("error in flags"))?
                             as usize;
-                        let multi = self.options.contains("multibyte");
+                        let multi = self.options.contains_id(opt!("multibyte"));
                         let default = padding_chars(&self.ifs(), multi)
                             .into_iter()
                             .take(1)
@@ -1624,7 +1629,7 @@ impl Shell<'_> {
         if let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             expr = inner;
         }
-        let mut split_words = !quoted && self.options.contains("shwordsplit");
+        let mut split_words = !quoted && self.options.contains_id(opt!("shwordsplit"));
         let mut forced_split = false;
         let suppress_split = expr.starts_with("==");
         if let Some(s) = expr.strip_prefix("==") {
@@ -1796,7 +1801,7 @@ impl Shell<'_> {
         };
         let mut separate = name == "@" || flags.contains('@');
         if !rest.starts_with('[')
-            && self.options.contains("ksharrays")
+            && self.options.contains_id(opt!("ksharrays"))
             && !matches!(name, "@" | "*")
             && let Some(Data::Array(v)) = &value
         {
@@ -1930,7 +1935,7 @@ impl Shell<'_> {
                     } else {
                         String::from_utf8_lossy(&bytes)
                     };
-                    if !self.options.contains("interactive") {
+                    if !self.options.contains_id(opt!("interactive")) {
                         self.jump = Some(Jump::Exit);
                     }
                     return Err(Fault::error(format!("{name}: {message}")));
@@ -2270,7 +2275,7 @@ impl Shell<'_> {
             };
         } else if !rest.is_empty() {
             return Err(Fault::error("bad substitution"));
-        } else if !set && self.options.contains("nounset") {
+        } else if !set && self.options.contains_id(opt!("nounset")) {
             return Err(Fault::error(format!("{name}: parameter not set")));
         }
         if flags.contains('#') {
@@ -2279,7 +2284,7 @@ impl Shell<'_> {
             for v in &mut values {
                 match self.math(&String::from_utf8_lossy(v)).map(|n| n.integer()) {
                     Ok(n) if n >= 0 => {
-                        if self.options.contains("multibyte")
+                        if self.options.contains_id(opt!("multibyte"))
                             && n > 127
                             && let Some(c) = char::from_u32(n as u32)
                         {
@@ -2300,7 +2305,7 @@ impl Shell<'_> {
                 Data::Array(values)
             };
         }
-        let multibyte = self.options.contains("multibyte");
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         let width_mode = if multibyte {
             flags.matches('m').count()
         } else {
@@ -2530,15 +2535,17 @@ impl Shell<'_> {
             if flags.contains("q+") {
                 *field = display_quoted(
                     field,
-                    self.options.contains("extendedglob"),
-                    self.options.contains("rcquotes"),
+                    self.options.contains_id(opt!("extendedglob")),
+                    self.options.contains_id(opt!("rcquotes")),
                 );
             } else if flags.contains("qqqq") {
                 *field = dollar_quote(field, false);
             } else if flags.contains("qqq") {
                 let mut quoted = vec![b'"'];
                 for &b in field.iter() {
-                    if b"\\\"\x60$".contains(&b) || b == b'!' && self.options.contains("banghist") {
+                    if b"\\\"\x60$".contains(&b)
+                        || b == b'!' && self.options.contains_id(opt!("banghist"))
+                    {
                         quoted.push(b'\\');
                     }
                     quoted.push(b);
@@ -2546,7 +2553,7 @@ impl Shell<'_> {
                 quoted.push(b'"');
                 *field = quoted;
             } else if flags.contains("q-") {
-                *field = minimal_quotes(field, self.options.contains("extendedglob"));
+                *field = minimal_quotes(field, self.options.contains_id(opt!("extendedglob")));
             } else if flags.contains("qq") {
                 let mut single = vec![b'\''];
                 for &b in field.iter() {
@@ -2559,7 +2566,7 @@ impl Shell<'_> {
                 single.push(b'\'');
                 *field = single;
             } else if flags.contains('q') {
-                *field = quote_parameter(field, self.options.contains("extendedglob"));
+                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")));
             }
         }
         if left_pad.is_some() || right_pad.is_some() {

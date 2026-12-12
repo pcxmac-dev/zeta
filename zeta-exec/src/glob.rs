@@ -537,20 +537,20 @@ impl Shell<'_> {
         out: &mut Vec<Vec<u8>>,
         fds: &Descriptors,
     ) -> Result<()> {
-        let ext = self.options.contains("extendedglob");
+        let ext = self.options.contains_id(opt!("extendedglob"));
         let start = qualifier_start(
             &source,
-            self.options.contains("bareglobqual"),
+            self.options.contains_id(opt!("bareglobqual")),
             ext,
-            self.options.contains("kshglob"),
+            self.options.contains_id(opt!("kshglob")),
         );
         if start.is_none() && !magic(&source, ext) {
             out.push(bytes);
             return Ok(());
         }
         let mut source = source.as_slice();
-        let dots = self.options.contains("globdots");
-        let null = self.options.contains("nullglob");
+        let dots = self.options.contains_id(opt!("globdots"));
+        let null = self.options.contains_id(opt!("nullglob"));
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
@@ -569,13 +569,13 @@ impl Shell<'_> {
         };
         let mut matches = match self.scan(source, &q, ext, fds) {
             Ok(matches) => matches,
-            Err(ScanError::Pattern(_)) if !self.options.contains("badpattern") => {
+            Err(ScanError::Pattern(_)) if !self.options.contains_id(opt!("badpattern")) => {
                 out.push(bytes);
                 return Ok(());
             }
             Err(ScanError::Pattern(e) | ScanError::Other(e)) => return Err(e),
         };
-        let numeric = self.options.contains("numericglobsort");
+        let numeric = self.options.contains_id(opt!("numericglobsort"));
         matches.sort_by(|a, b| {
             let order = if q.by_time {
                 b.1.cmp(&a.1)
@@ -595,11 +595,11 @@ impl Shell<'_> {
             if q.null {
                 return Ok(());
             }
-            if self.options.contains("cshnullglob") {
+            if self.options.contains_id(opt!("cshnullglob")) {
                 group.missed = true;
                 return Ok(());
             }
-            if self.options.contains("nomatch") {
+            if self.options.contains_id(opt!("nomatch")) {
                 return Err(Fault::error(format!(
                     "no matches found: {}",
                     String::from_utf8_lossy(&bytes)
@@ -677,8 +677,8 @@ impl Shell<'_> {
         let sections = exclusions(source, ext);
         let mut source = sections[0];
         let mut flags = Flags::filename();
-        flags.ksh = self.options.contains("kshglob");
-        flags.posix_identifiers = self.options.contains("posixidentifiers");
+        flags.ksh = self.options.contains_id(opt!("kshglob"));
+        flags.posix_identifiers = self.options.contains_id(opt!("posixidentifiers"));
         // Flags before an absolute path apply from its root.
         if ext
             && source.starts_with(b"(#")

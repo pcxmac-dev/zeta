@@ -2104,7 +2104,7 @@ fn invalid_option_entries_warn_and_leave_valid_updates_in_effect() {
 fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
     let dir = tempdir().unwrap();
     let mut shell = new_runtime("zsh", dir.path().into(), &[]);
-    shell.options.insert("interactive");
+    shell.options.insert_id(opt!("interactive"));
     let (status, out, err) = eval_in(
         "options+=(GLOB_SUBST on); [[ -o globsubst ]] || exit 8
          options+=([GLOB_SUBST]=off); [[ ! -o globsubst ]] || exit 9
@@ -4159,4 +4159,81 @@ fn subshell_shares_widget_bindings_and_detaches_on_redefinition() {
     ));
     child.widgets.insert("example".into(), b"child".to_vec());
     assert_eq!(parent.widgets["example"], b"original");
+}
+
+#[test]
+fn option_ids_resolve_at_compile_time_and_match_string_lookups() {
+    const FIRST: builtins::OptionId = opt!("aliases");
+    const EXTENDED: builtins::OptionId = opt!("extendedglob");
+    const INTERACTIVE: builtins::OptionId = opt!("interactive");
+    const LAST: builtins::OptionId = opt!("zle");
+
+    assert_eq!(builtins::OPTION_NAMES[FIRST.index()], "aliases");
+    assert_eq!(builtins::OPTION_NAMES[EXTENDED.index()], "extendedglob");
+    assert_eq!(builtins::OPTION_NAMES[INTERACTIVE.index()], "interactive");
+    assert_eq!(LAST.index(), builtins::OPTION_NAMES.len() - 1);
+    assert_eq!(builtins::OPTION_NAMES[LAST.index()], "zle");
+
+    let mut opts = builtins::ShellOptions::default();
+    for (i, &name) in builtins::OPTION_NAMES.iter().enumerate() {
+        let id = builtins::OptionId::from_name(name);
+        assert_eq!(id.index(), i, "{name}");
+        assert_eq!(id, builtins::OptionId::from_index(i), "{name}");
+        assert!(!opts.contains_id(id), "{name}");
+        assert!(!opts.contains(name), "{name}");
+
+        assert!(opts.insert_id(id), "{name}");
+        assert!(!opts.insert_id(id), "{name}");
+        assert!(opts.contains_id(id), "{name}");
+        assert!(opts.contains(name), "{name}");
+
+        assert!(opts.remove_id(id), "{name}");
+        assert!(!opts.remove_id(id), "{name}");
+        assert!(!opts.contains_id(id), "{name}");
+        assert!(!opts.contains(name), "{name}");
+
+        assert!(opts.insert(name), "{name}");
+        assert!(opts.contains_id(id), "{name}");
+        assert!(opts.remove(name), "{name}");
+        assert!(!opts.contains_id(id), "{name}");
+    }
+
+    assert!(!opts.contains("notanoption"));
+    assert!(!opts.insert("notanoption"));
+    assert!(!opts.remove("notanoption"));
+    expect(
+        "setopt EXTENDED_GLOB; [[ -o extended_glob && ! -o NO_EXTENDED_GLOB ]] && print $options[extendedglob]; unsetopt extendedglob; [[ -o noextendedglob ]] && print $options[extendedglob]",
+        0,
+        "on\noff\n",
+    );
+}
+
+#[test]
+#[should_panic(expected = "unknown shell option")]
+fn unknown_option_id_panics_for_compile_time_rejection() {
+    let _ = builtins::OptionId::from_name(std::hint::black_box("not_a_real_option"));
+}
+
+#[test]
+fn release_profile_enables_fat_lto_and_keeps_unwinding() {
+    let manifest = include_str!("../../Cargo.toml");
+    let (_, tail) = manifest
+        .split_once("[profile.release]")
+        .expect("workspace Cargo.toml must define [profile.release]");
+    let section = tail
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .collect::<Vec<_>>();
+    assert!(section.iter().any(|line| line.trim() == r#"lto = "fat""#));
+    assert!(
+        section
+            .iter()
+            .any(|line| line.trim() == "codegen-units = 1")
+    );
+    assert!(
+        !section
+            .iter()
+            .any(|line| line.trim() == r#"panic = "abort""#)
+    );
 }

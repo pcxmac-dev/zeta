@@ -256,7 +256,7 @@ impl Shell<'_> {
         if self.history_stack.is_empty() {
             return Err(Fault::error("no history stack"));
         }
-        if self.options.contains("interactive") {
+        if self.options.contains_id(opt!("interactive")) {
             self.history.save()?;
         }
         let ctx = self.history_stack.pop().unwrap();
@@ -296,7 +296,7 @@ impl Shell<'_> {
                     {
                         self.active_event = None;
                     }
-                } else if self.options.contains("interactive") {
+                } else if self.options.contains_id(opt!("interactive")) {
                     self.history.write_file(
                         &p,
                         if flags.has(b'W') {
@@ -407,7 +407,7 @@ impl Shell<'_> {
                 code.pop();
             }
         }
-        if self.options.contains("interactive") {
+        if self.options.contains_id(opt!("interactive")) {
             self.history.remove_current(active);
             self.active_event = self.history.record(&code, history::now());
         }
