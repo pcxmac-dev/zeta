@@ -391,7 +391,7 @@ pub(super) fn run_job(
         .collect();
     sh.eval_context = String::from_utf8_lossy(contexts)
         .split(':')
-        .map(str::to_owned)
+        .map(eval_context_entry)
         .collect();
     sh.invocation_name = invocation.into();
     sh.argzero = zero.into();
