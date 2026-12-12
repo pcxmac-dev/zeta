@@ -1,11 +1,79 @@
 // Completion parameters, compadd and insertion follow Src/Zle/complete.c,
 // compcore.c and compresult.c. Copyright (c) 1999 Sven Wischnowsky.
 // See LICENSE.md.
+use super::display::visible;
 use super::editor::Line;
 use super::listing::{Alignment, Candidate, Group, Matches, file_kind};
 use crate::*;
-use std::collections::BTreeSet;
 use std::ops::Range;
+
+// Decline the whole request at the limit. A truncated list can look like a
+// unique match and insert a different filename.
+const SCAN_LIMIT: usize = 100_000;
+const CANDIDATE_LIMIT: usize = 16_384;
+const CANDIDATE_BYTES: usize = 4 << 20;
+const MATCH_STATES: usize = 65_536;
+
+fn retain_candidate(count: usize, remaining: &mut usize, size: usize) -> Option<()> {
+    if count >= CANDIDATE_LIMIT {
+        return None;
+    }
+    *remaining = remaining.checked_sub(size)?;
+    Some(())
+}
+
+#[test]
+fn completion_limits_names_bytes_and_reachable_boundaries() {
+    let mut remaining = 8;
+    assert!(retain_candidate(CANDIDATE_LIMIT, &mut remaining, 1).is_none());
+    assert!(retain_candidate(0, &mut remaining, 8).is_some());
+    assert!(retain_candidate(1, &mut remaining, 1).is_none());
+    let matcher = Matchers {
+        skip_left: true,
+        ..Default::default()
+    };
+    assert!(matcher.match_path_with_limit("a", "aaaa", 3).is_none());
+    assert!(matcher.match_path_with_limit("a", "aaaa", 4).is_some());
+}
+
+#[test]
+fn listings_and_menus_show_controls_without_changing_candidates() {
+    let name = "a\x1b[2J\x07\n";
+    let candidate = Candidate {
+        alignment: None,
+        word: name.into(),
+        display: name.into(),
+        quoted: false,
+        ignored_suffix: String::new(),
+        explicit_display: false,
+        kind: "fi",
+        add_space: true,
+        auto_slash: false,
+    };
+    let mut matches = Matches::default();
+    matches.add(Group {
+        entries: vec![candidate],
+        ..Default::default()
+    });
+    let (values, listing) = matches.finish("fi=32", &Default::default());
+    assert!(listing.starts_with("\x1b[32ma\\u{1b}\\[2J"));
+    let menu = Menu {
+        values,
+        index: 0,
+        original: None,
+        pending: false,
+        replay: None,
+        deferred_list: false,
+        range: 0..0,
+        line: vec![],
+        cursor: 0,
+    };
+    assert_eq!(menu.values[0].word, name);
+    for text in [menu.listing(), listing] {
+        assert!(!text.contains("\x1b[2J"));
+        assert!(!text.contains(['\n', '\x07']));
+    }
+}
 
 pub(super) fn widget(w: &str) -> bool {
     matches!(
@@ -53,9 +121,9 @@ impl Menu {
             .enumerate()
             .map(|(i, v)| {
                 if self.index == i {
-                    format!("\x1b[7m{}\x1b[27m", v.display)
+                    format!("\x1b[7m{}\x1b[27m", visible(&v.display))
                 } else {
-                    v.display.clone()
+                    visible(&v.display).into_owned()
                 }
             })
             .collect::<Vec<_>>()
@@ -199,6 +267,14 @@ impl Matchers {
         })
     }
     fn match_path(&self, prefix: &str, word: &str) -> Option<Vec<usize>> {
+        self.match_path_with_limit(prefix, word, MATCH_STATES)
+    }
+    fn match_path_with_limit(
+        &self,
+        prefix: &str,
+        word: &str,
+        mut remaining: usize,
+    ) -> Option<Vec<usize>> {
         // Keep one predecessor per reachable boundary. A later occurrence
         // of an anchor can succeed when the following literal did not fit.
         let mut layers = vec![BTreeMap::from([(0, 0)])];
@@ -226,6 +302,7 @@ impl Matchers {
                     let i = start + n;
                     scanned_until = i + w.len_utf8();
                     if self.spelling(c, w).is_some() {
+                        remaining = remaining.checked_sub(1)?;
                         next.insert(scanned_until, start);
                     }
                     if !(previous.is_none() && self.skip_left
@@ -841,49 +918,52 @@ impl Shell<'_> {
         }
         status
     }
-    fn default_matches(&self, ctx: &Context) -> Vec<String> {
+    fn default_matches(&self, ctx: &Context) -> Option<Vec<String>> {
+        let mut remaining = CANDIDATE_BYTES;
+        let mut files = vec![];
+        let mut keep = |s: String| {
+            retain_candidate(files.len(), &mut remaining, s.len())?;
+            files.push(s);
+            Some(())
+        };
         let p = &ctx.prefix;
         if let Some(rest) = p.strip_prefix('$') {
             let braced = rest.starts_with('{');
             let prefix = rest.trim_start_matches('{');
-            return self
+            for n in self
                 .parameter_names()
                 .into_iter()
                 .filter(|n| n.starts_with(prefix))
-                .map(|n| {
-                    if braced {
-                        format!("${{{n}}}")
-                    } else {
-                        format!("${n}")
-                    }
-                })
-                .collect();
+            {
+                keep(if braced {
+                    format!("${{{n}}}")
+                } else {
+                    format!("${n}")
+                })?;
+            }
+            return Some(files);
         }
         if ctx.current == 0
             && ctx.redirect.is_none()
             && ctx.array.is_none()
             && !p.contains(['/', '\\'])
         {
-            let mut cmds: BTreeSet<_> = builtins::BUILTINS
+            // The caller sorts and deduplicates the retained names.
+            for cmd in builtins::BUILTINS
                 .iter()
                 .copied()
                 .chain(self.modules.builtin_names())
-                .map(str::to_owned)
-                .collect();
-            cmds.extend(
-                self.functions
-                    .keys()
-                    .map(|k| String::from_utf8_lossy(k).into_owned()),
-            );
-            cmds.extend(
-                self.command_paths()
-                    .keys()
-                    .map(|s| String::from_utf8_lossy(s.as_slice()).into_owned()),
-            );
-            return cmds
-                .into_iter()
                 .filter(|s| s.starts_with(p) && s.ends_with(&ctx.suffix))
-                .collect();
+            {
+                keep(cmd.to_owned())?;
+            }
+            for key in self.functions.keys().chain(self.command_paths().keys()) {
+                let cmd = String::from_utf8_lossy(key);
+                if cmd.starts_with(p) && cmd.ends_with(&ctx.suffix) {
+                    keep(cmd.into_owned())?;
+                }
+            }
+            return Some(files);
         }
         let split = p
             .rfind(|c| c == '/' || cfg!(windows) && c == '\\')
@@ -896,9 +976,14 @@ impl Shell<'_> {
         } else {
             self.cwd.join(prefix)
         };
-        let mut files = vec![];
         if let Ok(entries) = path.read_dir() {
-            for e in entries.flatten() {
+            for (index, entry) in entries.enumerate() {
+                if index >= SCAN_LIMIT {
+                    return None;
+                }
+                let Ok(e) = entry else {
+                    continue;
+                };
                 let file = e.file_name().to_string_lossy().into_owned();
                 if !name.starts_with('.') && file.starts_with('.') {
                     continue;
@@ -914,11 +999,11 @@ impl Shell<'_> {
                     } else {
                         ""
                     };
-                    files.push(format!("{prefix}{file}{slash}"));
+                    keep(format!("{prefix}{file}{slash}"))?;
                 }
             }
         }
-        files
+        Some(files)
     }
 
     pub(super) fn complete(
@@ -1095,10 +1180,17 @@ impl Shell<'_> {
             let colors = self.setting("ZLS_COLORS", "");
             self.with_prompt(false, columns, |prompt| matches.finish(&colors, prompt))
         } else {
-            let mut matches = self.default_matches(&ctx);
+            let Some(mut matches) = self.default_matches(&ctx) else {
+                self.editor.as_mut().unwrap().message = "Too many matches to complete".into();
+                return Ok(1);
+            };
             matches.sort();
             matches.dedup();
-            let listing = matches.join("  ");
+            let listing = matches
+                .iter()
+                .map(|word| visible(word))
+                .collect::<Vec<_>>()
+                .join("  ");
             (
                 matches
                     .into_iter()
@@ -1150,15 +1242,11 @@ impl Shell<'_> {
         } else {
             selected.unwrap_or(0)
         };
-        let menu_values = || {
-            matches
-                .iter()
-                .cloned()
-                .map(|mut m| {
-                    m.word = ctx.render(&m.word, m.quoted, m.add_space);
-                    m
-                })
-                .collect()
+        let menu_values = |matches: &mut Vec<Candidate>| {
+            for m in matches.iter_mut() {
+                m.word = ctx.render(&m.word, m.quoted, m.add_space);
+            }
+            std::mem::take(matches)
         };
         let (common, positions, cursor) = merged_match(matches.iter());
         let split = positions.len() > 1 && !unique && !cycling && selected.is_none();
@@ -1188,7 +1276,7 @@ impl Shell<'_> {
                         pending: true,
                         index: matches.len() - 1,
                         range: ctx.range.clone(),
-                        values: menu_values(),
+                        values: menu_values(&mut matches),
                         line: editor.line.text.clone(),
                         cursor: editor.line.cursor,
                     });
@@ -1205,6 +1293,7 @@ impl Shell<'_> {
         let chars: Vec<_> = value.chars().collect();
         let original =
             ((base == "menu-select" || select && cycling) && !unique).then(|| editor.line.clone());
+        let auto_slash = matches[index].auto_slash;
         editor.line.splice(ctx.range.clone(), &chars);
         let end = ctx.range.start + chars.len();
         editor.line.cursor = if split { ctx.range.start + cursor } else { end };
@@ -1221,7 +1310,7 @@ impl Shell<'_> {
                 deferred_list: false,
                 index: matches.len() - 1,
                 range: ctx.range.start..end,
-                values: menu_values(),
+                values: menu_values(&mut matches),
                 line: editor.line.text.clone(),
                 cursor: editor.line.cursor,
             });
@@ -1229,8 +1318,7 @@ impl Shell<'_> {
         editor.auto_suffix = if add_space {
             Some((end, ' '))
         } else {
-            ((unique || cycling || selected.is_some()) && matches[index].auto_slash)
-                .then_some((end, '/'))
+            ((unique || cycling || selected.is_some()) && auto_slash).then_some((end, '/'))
         };
         editor.message.clear();
         if cycling && !unique {
@@ -1243,7 +1331,7 @@ impl Shell<'_> {
                 original,
                 pending: false,
                 range: ctx.range.start..end,
-                values: menu_values(),
+                values: menu_values(&mut matches),
                 index,
                 line: editor.line.text.clone(),
                 cursor: end,

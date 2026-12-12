@@ -5,6 +5,35 @@ use std::io;
 use std::{fmt::Write, iter::Peekable, str::Chars};
 use unicode_width::UnicodeWidthChar;
 
+// Only interpolate printable text into trusted prompt and listing styles.
+pub(super) fn visible(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(char::is_control) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+#[test]
+fn path_controls_are_printable_inside_styled_prompts() {
+    let p = Prompt {
+        cwd: "/work/\x1b[2J\n",
+        named: Some((b"test", "/work".len())),
+        ..Default::default()
+    };
+    assert_eq!(
+        p.expand("%B%~%b %C"),
+        "\x1b[1m~test/\\u{1b}[2J\\n\x1b[22m \\u{1b}[2J\\n"
+    );
+}
+
 #[derive(Default)]
 pub(super) struct Prompt<'a> {
     pub cwd: &'a str,
@@ -134,6 +163,7 @@ impl Prompt<'_> {
                     } else {
                         self.cwd.into()
                     };
+                    let path = visible(&path);
                     let components: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
                     match num {
                         Some(n) if n > 0 && n < components.len() => {

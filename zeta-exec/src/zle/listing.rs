@@ -195,13 +195,14 @@ impl Matches {
                 } else {
                     &m.display
                 };
+                let display = super::display::visible(display);
                 if let Some(style) = colors.get(m.kind).or_else(|| colors.get("no")) {
                     let left = colors.get("lc").copied().unwrap_or("\x1b[");
                     let right = colors.get("rc").copied().unwrap_or("m");
                     text.push_str(left);
                     text.push_str(style);
                     text.push_str(right);
-                    text.push_str(display);
+                    text.push_str(&display);
                     if let Some(end) = colors.get("ec") {
                         text.push_str(&end.replace("\\n", "\n"));
                     } else {
@@ -210,7 +211,7 @@ impl Matches {
                         text.push_str(right);
                     }
                 } else {
-                    text.push_str(display);
+                    text.push_str(&display);
                 }
                 if g.lines && !text.ends_with('\n') {
                     text.push('\n');

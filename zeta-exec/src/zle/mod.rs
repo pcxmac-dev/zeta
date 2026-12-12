@@ -29,6 +29,19 @@ use std::{
 };
 pub use terminal::{Console, Input, Terminal};
 
+#[cfg(all(test, unix))]
+#[test]
+fn prompt_abbreviates_a_non_utf8_directory_on_byte_boundaries() {
+    use std::os::unix::ffi::OsStrExt;
+    let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/a\xff/sub"));
+    let mut session = Interactive::with_io(cwd, Descriptors::new(), false).unwrap();
+    session
+        .shell
+        .named_dirs
+        .insert(b"base".to_vec(), b"/a\xff".to_vec());
+    assert_eq!(session.shell.expand_prompt_percent("%~"), "~base/sub");
+}
+
 type Paint<'a> = dyn Fn(&Redisplay) -> io::Result<()> + Sync + 'a;
 #[derive(Clone)]
 pub(super) enum Refresh<'a> {
@@ -239,7 +252,9 @@ impl Shell<'_> {
             .max_by_key(|(_, path)| path.len());
         let prompt = Prompt {
             cwd: &String::from_utf8_lossy(&cwd),
-            named: named.map(|(name, path)| (name.as_slice(), path.len())),
+            // The prefix was matched in native bytes. Translate its end to
+            // the offset in the same lossy UTF-8 representation as cwd.
+            named: named.map(|(name, path)| (name.as_slice(), String::from_utf8_lossy(path).len())),
             script: self.name,
             source: &self.file_location(self.line).0,
             source_line: self.file_location(self.line).1,
@@ -768,19 +783,22 @@ fn perform<T: Terminal>(
         .unwrap();
     #[cfg(feature = "trace-keys")]
     crate::keytrace::flush();
-    let key = decoder.key(
-        t,
-        base,
-        local.and_then(|s| maps.get(s)),
-        wait,
-        if dispatched || signal {
-            Some(Duration::ZERO)
-        } else if !shell.fd_handlers.is_empty() {
-            Some(Duration::from_millis(1))
-        } else {
-            shell.host.as_ref().map(|_| Duration::from_millis(25))
-        },
-    )?;
+    let key = {
+        key_span!(Read);
+        decoder.key(
+            t,
+            base,
+            local.and_then(|s| maps.get(s)),
+            wait,
+            if dispatched || signal {
+                Some(Duration::ZERO)
+            } else if !shell.fd_handlers.is_empty() {
+                Some(Duration::from_millis(1))
+            } else {
+                shell.host.as_ref().map(|_| Duration::from_millis(25))
+            },
+        )?
+    };
     let (keys, binding) = match key {
         Key::Poll => {
             return Ok(dispatched || signal);
@@ -795,9 +813,6 @@ fn perform<T: Terminal>(
         }
         Key::Bound(k, b) => (k, b),
     };
-    {
-        key_span!(Read);
-    }
     let mut w = match binding {
         Binding::Widget(w) => w,
         Binding::String(s) => {

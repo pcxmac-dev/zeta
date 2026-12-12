@@ -103,22 +103,53 @@ impl Decoder {
         Ok(bytes)
     }
     pub fn paste(&mut self, t: &mut impl Terminal, trigger: &[u8]) -> io::Result<String> {
+        self.paste_limited(t, trigger, 1024 * 1024)
+    }
+    fn paste_limited(
+        &mut self,
+        t: &mut impl Terminal,
+        trigger: &[u8],
+        limit: usize,
+    ) -> io::Result<String> {
+        const END: &[u8] = b"\x1b[201~";
         let mut data = Vec::new();
+        let mut matched = 0;
+        let mut oversized = false;
         loop {
             match self.raw(t, None).inspect_err(|_| {
-                self.push(&data);
-                self.push(trigger);
+                if !oversized {
+                    self.push(&data);
+                    self.push(trigger);
+                }
             })? {
                 Input::Byte(b) => {
-                    data.push(b);
-                    if data.ends_with(b"\x1b[201~") {
-                        data.truncate(data.len() - 6);
+                    // Drain oversized pastes all the way through the closing
+                    // sequence. Never interpret their tail as editor commands.
+                    matched = if b == END[matched] {
+                        matched + 1
+                    } else {
+                        usize::from(b == END[0])
+                    };
+                    if !oversized {
+                        data.push(b);
+                        oversized = data.len() - matched > limit;
+                    }
+                    if matched == END.len() {
+                        if !oversized {
+                            data.truncate(data.len() - END.len());
+                        }
                         break;
                     }
                 }
                 Input::Eof => break,
                 _ => {}
             }
+        }
+        if oversized || data.len() > limit {
+            // Reject this paste without turning a size limit into a terminal
+            // failure that would end the interactive session.
+            t.write(b"\x07")?;
+            return Ok(String::new());
         }
         Ok(String::from_utf8_lossy(&data)
             .replace("\r\n", "\n")
@@ -193,4 +224,50 @@ impl Decoder {
         }
         Ok(Key::Bound(seq, value))
     }
+}
+
+#[test]
+fn oversized_paste_drains_through_the_delimiter_and_never_replays() {
+    struct Bytes(&'static [u8]);
+    impl Terminal for Bytes {
+        fn enter(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+        fn restore(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+        fn size(&self) -> io::Result<(usize, usize)> {
+            unreachable!()
+        }
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            assert_eq!(bytes, b"\x07");
+            Ok(())
+        }
+        fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+            let (&b, rest) = self.0.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+            self.0 = rest;
+            Ok(Input::Byte(b))
+        }
+    }
+    let mut decoder = Decoder::default();
+    let mut t = Bytes(b"12345\r\x1b\x1b[201~Z");
+    assert!(
+        decoder
+            .paste_limited(&mut t, b"start", 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(t.0, b"Z");
+    assert_eq!(
+        decoder
+            .paste_limited(&mut Bytes(b"1234\x1b[201~"), b"start", 4)
+            .unwrap(),
+        "1234"
+    );
+    assert!(
+        decoder
+            .paste_limited(&mut Bytes(b"1234567"), b"start", 4)
+            .is_err()
+    );
+    assert_eq!(decoder.queued(), 0);
 }
