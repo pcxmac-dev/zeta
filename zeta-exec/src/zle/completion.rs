@@ -607,7 +607,7 @@ fn unquote(chars: &[char], native_paths: bool) -> String {
         } else if c == '\\'
             && quote != Some('\'')
             && chars.peek().is_some_and(|c| {
-                !native_paths || c.is_whitespace() || "'\"\\$*?[]()|;&<>!#~".contains(*c)
+                !native_paths || c.is_whitespace() || "'\"\\`$*?[]()|;&<>!#~".contains(*c)
             })
         {
             result.push(chars.next().unwrap());
@@ -761,6 +761,7 @@ impl Context {
                 s.replace('\\', "\\\\")
                     .replace('"', "\\\"")
                     .replace('$', "\\$")
+                    .replace('`', "\\`")
             };
             let mut word = format!("{q}{value}");
             if finished {
@@ -782,7 +783,7 @@ impl Context {
         };
         let close = dynamic && body.ends_with(']');
         for c in body[..body.len() - usize::from(close)].chars() {
-            if c.is_whitespace() || "'\"*?[]()|;&<>!#".contains(c) || c == '$' && !parameter {
+            if c.is_whitespace() || "'\"\\`*?[]()|;&<>!#".contains(c) || c == '$' && !parameter {
                 result.push('\\');
             }
             result.push(c);

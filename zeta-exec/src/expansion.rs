@@ -976,7 +976,7 @@ impl Shell<'_> {
                 continue;
             }
             #[cfg(windows)]
-            if native_path && quote.is_none() && c == '\\' && !tail.starts_with('\\') {
+            if native_path && quote.is_none() && c == '\\' && !tail.starts_with(['\\', '`']) {
                 field.bytes.push(b'\\');
                 continue;
             }

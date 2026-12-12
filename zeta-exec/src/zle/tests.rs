@@ -184,6 +184,42 @@ fn fd_registration_listing_preserves_a_handler_until_hangup() {
     assert!(s.shell.fd_handlers.is_empty());
 }
 #[test]
+fn filename_completion_keeps_substitutions_and_backslashes_literal() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    fs::write(dir.path().join("x`probe` file"), []).unwrap();
+    eval(
+        &mut s,
+        "probe() { print -u2 called }; bindkey '^T' menu-complete",
+    );
+    for quote in ["", "\"", "'"] {
+        let mut terminal = Scripted::default();
+        terminal.keys(format!("print -r -- {quote}x\t").as_bytes());
+        let line = play(&mut s, &mut terminal, false).0;
+        eval(&mut s, &line);
+    }
+    assert_eq!(output(&s, 2), "");
+    assert_eq!(output(&s, 1), "x`probe` file\n".repeat(3));
+    eval(&mut s, r"print -r -- C:\`probe\`");
+    assert!(output(&s, 1).ends_with("C:`probe`\n"));
+
+    // A synthetic candidate can contain a literal backslash on Windows too.
+    eval(
+        &mut s,
+        r#"_paths_test() { compadd -- 'x\`probe`a' 'x\`probe`b' }
+        zle -C paths-test complete-word _paths_test
+        zle -C paths-menu menu-complete _paths_test
+        bindkey '^I' paths-test
+        bindkey '^T' paths-menu"#,
+    );
+    for (keys, expected) in [(b'\t', r"x\\\`probe\`"), (0x14, r"x\\\`probe\`a")] {
+        let mut terminal = Scripted::default();
+        terminal.keys(&[b'x', keys]);
+        assert_eq!(play(&mut s, &mut terminal, false).0, expected);
+    }
+}
+#[test]
 fn completion_edits_commands_files_parameters_and_cycles_menu() {
     let mut s = session();
     let dir = tempdir().unwrap();
