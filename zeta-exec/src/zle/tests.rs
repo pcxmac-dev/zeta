@@ -752,13 +752,17 @@ fn multibyte_key_rebind_and_remove() {
 fn right_prompt_stays_in_place_until_resize() {
     let mut t = Scripted::default();
     let mut display = Display::default();
-    display.draw(&mut t, "> ", "right", &['a'], 1, "").unwrap();
+    display
+        .draw(&mut t, ("> ", "right"), &['a'], 1, "", &[])
+        .unwrap();
     t.output.clear();
-    display.draw(&mut t, "> ", "right", &['b'], 1, "").unwrap();
+    display
+        .draw(&mut t, ("> ", "right"), &['b'], 1, "", &[])
+        .unwrap();
     assert!(!String::from_utf8_lossy(&t.output).contains("right"));
     t.size = Some((4, 2));
     display
-        .draw(&mut t, "> ", "right", &['b', '界'], 2, "")
+        .draw(&mut t, ("> ", "right"), &['b', '界'], 2, "", &[])
         .unwrap();
     assert_eq!(display.at, (1, 2));
     assert!(!String::from_utf8_lossy(&t.output).contains("right"));
@@ -932,23 +936,211 @@ fn widget_refresh_paints_a_temporary_region_before_read() {
     assert!(before.contains("\x1b[45;37;1ma"));
     assert!(!after.contains("\x1b[45;37;1m"));
 }
+
+// Drive the bound widgets and read region_highlight while ZLE is active.
+// ^G also snapshots intermediate edits (e.g. undo before redo).
+fn check_highlight(setup: &str, keys: &[u8], expected: &str) {
+    let mut s = session();
+    eval(
+        &mut s,
+        &format!(
+            r#"prepare() {{ {setup} }}
+            snapshot() {{ print -r -- "$BUFFER|${{(j:|:)region_highlight}}" }}
+            zle -N prepare
+            zle -N snapshot
+            bindkey '^T' prepare
+            bindkey '^G' snapshot
+            bindkey '^D' delete-char
+            bindkey '^U' backward-kill-line
+            bindkey '^R' redo"#
+        ),
+    );
+    let mut term = Scripted::default();
+    term.keys(b"\x14");
+    term.keys(keys);
+    term.keys(b"\x07\r");
+    play(&mut s, &mut term, false);
+    assert_eq!(output(&s, 1), expected);
+}
+
+#[test]
+fn highlight_self_insert_moves_the_end_and_preserves_memo() {
+    // spaceinline, zle_utils.c:833-840. The end at the cursor is inclusive for shifting.
+    check_highlight(
+        "BUFFER=e; CURSOR=1; region_highlight=('0 1 fg=red' 'P1 3 bold  memo=token')",
+        b"c",
+        "ec|0 2 fg=red|P2 4 bold  memo=token\n",
+    );
+}
+
+#[test]
+fn highlight_insert_at_a_repeated_character_uses_the_cursor() {
+    // spaceinline, zle_utils.c:833-840, opens space at 2 even though the suffix also starts with l.
+    check_highlight(
+        "BUFFER=hel; CURSOR=2; region_highlight=('2 3 underline')",
+        b"l",
+        "hell|3 4 underline\n",
+    );
+}
+
+#[test]
+fn highlight_delete_char_and_backward_delete_char_clamp_at_the_cut() {
+    // shiftchars, zle_utils.c:897-912. Delete [2,3) in both directions. Cover regions
+    // before, ending at, straddling, starting at, inside and after that cut.
+    for (cursor, key) in [(2, 0x04), (3, 0x08)] {
+        check_highlight(
+            &format!(
+                "BUFFER=abcde; CURSOR={cursor}; region_highlight=(\
+                 '0 1 bold' '1 2 bold' '1 4 bold' '2 4 bold' 'P2 3 bold' '3 5 bold')"
+            ),
+            &[key],
+            "abde|0 1 bold|1 2 bold|1 3 bold|2 3 bold|P2 2 bold|2 4 bold\n",
+        );
+    }
+}
+
+#[test]
+fn highlight_backward_kill_line_collapses_only_the_deleted_prefix() {
+    // shiftchars, zle_utils.c:897-912. ^U deletes [0,3) and leaves the tail in the buffer.
+    check_highlight(
+        "BUFFER=abcde; CURSOR=3; region_highlight=('0 2 bold' 'P2 5 fg=red')",
+        b"\x15",
+        "de|0 0 bold|P0 2 fg=red\n",
+    );
+}
+
+#[test]
+fn highlight_yank_opens_space_for_the_whole_cut_buffer() {
+    // spaceinline, zle_utils.c:833-840. Insert a saved two-character prefix at column one.
+    check_highlight(
+        "BUFFER=xy; CURSOR=2; zle backward-kill-line
+         BUFFER=ab; CURSOR=1; region_highlight=('0 1 bold' '1 2 underline')",
+        b"\x19",
+        "axyb|0 3 bold|3 4 underline\n",
+    );
+}
+
+#[test]
+fn highlight_replacement_deletes_then_inserts_at_the_same_point() {
+    // quoteregion uses foredel then spaceinline (zle_utils.c:897-912, 833-840).
+    // Both endpoints in [1,3) collapse to 1 before the four quoted characters are inserted.
+    check_highlight(
+        "BUFFER=abcd; CURSOR=1; MARK=3; region_highlight=('1 2 bold'); zle quote-region",
+        b"",
+        "a'bc'd|5 5 bold\n",
+    );
+}
+
+#[test]
+fn highlight_committed_completion_moves_the_end_of_the_replaced_word() {
+    // do_single uses foredel and instmatch (shiftchars and spaceinline, zle_utils.c:897-912, 833-840).
+    check_highlight(
+        "item() { compadd -- home }; zle -C item complete-word item
+         BUFFER=': ho'; CURSOR=4; region_highlight=('0 4 bold'); zle item",
+        b"",
+        ": home |0 7 bold\n",
+    );
+}
+
+#[test]
+fn highlight_overwrite_moves_offsets_only_when_it_opens_space() {
+    // doinsert calls spaceinline (zle_utils.c:833-840) only for additional positions.
+    check_highlight(
+        "BUFFER=abc; CURSOR=1; region_highlight=('2 3 bold'); zle overwrite-mode",
+        b"xy\x07z",
+        "axy|2 3 bold\naxyz|2 4 bold\n",
+    );
+}
+
+#[test]
+fn highlight_moves_on_undo_and_redo() {
+    // unapplychange/applychange use shiftchars and spaceinline (zle_utils.c:897-912, 833-840).
+    check_highlight(
+        "BUFFER=ab; CURSOR=1; region_highlight=('1 2 fg=red')",
+        b"x\x07\x1f\x07\x12",
+        "axb|2 3 fg=red\nab|1 2 fg=red\naxb|2 3 fg=red\n",
+    );
+}
+
+#[test]
+fn highlight_buffer_assignments_preserve_offsets_before_the_next_edit() {
+    // set_lbuffer/set_rbuffer/setline skip shiftchars (zle_utils.c:897-912).
+    // Only the final insertion at zero applies spaceinline (zle_utils.c:833-840).
+    check_highlight(
+        "BUFFER=abcd; CURSOR=2; region_highlight=('P1 3 underline')
+         LBUFFER=''; snapshot; RBUFFER=xyz; snapshot; BUFFER=ab; snapshot",
+        b"z",
+        "cd|P1 3 underline\nxyz|P1 3 underline\nab|P1 3 underline\nzab|P2 4 underline\n",
+    );
+}
+
+#[test]
+fn highlight_counts_unicode_characters_on_paste_and_insert() {
+    // spaceinline, zle_utils.c:833-840, counts wide-line elements, including a combining mark.
+    check_highlight(
+        "BUFFER=é; CURSOR=1; region_highlight=('P0 1 fg=red memo=token')",
+        "\x1b[200~界\x1b[201~\x07\u{301}".as_bytes(),
+        "é界|P0 2 fg=red memo=token\né界\u{301}|P0 3 fg=red memo=token\n",
+    );
+}
+
+#[test]
+fn highlight_first_widget_paint_colours_the_key_and_the_second_writes_nothing() {
+    // spaceinline, zle_utils.c:833-840. Autosuggest refreshes before the highlighter
+    // reinstalls its region. Both paints should already agree on the colour of 'c'.
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        prepare() { BUFFER=e; CURSOR=1; region_highlight=('P0 1 fg=red,bold memo=token') }
+        modify() {
+            zle .self-insert
+            print -rn -- '<first>'
+            zle -R
+            print -rn -- '<second>'
+            region_highlight=('P0 2 fg=red,bold memo=token')
+            zle -R
+            print -rn -- '<end>'
+        }
+        zle -N prepare
+        zle -N modify
+        bindkey '^T' prepare
+        bindkey c modify
+        "#,
+    );
+    let mut term = Scripted {
+        direct: true,
+        transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
+        ..Default::default()
+    };
+    term.keys(b"\x14c\x03\x04");
+    s.edit(&mut term).unwrap();
+    let transcript = output(&s, 1);
+    let (_, paints) = transcript.split_once("<first>").unwrap();
+    let (first, rest) = paints.split_once("<second>").unwrap();
+    assert!(first.contains("\x1b[31;1mc"), "{first:?}");
+    assert_eq!(rest.split_once("<end>").unwrap().0, "");
+}
+
 #[test]
 fn colored_prompt_is_not_repainted_when_highlighted_input_grows() {
     let mut term = Scripted::default();
     let mut d = Display::default();
-    d.set_regions(&[b"0 3 bg=magenta,fg=white,bold".to_vec()]);
+    let regions = [Region::parse(b"0 3 bg=magenta,fg=white,bold")];
     let prompt = "\x1b[32mgreen\x1b[39m ";
-    d.draw(&mut term, prompt, "", &['x'], 1, "").unwrap();
+    d.draw(&mut term, (prompt, ""), &['x'], 1, "", &regions)
+        .unwrap();
     assert!(String::from_utf8_lossy(&term.output).contains("\x1b[45;37;1mx"));
     term.output.clear();
-    d.draw(&mut term, prompt, "", &['x', 'y'], 2, "").unwrap();
+    d.draw(&mut term, (prompt, ""), &['x', 'y'], 2, "", &regions)
+        .unwrap();
     let out = String::from_utf8_lossy(&term.output);
     assert!(out.contains('y') && !out.contains("green") && !out.contains('x'));
     let right = "\x1b[34mright\x1b[39m";
-    d.draw(&mut term, prompt, right, &['x', 'y'], 2, "")
+    d.draw(&mut term, (prompt, right), &['x', 'y'], 2, "", &regions)
         .unwrap();
     term.output.clear();
-    d.draw(&mut term, prompt, right, &['x', 'z'], 2, "")
+    d.draw(&mut term, (prompt, right), &['x', 'z'], 2, "", &regions)
         .unwrap();
     let out = String::from_utf8_lossy(&term.output);
     assert!(out.contains('z') && !out.contains("right") && !out.contains("green"));
@@ -959,19 +1151,20 @@ fn refresh_only_writes_changed_cells_and_places_wide_cursor() {
     let mut t = Scripted::default();
     let mut d = Display::default();
     let buf: Vec<_> = "界ab\nx".chars().collect();
-    d.draw(&mut t, "> ", "", &buf, 1, "").unwrap();
+    d.draw(&mut t, ("> ", ""), &buf, 1, "", &[]).unwrap();
     assert_eq!(d.at, (0, 4));
     t.output.clear();
-    d.draw(&mut t, "> ", "", &buf, 1, "").unwrap();
+    d.draw(&mut t, ("> ", ""), &buf, 1, "", &[]).unwrap();
     assert!(t.output.is_empty());
     let mut buf = buf;
     buf.push('y');
-    d.draw(&mut t, "> ", "", &buf, buf.len(), "").unwrap();
+    d.draw(&mut t, ("> ", ""), &buf, buf.len(), "", &[])
+        .unwrap();
     assert!(!String::from_utf8_lossy(&t.output).contains("界"));
     assert_eq!(d.at, (1, 2));
     let mut right = Display::default();
     t.output.clear();
-    right.draw(&mut t, "L", "R", &[], 0, "").unwrap();
+    right.draw(&mut t, ("L", "R"), &[], 0, "", &[]).unwrap();
     assert!(String::from_utf8_lossy(&t.output).contains('R'));
     assert_eq!(right.at, (0, 1));
 }

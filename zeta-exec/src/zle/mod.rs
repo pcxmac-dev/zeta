@@ -17,7 +17,7 @@ mod undo;
 use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
 };
-use display::{Display, Prompt};
+use display::{Display, Prompt, Region};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
 use input::{Decoder, Key};
@@ -50,7 +50,7 @@ pub(super) struct Redisplay {
     status: String,
     buffer: Vec<char>,
     cursor: usize,
-    regions: Vec<Vec<u8>>,
+    regions: Vec<Region>,
 }
 
 impl Redisplay {
@@ -80,7 +80,10 @@ impl Redisplay {
             status,
             buffer,
             cursor: e.line.cursor,
-            regions: e.regions.clone(),
+            regions: {
+                key_span!("regions", b"");
+                e.regions.clone()
+            },
         }
     }
 
@@ -111,11 +114,14 @@ impl Redisplay {
             term.write(b"\r\n")?;
             *display = Display::default();
         }
-        {
-            key_span!("regions", b"");
-            display.set_regions(&self.regions);
-        }
-        display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
+        display.draw(
+            term,
+            (left, right),
+            &self.buffer,
+            self.cursor,
+            &self.status,
+            &self.regions,
+        )
     }
 }
 
@@ -972,7 +978,7 @@ fn perform<T: Terminal>(
                     | "kill-word"
             ))
     {
-        e.line.splice(at - 1..at, &[]);
+        e.splice(at - 1..at, &[]);
     }
     if repeat_change {
         if let Some(keys) = e.repeat_change() {

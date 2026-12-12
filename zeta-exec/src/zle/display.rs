@@ -215,12 +215,9 @@ impl Prompt<'_> {
                         let group = prompt_delimiter(it, '}');
                         if let Some(style) =
                             self.highlights.and_then(|map| map.get(group.as_bytes()))
+                            && let Some(sgr) = highlight_sgr(style)
                         {
-                            let mut spec = b"0 1 ".to_vec();
-                            spec.extend(style);
-                            if let Some(region) = Region::parse(&spec) {
-                                s.push_str(&region.sgr);
-                            }
+                            s.push_str(&sgr);
                         }
                     } else {
                         s.push_str("\x1b[0m");
@@ -615,57 +612,102 @@ impl Layout {
         }
     }
 }
-struct Region {
-    range: std::ops::Range<usize>,
-    sgr: String,
+#[derive(Clone)]
+pub(super) struct Region {
+    predisplay: bool,
+    pub(super) start: isize,
+    pub(super) end: isize,
+    rest: Vec<u8>,
+    sgr: Option<String>,
 }
 impl Region {
-    fn parse(raw: &[u8]) -> Option<Self> {
-        let mut words = std::str::from_utf8(raw).ok()?.split_ascii_whitespace();
-        let start = words.next()?.parse().ok()?;
-        let end = words.next()?.parse().ok()?;
-        let mut codes = vec![];
-        for attr in words.next()?.split(',').filter(|a| !a.is_empty()) {
-            let code = match attr {
-                "none" => "0".into(),
-                "bold" => "1".into(),
-                "faint" => "2".into(),
-                "italic" => "3".into(),
-                "underline" => "4".into(),
-                "standout" | "reverse" => "7".into(),
-                _ => {
-                    let (kind, color) = attr.split_once('=')?;
-                    let (base, ext) = match kind {
-                        "fg" => (30, 38),
-                        "bg" => (40, 48),
-                        "memo" => continue,
-                        _ => return None,
-                    };
-                    if let Some(idx) = [
-                        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-                    ]
-                    .iter()
-                    .position(|n| *n == color)
-                    {
-                        (idx + base).to_string()
-                    } else if let Some(hex) = color.strip_prefix('#') {
-                        if hex.len() != 6 {
-                            return None;
-                        }
-                        let rgb = u32::from_str_radix(hex, 16).ok()?;
-                        format!("{ext};2;{};{};{}", rgb >> 16, (rgb >> 8) & 255, rgb & 255)
-                    } else {
-                        format!("{ext};5;{}", color.parse::<u8>().ok()?)
-                    }
-                }
-            };
-            codes.push(code);
+    pub(super) fn parse(raw: &[u8]) -> Self {
+        let predisplay = raw.starts_with(b"P");
+        let mut rest = &raw[usize::from(predisplay)..];
+        let start = region_offset(&mut rest);
+        let end = region_offset(&mut rest);
+        Self {
+            predisplay,
+            start,
+            end,
+            rest: rest.to_vec(),
+            sgr: highlight_sgr(rest),
         }
-        Some(Self {
-            range: start..end,
-            sgr: format!("\x1b[{}m", codes.join(";")),
-        })
     }
+
+    pub(super) fn parameter(&self) -> Vec<u8> {
+        let flag = if self.predisplay { "P" } else { "" };
+        let mut spec = format!("{flag}{} {}", self.start, self.end).into_bytes();
+        spec.extend_from_slice(&self.rest);
+        spec
+    }
+}
+
+// set_region_highlight accepts signed decimal offsets separated by blanks.
+// Leave the suffix (including its whitespace and memo word) intact for read-back.
+fn region_offset(rest: &mut &[u8]) -> isize {
+    let first = rest
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(rest.len());
+    let number = &rest[first..];
+    let sign = usize::from(matches!(number.first(), Some(b'+' | b'-')));
+    let digits = number[sign..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return -1;
+    }
+    let (offset, tail) = number.split_at(sign + digits);
+    *rest = tail;
+    std::str::from_utf8(offset).unwrap().parse().unwrap_or(-1)
+}
+
+fn highlight_sgr(raw: &[u8]) -> Option<String> {
+    // Decode only the style word. A following memo may contain arbitrary bytes.
+    let style = raw
+        .split(u8::is_ascii_whitespace)
+        .find(|word| !word.is_empty())?;
+    let style = std::str::from_utf8(style).ok()?;
+    let mut codes = vec![];
+    for attr in style.split(',').filter(|a| !a.is_empty()) {
+        let code = match attr {
+            "none" => "0".into(),
+            "bold" => "1".into(),
+            "faint" => "2".into(),
+            "italic" => "3".into(),
+            "underline" => "4".into(),
+            "standout" | "reverse" => "7".into(),
+            _ => {
+                let (kind, color) = attr.split_once('=')?;
+                let (base, ext) = match kind {
+                    "fg" => (30, 38),
+                    "bg" => (40, 48),
+                    "memo" => continue,
+                    _ => return None,
+                };
+                if let Some(idx) = [
+                    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+                ]
+                .iter()
+                .position(|n| *n == color)
+                {
+                    (idx + base).to_string()
+                } else if let Some(hex) = color.strip_prefix('#') {
+                    if hex.len() != 6 {
+                        return None;
+                    }
+                    let rgb = u32::from_str_radix(hex, 16).ok()?;
+                    format!("{ext};2;{};{};{}", rgb >> 16, (rgb >> 8) & 255, rgb & 255)
+                } else {
+                    format!("{ext};5;{}", color.parse::<u8>().ok()?)
+                }
+            }
+        };
+        codes.push(code);
+    }
+    Some(format!("\x1b[{}m", codes.join(";")))
 }
 impl Frame {
     fn build(
@@ -688,17 +730,22 @@ impl Frame {
             if i == cursor {
                 pos = grid.pos();
             }
-            let highlighted = regions.iter().rev().find(|r| r.range.contains(&i));
+            // P offsets include PREDISPLAY. Its length is currently zero in zeta.
+            let highlighted = regions
+                .iter()
+                .rev()
+                .filter(|r| (r.start..r.end).contains(&(i as isize)))
+                .find_map(|r| r.sgr.as_deref());
             let row = grid.rows.len() - 1;
             let offset = grid.rows[row].len();
             grid.glyph(*c);
-            if let Some(region) = highlighted
-                && !(default_attributes && matches!(region.sgr.as_str(), "\x1b[0m" | "\x1b[m"))
+            if let Some(sgr) = highlighted
+                && !(default_attributes && matches!(sgr, "\x1b[0m" | "\x1b[m"))
             {
                 for (j, line) in grid.rows[row..].iter_mut().enumerate() {
                     let begin = if j == 0 { offset } else { 0 };
                     if line.len() > begin {
-                        line.insert_str(begin, &region.sgr);
+                        line.insert_str(begin, sgr);
                         line.push_str("\x1b[0m");
                         default_attributes = true;
                     }
@@ -742,16 +789,9 @@ impl Frame {
 #[derive(Default)]
 pub(super) struct Display {
     last: Frame,
-    regions: Vec<Region>,
     pub(super) at: (usize, usize),
 }
 impl Display {
-    pub fn set_regions(&mut self, regions: &[Vec<u8>]) {
-        self.regions = regions
-            .iter()
-            .filter_map(|raw| Region::parse(raw))
-            .collect();
-    }
     fn go(&mut self, out: &mut String, (row, col): (usize, usize)) {
         let (r, c) = self.at;
         if r != row {
@@ -773,21 +813,13 @@ impl Display {
     pub fn draw(
         &mut self,
         term: &mut dyn Terminal,
-        left: &str,
-        right: &str,
+        (left, right): (&str, &str),
         buf: &[char],
         cursor: usize,
         status: &str,
+        regions: &[Region],
     ) -> io::Result<()> {
-        let next = Frame::build(
-            left,
-            right,
-            buf,
-            cursor,
-            status,
-            term.size()?,
-            &self.regions,
-        );
+        let next = Frame::build(left, right, buf, cursor, status, term.size()?, regions);
         let mut out = String::new();
         for i in 0..self.last.rows.len().max(next.rows.len()) {
             let new = next.rows.get(i);
@@ -910,12 +942,27 @@ impl Display {
 
 #[cfg(test)]
 #[test]
+fn region_offsets_are_decimal_and_the_style_suffix_round_trips_as_bytes() {
+    // zle_refresh.c set_region_highlight, lines 526-553.
+    let region = Region::parse(b"P \t+01  3\t fg=red   memo=\xff ");
+    assert_eq!(region.parameter(), b"P1 3\t fg=red   memo=\xff ");
+    assert_eq!(region.sgr.as_deref(), Some("\x1b[31m"));
+
+    let missing = Region::parse(b" 2\tbold");
+    assert_eq!((missing.start, missing.end), (2, -1));
+    assert_eq!(missing.parameter(), b"2 -1\tbold");
+    let empty = Region::parse(b"P");
+    assert_eq!(empty.parameter(), b"P-1 -1");
+}
+
+#[cfg(test)]
+#[test]
 fn default_highlight_preserves_cells_and_resets_an_active_prompt() {
     let plain = |left, regions: &[Region]| {
         Frame::build(left, "", &['a', 'b'], 2, "", (20, 2), regions).rows
     };
-    let red = || Region::parse(b"0 1 fg=red").unwrap();
-    let none = || Region::parse(b"1 2 none").unwrap();
+    let red = || Region::parse(b"0 1 fg=red");
+    let none = || Region::parse(b"1 2 none");
     assert_eq!(plain("", &[red(), none()]), plain("", &[red()]));
     assert_ne!(plain("\x1b[31m", &[none()]), plain("\x1b[31m", &[]));
 }
