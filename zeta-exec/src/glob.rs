@@ -637,7 +637,7 @@ impl Shell<'_> {
             if self
                 .eval_context
                 .iter()
-                .filter(|s| *s == "globqual")
+                .filter(|s| s.as_ref() == "globqual")
                 .count()
                 >= 16
             {
