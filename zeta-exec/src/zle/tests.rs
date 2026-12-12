@@ -1531,3 +1531,59 @@ fn csi_followed_immediately_by_the_finish_widget() {
         );
     }
 }
+
+#[test]
+fn csi_binding_longer_than_the_sequence_runs() {
+    let mut s = session();
+    eval(&mut s, r#"bindkey -e; bindkey -s '^[[Qx' hello"#);
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[Qx\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "hello");
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[Qy!\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "y!");
+}
+
+#[test]
+fn csi_binding_arrow_resolves_at_once() {
+    let maps = Keymaps::default();
+    let map = maps.get("main").unwrap();
+    let mut decoder = Decoder::default();
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[A");
+    t.events.push_back(Input::Timeout);
+    let key = decoder
+        .key(&mut t, map, None, Some(Duration::from_millis(20)), None)
+        .unwrap();
+    let Key::Bound(seq, Binding::Widget(widget)) = key else {
+        panic!("arrow");
+    };
+    assert_eq!(seq, b"\x1b[A");
+    assert_eq!(widget, "up-line-or-history");
+    assert_eq!(decoder.queued(), 0);
+    assert!(matches!(t.events.front(), Some(Input::Timeout)));
+    assert_eq!(t.waits.len(), 3);
+    let mut s = session();
+    eval(&mut s, "print -s kept");
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[Ax\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "keptx");
+}
+
+#[test]
+fn csi_binding_prefix_times_out_to_the_shorter() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"bindkey -e; bindkey -s '\e[' short; bindkey -s '^[[Qx' hello"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[Q");
+    t.events.push_back(Input::Timeout);
+    t.keys(b"!\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "shortQ!");
+    assert!(t.waits.contains(&Some(Duration::from_millis(20))));
+    let mut t = Scripted::default();
+    t.keys(b"\x1b[Qx\r");
+    assert_eq!(play(&mut s, &mut t, false).0, "hello");
+}
