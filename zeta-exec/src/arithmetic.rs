@@ -319,7 +319,7 @@ impl<'a> Parser<'a, '_, '_> {
                     return Ok(n);
                 }
                 let parameter = self.shell.get(name);
-                if parameter.is_none() && self.shell.options.contains("nounset") {
+                if parameter.is_none() && self.shell.options.contains_id(opt!("nounset")) {
                     return Err(Fault::error(format!("{name}: parameter not set")));
                 }
                 let mut value = parameter.unwrap_or_default();
@@ -341,9 +341,9 @@ impl<'a> Parser<'a, '_, '_> {
         if active {
             if !name.contains('[')
                 && match self.shell.get(name) {
-                    None => !self.shell.options.contains("posixidentifiers"),
+                    None => !self.shell.options.contains_id(opt!("posixidentifiers")),
                     Some(Data::Array(_)) => {
-                        !self.shell.options.contains("ksharrays")
+                        !self.shell.options.contains_id(opt!("ksharrays"))
                             && self.shell.current(name).tied_to.is_none()
                     }
                     _ => false,
@@ -553,7 +553,7 @@ impl<'a> Parser<'a, '_, '_> {
                 Operand::Number(constant(
                     &text[..end],
                     self.rest,
-                    self.shell.options.contains("octalzeroes"),
+                    self.shell.options.contains_id(opt!("octalzeroes")),
                 )?)
             }
         };
@@ -596,7 +596,7 @@ impl<'a> Parser<'a, '_, '_> {
                 && !(op.starts_with("&&") && !left.truth() || op.starts_with("||") && left.truth());
             let right = self.expr(if p == 2 { p } else { p + 1 }, evaluate, depth + 1)?;
             let rhs = self.value(&right, evaluate)?;
-            let (left, rhs) = if self.shell.options.contains("forcefloat")
+            let (left, rhs) = if self.shell.options.contains_id(opt!("forcefloat"))
                 && matches!(op, "+" | "-" | "*" | "/" | "%" | "**")
             {
                 (Float(left.float()), Float(rhs.float()))
@@ -675,7 +675,7 @@ impl Shell<'_> {
         }
         self.math_depth += 1;
         let result = (|| {
-            let c = self.options.contains("cprecedences");
+            let c = self.options.contains_id(opt!("cprecedences"));
             let mut p = Parser {
                 rest: text,
                 shell: self,

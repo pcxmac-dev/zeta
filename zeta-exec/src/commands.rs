@@ -74,7 +74,7 @@ impl Directory {
                     continue;
                 }
                 #[cfg(unix)]
-                if shell.options.contains("hashexecutablesonly")
+                if shell.options.contains_id(opt!("hashexecutablesonly"))
                     && !(path.is_file() && platform::executable(&path, &shell.environment))
                 {
                     continue;
@@ -88,7 +88,7 @@ impl Directory {
                         && file
                             .file_type()
                             .is_ok_and(|t| t.is_file() || t.is_symlink() && path.is_file());
-                    if shell.options.contains("hashexecutablesonly") && !runnable {
+                    if shell.options.contains_id(opt!("hashexecutablesonly")) && !runnable {
                         continue;
                     }
                     if let (true, Some(rank), Some(stem)) = (runnable, rank, path.file_stem()) {
@@ -182,14 +182,14 @@ impl Table {
     fn matches(&self, sh: &Shell<'_>) -> bool {
         self.path.as_deref() == sh.environment.get("PATH")
             && self.extensions.as_deref() == sh.environment.get("PATHEXT")
-            && self.executables_only == sh.options.contains("hashexecutablesonly")
+            && self.executables_only == sh.options.contains_id(opt!("hashexecutablesonly"))
     }
     fn new(sh: &Shell<'_>) -> Self {
         let mut seen = HashSet::new();
         let mut table = Self {
             path: sh.environment.get("PATH").map(Into::into),
             extensions: sh.environment.get("PATHEXT").map(Into::into),
-            executables_only: sh.options.contains("hashexecutablesonly"),
+            executables_only: sh.options.contains_id(opt!("hashexecutablesonly")),
             ..Default::default()
         };
         for path in sh.environment.search_path() {
@@ -223,7 +223,7 @@ impl Table {
             .iter()
             .position(|d| Some(d.path.as_path()) == path.parent())
         {
-            if sh.options.contains("hashdirs")
+            if sh.options.contains_id(opt!("hashdirs"))
                 && !(cfg!(unix) && self.directories[i].relative.is_some())
             {
                 self.visible = self.visible.max(i + 1);
@@ -325,7 +325,7 @@ impl Shell<'_> {
         table
     }
     pub(super) fn index_interactive_commands(&self) {
-        if self.options.contains("hashlistall") {
+        if self.options.contains_id(opt!("hashlistall")) {
             let mut guard = self.command_table();
             let table = guard.as_mut().unwrap();
             #[cfg(windows)]
@@ -353,7 +353,7 @@ impl Shell<'_> {
     pub(super) fn command_paths(&self) -> Entries {
         let mut guard = self.command_table();
         let t = guard.as_mut().unwrap();
-        if self.options.contains("hashlistall") {
+        if self.options.contains_id(opt!("hashlistall")) {
             t.visible = t.directories.len();
         }
         t.index_visible(self);
@@ -365,13 +365,13 @@ impl Shell<'_> {
         if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
             return Some(p.clone());
         }
-        if self.options.contains("hashlistall") {
+        if self.options.contains_id(opt!("hashlistall")) {
             t.visible = t.directories.len();
             t.index_visible(self);
             return t.indexed(key);
         }
         let path = t.executable(self, word::native(key).ok()?)?;
-        if self.options.contains("hashcmds") {
+        if self.options.contains_id(opt!("hashcmds")) {
             t.record(self, key, &path);
         }
         Some(word::directory_bytes(&path))
@@ -415,7 +415,7 @@ impl Shell<'_> {
             }
         }
         let path = t.executable(self, name)?;
-        if self.options.contains("hashcmds") || self.options.contains("correct") {
+        if self.options.contains_id(opt!("hashcmds")) || self.options.contains_id(opt!("correct")) {
             t.record(self, key, &path);
         }
         Some(path)

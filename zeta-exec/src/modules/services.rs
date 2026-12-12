@@ -309,10 +309,10 @@ impl Shell<'_> {
                     })
                     .collect(),
             ),
-            "options" => assoc(builtins::OPTION_NAMES.iter().copied().map(|s| {
+            "options" => assoc(builtins::OPTION_NAMES.iter().enumerate().map(|(i, &s)| {
                 (
                     s,
-                    if self.options.contains(s) {
+                    if self.options.contains_id(builtins::OptionId::from_index(i)) {
                         "on"
                     } else {
                         "off"

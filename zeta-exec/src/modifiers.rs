@@ -69,7 +69,7 @@ impl Substitution {
         } else {
             self.from.as_bytes()
         };
-        let pattern = shell.options.contains("histsubstpattern");
+        let pattern = shell.options.contains_id(opt!("histsubstpattern"));
         let start = pattern && source.starts_with(b"#");
         let end = pattern && source[usize::from(start)..].starts_with(b"%");
         let prefix = usize::from(start) + usize::from(end);

@@ -8,6 +8,11 @@ macro_rules! key_span {
         let _span = crate::keytrace::span($category, $label);
     };
 }
+macro_rules! opt {
+    ($name:literal) => {
+        const { crate::builtins::OptionId::from_name($name) }
+    };
+}
 mod arithmetic;
 mod builtins;
 mod cache;
@@ -352,13 +357,13 @@ impl Runtime {
 
     fn parser_options(&self) -> zeta_parse::Options {
         zeta_parse::Options {
-            ksh_glob: self.options.contains("kshglob"),
-            rc_quotes: self.options.contains("rcquotes"),
-            posix_identifiers: self.options.contains("posixidentifiers"),
-            csh_junkie_loops: self.options.contains("cshjunkieloops"),
-            csh_junkie_quotes: self.options.contains("cshjunkiequotes"),
-            ignore_braces: self.options.contains("ignorebraces"),
-            ignore_close_braces: self.options.contains("ignoreclosebraces"),
+            ksh_glob: self.options.contains_id(opt!("kshglob")),
+            rc_quotes: self.options.contains_id(opt!("rcquotes")),
+            posix_identifiers: self.options.contains_id(opt!("posixidentifiers")),
+            csh_junkie_loops: self.options.contains_id(opt!("cshjunkieloops")),
+            csh_junkie_quotes: self.options.contains_id(opt!("cshjunkiequotes")),
+            ignore_braces: self.options.contains_id(opt!("ignorebraces")),
+            ignore_close_braces: self.options.contains_id(opt!("ignoreclosebraces")),
             ..Default::default()
         }
     }
@@ -488,11 +493,11 @@ pub fn execute_cli_input(
         widget_refresh: None,
     };
     if !rcs {
-        shell.options.insert("norcs");
+        shell.options.insert_id(opt!("norcs"));
     }
     if interactive {
-        shell.options.insert("interactive");
-        shell.options.insert("hashdirs");
+        shell.options.insert_id(opt!("interactive"));
+        shell.options.insert_id(opt!("hashdirs"));
     }
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
@@ -787,12 +792,15 @@ fn runtime_from_environment(
         shell_pid: std::process::id(),
         previous_arg: vec![],
         line: 1,
-        options: builtins::OPTION_NAMES
-            .iter()
-            .copied()
-            .filter(|key| *key != "hashdirs" && builtins::option_default(key, "zsh"))
-            .map(str::to_owned)
-            .collect(),
+        options: {
+            let mut opts = builtins::ShellOptions::default();
+            for (i, &key) in builtins::OPTION_NAMES.iter().enumerate() {
+                if key != "hashdirs" && builtins::option_default(key, "zsh") {
+                    opts.insert_id(builtins::OptionId::from_index(i));
+                }
+            }
+            opts
+        },
         seconds: std::time::Instant::now(),
         seconds_offset: 0,
         math_depth: 0,
@@ -854,14 +862,14 @@ impl<'a> Shell<'a> {
             child.traps.retain(|sig, _| sig == "ZERR" || sig == "DEBUG");
         }
         child.functions.remove(b"TRAPEXIT".as_slice());
-        child.options.remove("monitor");
+        child.options.remove_id(opt!("monitor"));
         child
     }
     fn startup(&mut self, fds: &mut Descriptors) -> io::Result<()> {
         for file in [".zshenv", ".zshrc"] {
-            if self.options.contains("norcs")
+            if self.options.contains_id(opt!("norcs"))
                 || matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit))
-                || file == ".zshrc" && !self.options.contains("interactive")
+                || file == ".zshrc" && !self.options.contains_id(opt!("interactive"))
             {
                 break;
             }
@@ -906,7 +914,7 @@ impl<'a> Shell<'a> {
     ) -> Result<i32> {
         key_span!("source", path.as_bytes());
         let saved = self.argzero.clone();
-        if self.options.contains("functionargzero") {
+        if self.options.contains_id(opt!("functionargzero")) {
             self.argzero = argzero.into();
         }
         self.push_frame(path.as_bytes(), (path.into(), 0));
@@ -1046,7 +1054,7 @@ impl<'a> Shell<'a> {
             return e.code;
         }
         if let Ok(mut err) = platform::file(fds, 2) {
-            if self.options.contains("interactive") && self.name == "zsh" {
+            if self.options.contains_id(opt!("interactive")) && self.name == "zsh" {
                 let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or(self.name), e.message);
                 if e.fatal {
                     self.jump = Some(Jump::Unsupported);
@@ -1060,7 +1068,7 @@ impl<'a> Shell<'a> {
             if line == 0
                 || self.editor.is_some()
                     && e.builtin.is_some()
-                    && self.options.contains("interactive")
+                    && self.options.contains_id(opt!("interactive"))
             {
                 let _ = writeln!(err, " {}", e.message);
             } else {
@@ -1170,11 +1178,11 @@ impl<'a> Shell<'a> {
                 && let Some(gap) = self.source.get(previous_end..start)
             {
                 if gap.contains('\n') {
-                    self.parse_options.rc_quotes = self.options.contains("rcquotes");
+                    self.parse_options.rc_quotes = self.options.contains_id(opt!("rcquotes"));
                 }
                 previous_end = start + item.source.len();
             }
-            if !self.options.contains("exec") {
+            if !self.options.contains_id(opt!("exec")) {
                 let checked = noexec::check_item(item, |name| self.get(name).is_none());
                 self.last = checked.map_or_else(
                     |msg| self.report(Fault::error(msg), &effective, Some(item.source)),
@@ -1185,14 +1193,14 @@ impl<'a> Shell<'a> {
                 }
                 continue;
             }
-            let before = self.options.contains("debugbeforecmd");
+            let before = self.options.contains_id(opt!("debugbeforecmd"));
             if before
                 && !self.in_trap
                 && (self.traps.contains_key("DEBUG")
                     || self.functions.contains_key(b"TRAPDEBUG".as_slice()))
             {
                 self.line = self.source_line(item.source).unwrap_or(self.line);
-                let errexit = self.options.remove("errexit");
+                let errexit = self.options.remove_id(opt!("errexit"));
                 let command = functions::debug_command(item, self.script, self.encoding);
                 let previous = self.variables.replace(
                     "ZSH_DEBUG_CMD".into(),
@@ -1207,9 +1215,9 @@ impl<'a> Shell<'a> {
                 } else {
                     self.variables.remove("ZSH_DEBUG_CMD");
                 }
-                let skip = self.options.remove("errexit");
+                let skip = self.options.remove_id(opt!("errexit"));
                 if errexit {
-                    self.options.insert("errexit");
+                    self.options.insert_id(opt!("errexit"));
                 }
                 if self.jump.is_some() {
                     break;
@@ -1252,7 +1260,8 @@ impl<'a> Shell<'a> {
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
-                            || self.jump == Some(Jump::Return) && self.options.contains("errexit"))
+                            || self.jump == Some(Jump::Return)
+                                && self.options.contains_id(opt!("errexit")))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
                         let trapped = allow_exit && self.dispatch_trap("ZERR", &effective);
@@ -1260,7 +1269,7 @@ impl<'a> Shell<'a> {
                         // already handled the failing function call.
                         self.error_handled = !funcnest || trapped;
                         if allow_exit
-                            && self.options.contains("errexit")
+                            && self.options.contains_id(opt!("errexit"))
                             && matches!(self.jump, None | Some(Jump::Return | Jump::Funcnest))
                         {
                             if funcnest && let Some(status) = self.explicit_exit_status {
@@ -1273,7 +1282,8 @@ impl<'a> Shell<'a> {
                                 self.last = status;
                             }
                             self.jump = Some(Jump::Exit);
-                        } else if self.jump.is_none() && self.options.contains("errreturn") {
+                        } else if self.jump.is_none() && self.options.contains_id(opt!("errreturn"))
+                        {
                             self.jump = Some(if !self.scopes.is_empty() {
                                 Jump::ErrReturn { trapped }
                             } else {
@@ -1322,7 +1332,7 @@ impl<'a> Shell<'a> {
             Ok(statuses) => statuses,
             Err(e) => vec![self.report(e, fds, None)],
         };
-        let last = if self.options.contains("pipefail") {
+        let last = if self.options.contains_id(opt!("pipefail")) {
             self.pipeline
                 .iter()
                 .rev()
@@ -1384,7 +1394,7 @@ impl<'a> Shell<'a> {
     }
 
     fn abort_expansion(&mut self) {
-        self.jump = Some(if self.options.contains("interactive") {
+        self.jump = Some(if self.options.contains_id(opt!("interactive")) {
             Jump::EndInput
         } else if self.in_eval {
             Jump::EndEval
@@ -1477,7 +1487,7 @@ impl<'a> Shell<'a> {
                 && prepared.nullcmd
             {
                 let nullcmd = self.get("NULLCMD").map(Data::scalar);
-                if self.options.contains("cshnullcmd")
+                if self.options.contains_id(opt!("cshnullcmd"))
                     || nullcmd.as_ref().is_some_and(Vec::is_empty)
                 {
                     return Err(Fault::error("redirection with no command"));
@@ -1494,7 +1504,7 @@ impl<'a> Shell<'a> {
                 }
             }
             if let Some(prepared) = &words
-                && self.options.contains("xtrace")
+                && self.options.contains_id(opt!("xtrace"))
             {
                 self.trace_simple(prepared, &io.fds)?;
             }
@@ -1502,7 +1512,7 @@ impl<'a> Shell<'a> {
                 cmd.words
                     .first()
                     .is_some_and(|name| matches!(name.as_slice(), b"." | b"source"))
-            }) && self.options.contains("xtrace");
+            }) && self.options.contains_id(opt!("xtrace"));
             let parent_trace = self
                 .source_trace_fd
                 .clone()
@@ -1536,7 +1546,9 @@ impl<'a> Shell<'a> {
                     }
                     let result = self.execute_simple(prepared, &io.fds, &mut external);
                     self.source_trace_fd = previous;
-                    if replacing && (result.is_ok() || !self.options.contains("interactive")) {
+                    if replacing
+                        && (result.is_ok() || !self.options.contains_id(opt!("interactive")))
+                    {
                         self.jump = Some(Jump::Exit);
                         self.replaced = result.is_ok();
                     }
@@ -2012,7 +2024,7 @@ impl<'a> Shell<'a> {
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, args.to_vec());
         let zero = self.argzero.clone();
-        if self.options.contains("functionargzero") {
+        if self.options.contains_id(opt!("functionargzero")) {
             self.argzero = name.unwrap_or(b"(anon)").into();
         }
         self.scopes.push(Default::default());
@@ -2020,15 +2032,15 @@ impl<'a> Shell<'a> {
         let parent_trace = self.local_trace;
         self.local_trace = trace.local || (name.is_none() && parent_trace);
         if trace.nested || self.local_trace {
-            self.options.insert("xtrace");
+            self.options.insert_id(opt!("xtrace"));
         } else if parent_trace {
-            self.options.remove("xtrace");
+            self.options.remove_id(opt!("xtrace"));
         }
         let emulation = self.emulation.clone();
         self.push_frame(name.unwrap_or(b"(anon)"), location);
         let optind = self.snapshot("OPTIND");
         let optchar = self.optchar;
-        if !self.options.contains("posixbuiltins") {
+        if !self.options.contains_id(opt!("posixbuiltins")) {
             self.optchar = 0;
             self.variables.remove("OPTIND");
         }
@@ -2050,7 +2062,7 @@ impl<'a> Shell<'a> {
         self.eval_context.pop();
         let local_exit = self.traps.remove("EXIT");
         let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
-        if self.options.contains("localtraps") {
+        if self.options.contains_id(opt!("localtraps")) {
             let traps_changed = self.traps != saved_traps;
             self.traps = saved_traps;
             let local: Vec<_> = self
@@ -2067,9 +2079,9 @@ impl<'a> Shell<'a> {
             if self.host.is_some()
                 && (traps_changed
                     || function_traps
-                    || ["monitor", "interactive"]
-                        .iter()
-                        .any(|name| opts.contains(name) != self.options.contains(name)))
+                    || [opt!("monitor"), opt!("interactive")]
+                        .into_iter()
+                        .any(|id| opts.contains_id(id) != self.options.contains_id(id)))
             {
                 for &sig in signals::NAMES {
                     if let Err(e) = self.sync_trap(sig) {
@@ -2086,24 +2098,24 @@ impl<'a> Shell<'a> {
                 self.functions.insert(b"TRAPEXIT".to_vec(), func);
             }
         }
-        if !self.options.contains("posixbuiltins") {
+        if !self.options.contains_id(opt!("posixbuiltins")) {
             self.restore(HashMap::from([("OPTIND".into(), optind)]));
             self.optchar = optchar;
         }
         self.callstack.pop();
-        if self.options.contains("localloops")
+        if self.options.contains_id(opt!("localloops"))
             && matches!(self.jump, Some(Jump::Continue(_) | Jump::Break(_)))
         {
             self.jump = None;
         }
         self.local_trace = parent_trace;
-        if self.options.contains("localoptions") {
+        if self.options.contains_id(opt!("localoptions")) {
             self.options = opts;
             self.emulation = emulation;
-        } else if opts.contains("xtrace") {
-            self.options.insert("xtrace");
+        } else if opts.contains_id(opt!("xtrace")) {
+            self.options.insert_id(opt!("xtrace"));
         } else {
-            self.options.remove("xtrace");
+            self.options.remove_id(opt!("xtrace"));
         }
         let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
         self.restore(scope);
@@ -2197,7 +2209,7 @@ impl<'a> Shell<'a> {
             return Ok(Stage::Finished(0));
         };
         if let Some(options) = exec
-            && self.options.contains("posixbuiltins")
+            && self.options.contains_id(opt!("posixbuiltins"))
         {
             *external = true;
             return self.external(name, args, fds, options).map(Stage::Running);
@@ -2219,7 +2231,7 @@ impl<'a> Shell<'a> {
             b":" | b"true" => Ok(0),
             b"false" => Ok(1),
             b"echo" => {
-                let bytes = if self.options.contains("bsdecho") {
+                let bytes = if self.options.contains_id(opt!("bsdecho")) {
                     let mut a = vec![b"-E".to_vec()];
                     a.extend_from_slice(args);
                     output::output(true, &a)?
@@ -2291,7 +2303,7 @@ impl<'a> Shell<'a> {
     }
 
     fn cd(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let stack = if self.options.contains("autopushd") {
+        let stack = if self.options.contains_id(opt!("autopushd")) {
             let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
             stack.insert(0, word::directory_bytes(&self.cwd));
             Some(stack)
@@ -2435,13 +2447,13 @@ impl<'a> Shell<'a> {
         }
         let mut parts = dest.components();
         if selected.is_none()
-            && self.options.contains("cdablevars")
+            && self.options.contains_id(opt!("cdablevars"))
             && let Some(std::path::Component::Normal(name)) = parts.next()
             && let Some(bytes) = self.named_directory(name.as_encoded_bytes())
         {
             let path = self.cwd.join(word::native(&bytes)?).join(parts.as_path());
             if let Ok(path) = resolve(&path) {
-                selected = Some((path, self.options.contains("interactive")));
+                selected = Some((path, self.options.contains_id(opt!("interactive"))));
             }
         }
         let (path, searched) = selected.ok_or_else(|| {
@@ -2459,7 +2471,7 @@ impl<'a> Shell<'a> {
         self.environment.set("OLDPWD", old.as_os_str());
         self.environment.set("PWD", cwd.as_os_str());
         if !quiet
-            && !self.options.contains("cdsilent")
+            && !self.options.contains_id(opt!("cdsilent"))
             && (searched || args.first().is_some_and(|s| s == b"-"))
         {
             writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;

@@ -107,7 +107,7 @@ impl Shell<'_> {
             && let Some(n) = NAMES.iter().position(|&s| s == sig)
             && n != 0
         {
-            let interactive = self.options.contains("interactive");
+            let interactive = self.options.contains_id(opt!("interactive"));
             let installed = self.traps.contains_key(sig)
                 || self.functions.contains_key(format!("TRAP{sig}").as_bytes());
             let mut host = host.lock().unwrap();
@@ -130,7 +130,8 @@ impl Shell<'_> {
                 host.watch(n as i32)?;
             } else if sig == "QUIT"
                 || interactive && sig == "TERM"
-                || self.options.contains("monitor") && matches!(sig, "TSTP" | "TTIN" | "TTOU")
+                || self.options.contains_id(opt!("monitor"))
+                    && matches!(sig, "TSTP" | "TTIN" | "TTOU")
             {
                 host.ignore(n as i32)?;
             } else if interactive && matches!(sig, "INT" | "CHLD" | "WINCH") {
@@ -145,7 +146,7 @@ impl Shell<'_> {
         if matches!(name, "KILL" | "STOP") {
             return Err(Fault::error(format!("cannot trap SIG{name}")));
         }
-        if self.options.contains("monitor") && matches!(name, "TSTP" | "TTIN" | "TTOU") {
+        if self.options.contains_id(opt!("monitor")) && matches!(name, "TSTP" | "TTIN" | "TTOU") {
             return Err(Fault::error(format!(
                 "can't trap SIG{name} in interactive shells"
             )));
@@ -299,15 +300,17 @@ impl Shell<'_> {
             if self.dispatch_trap(sig, fds) {
                 caught = Some(n as i32);
             } else if !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
-                && !(self.options.contains("interactive")
+                && !(self.options.contains_id(opt!("interactive"))
                     && matches!(sig, "TERM" | "TSTP" | "TTIN" | "TTOU"))
             {
                 self.last = 128 + n as i32;
-                self.jump = Some(if sig == "INT" && self.options.contains("interactive") {
-                    Jump::Return
-                } else {
-                    Jump::Exit
-                });
+                self.jump = Some(
+                    if sig == "INT" && self.options.contains_id(opt!("interactive")) {
+                        Jump::Return
+                    } else {
+                        Jump::Exit
+                    },
+                );
             }
         }
         caught

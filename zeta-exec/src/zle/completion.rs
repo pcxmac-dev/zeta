@@ -926,9 +926,9 @@ impl Shell<'_> {
         function: Option<&[u8]>,
         fds: &Descriptors,
     ) -> Result<i32> {
-        let automenu = self.options.contains("automenu");
-        let autolist = self.options.contains("autolist");
-        let bashlist = self.options.contains("bashautolist");
+        let automenu = self.options.contains_id(opt!("automenu"));
+        let autolist = self.options.contains_id(opt!("autolist"));
+        let bashlist = self.options.contains_id(opt!("bashautolist"));
         let context = Context::new(&self.editor.as_ref().unwrap().line);
         let command = context.words.first().map_or("", String::as_str);
         let style = format!(":completion::complete:{command}::");

@@ -829,8 +829,8 @@ impl Shell<'_> {
             return Ok(status);
         }
         let sticky = self.sticky.clone();
-        let ksh =
-            flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
+        let ksh = flags.contains('k')
+            || !flags.contains('z') && self.options.contains_id(opt!("kshautoload"));
         if flags.contains('X') && !plus {
             let name = self
                 .callstack
@@ -950,8 +950,12 @@ impl Shell<'_> {
         });
         self.install_emulation(&spec);
         if local {
-            for option in ["localoptions", "localpatterns", "localtraps"] {
-                self.options.insert(option);
+            for option in [
+                opt!("localoptions"),
+                opt!("localpatterns"),
+                opt!("localtraps"),
+            ] {
+                self.options.insert_id(option);
             }
         }
         if let (Some(code), Some((options, mode, sticky))) = (command, saved) {
@@ -980,7 +984,7 @@ impl Shell<'_> {
         };
         let &(mask, values) = MODES[index + 4 * usize::from(spec.reset)].get_or_init(|| {
             let (mut mask, mut values) = Masks::default();
-            for &key in builtins::OPTION_NAMES {
+            for (i, &key) in builtins::OPTION_NAMES.iter().enumerate() {
                 let reset = if spec.reset {
                     !matches!(
                         key,
@@ -1084,9 +1088,10 @@ impl Shell<'_> {
                         "nounset" => !builtins::option_default("unset", mode),
                         _ => builtins::option_default(key, mode),
                     };
-                    mask.insert(key);
+                    let id = builtins::OptionId::from_index(i);
+                    mask.insert_id(id);
                     if enabled {
-                        values.insert(key);
+                        values.insert_id(id);
                     }
                 }
             }

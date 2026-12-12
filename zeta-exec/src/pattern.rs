@@ -868,10 +868,10 @@ impl Shell<'_> {
         key_span!("pattern", b"");
         Pattern::compile_in(
             pat,
-            self.options.contains("extendedglob"),
+            self.options.contains_id(opt!("extendedglob")),
             Flags {
-                ksh: self.options.contains("kshglob"),
-                posix_identifiers: self.options.contains("posixidentifiers"),
+                ksh: self.options.contains_id(opt!("kshglob")),
+                posix_identifiers: self.options.contains_id(opt!("posixidentifiers")),
                 ..Default::default()
             },
             Some(self),
@@ -915,7 +915,7 @@ impl Shell<'_> {
             return Ok(None);
         };
         if pat.flags.whole_match {
-            let base = usize::from(!self.options.contains("ksharrays"));
+            let base = usize::from(!self.options.contains_id(opt!("ksharrays")));
             for (name, value) in [
                 ("MATCH", input.slice(start..state.pos).to_vec()),
                 ("MBEGIN", (start + base).to_string().into_bytes()),
@@ -931,7 +931,7 @@ impl Shell<'_> {
             let mut matches = vec![];
             let mut begins = vec![];
             let mut ends = vec![];
-            let base = usize::from(!self.options.contains("ksharrays"));
+            let base = usize::from(!self.options.contains_id(opt!("ksharrays")));
             for group in state.groups {
                 if let Some(range) = group {
                     begins.push((range.start + base).to_string().into_bytes());
@@ -964,7 +964,7 @@ fn cached_patterns_follow_lexical_options_and_live_character_classes() {
         &sh.compile_pattern(b"^abc").unwrap().root
     ));
     assert!(!a.matches(b"xyz"));
-    sh.options.insert("extendedglob");
+    sh.options.insert_id(opt!("extendedglob"));
     assert!(sh.compile_pattern(b"^abc").unwrap().matches(b"xyz"));
     sh.evaluate(b"IFS=:", "test", &fds).unwrap();
     assert!(sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));

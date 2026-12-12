@@ -20,14 +20,14 @@ impl Baseline {
             state: WorkerState::capture(sh, true),
             environment: sh.environment.clone(),
             cwd: sh.cwd.clone(),
-            group: sh.options.contains("monitor"),
+            group: sh.options.contains_id(opt!("monitor")),
         }
     }
 
     fn compatible(&self, sh: &Shell<'_>) -> bool {
         !(self.cwd != sh.cwd
             || !self.environment.same_values(&sh.environment)
-            || self.group != sh.options.contains("monitor")
+            || self.group != sh.options.contains_id(opt!("monitor"))
             || !self.state.functions.same(&sh.functions)
             || self.state.aliases != sh.aliases
             || self.state.global_aliases != sh.global_aliases
@@ -245,7 +245,7 @@ impl Shell<'_> {
             }
         }
         let (reader, writer) = platform::pipe()?;
-        let group = self.options.contains("monitor");
+        let group = self.options.contains_id(opt!("monitor"));
         let slot = Arc::new(LaunchingSubstitution::new());
         let mut launch = WorkerLaunch::capture(self, true)?;
         launch.env.launch_slot = Some(slot.clone());

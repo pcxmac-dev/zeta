@@ -295,7 +295,7 @@ impl Shell<'_> {
             leader: 0,
             last_pid: 0,
             members: Mutex::new(vec![]),
-            pipefail: self.options.contains("pipefail"),
+            pipefail: self.options.contains_id(opt!("pipefail")),
             substitution_files: self.substitution_files.clone(),
         };
         let mut input = None;
@@ -421,7 +421,7 @@ impl Shell<'_> {
             Box::new(group),
             JobState::Running,
         );
-        if self.options.contains("monitor") {
+        if self.options.contains_id(opt!("monitor")) {
             writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
         }
         Ok(vec![0])

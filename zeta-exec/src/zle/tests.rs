@@ -106,7 +106,7 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
         s.history().number + 1,
         Memory::default(),
         vi,
-        s.shell.options.contains("overstrike"),
+        s.shell.options.contains_id(opt!("overstrike")),
     );
     s.shell.editor = Some(crate::Shared::new(e));
     let mut decoder = Decoder::default();
@@ -845,7 +845,7 @@ fn startup_rereads_zdotdir_and_skips_rc_for_scripts() {
         s.shell.keymaps.get("main").unwrap(),
         s.shell.keymaps.get("viins").unwrap()
     ));
-    s.shell.options.remove("interactive");
+    s.shell.options.remove_id(opt!("interactive"));
     eval(&mut s, "ZDOTDIR=.");
     s.shell.startup(&mut s.fds).unwrap();
     assert_eq!(s.shell.get("marker").unwrap().scalar(), b"env");

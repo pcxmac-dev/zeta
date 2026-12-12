@@ -171,7 +171,7 @@ impl Shell<'_> {
         let right = text(if continuation { "RPS2" } else { "RPS1" });
         let left = self.substitute_prompt(left, fds);
         let right = self.substitute_prompt(right, fds);
-        if !self.options.contains("promptpercent") {
+        if !self.options.contains_id(opt!("promptpercent")) {
             return (left, right);
         }
         self.with_prompt(continuation, columns, |prompt| {
@@ -179,7 +179,7 @@ impl Shell<'_> {
         })
     }
     fn substitute_prompt(&mut self, text: String, fds: &Descriptors) -> String {
-        if !self.options.contains("promptsubst") {
+        if !self.options.contains_id(opt!("promptsubst")) {
             return text;
         }
         let saved = self.substitution_status;
@@ -201,7 +201,7 @@ impl Shell<'_> {
 
     pub(super) fn expand_prompt(&mut self, text: String, fds: &Descriptors) -> String {
         let text = self.substitute_prompt(text, fds);
-        if !self.options.contains("promptpercent") {
+        if !self.options.contains_id(opt!("promptpercent")) {
             return text;
         }
         self.expand_prompt_percent(&text)
@@ -472,7 +472,7 @@ impl Shell<'_> {
             }
             b"-R" => {
                 if let Some(output) = self.widget_refresh.clone() {
-                    let last_prompt = self.options.contains("alwayslastprompt");
+                    let last_prompt = self.options.contains_id(opt!("alwayslastprompt"));
                     let frame = Redisplay::take(self.editor.as_mut().unwrap(), last_prompt);
                     match output {
                         Refresh::Direct(draw) => draw(&frame)?,
@@ -579,7 +579,7 @@ impl Shell<'_> {
             self.complete(w.trim_start_matches('.'), None, fds)
         } else if matches!(w.trim_start_matches('.'), "magic-space" | "expand-history") {
             let magic = w.ends_with("magic-space");
-            let comments = self.options.contains("interactivecomments");
+            let comments = self.options.contains_id(opt!("interactivecomments"));
             let state = &mut *self.state;
             let editor = state.editor.as_mut().unwrap();
             if magic {
@@ -652,7 +652,7 @@ fn perform<T: Terminal>(
     if shell.jump == Some(Jump::Exit) {
         return Ok(true);
     }
-    if shell.options.contains("notify") {
+    if shell.options.contains_id(opt!("notify")) {
         shell.notify_jobs(fds);
     }
     #[cfg(windows)]
@@ -712,7 +712,7 @@ fn perform<T: Terminal>(
             shell.fd_handlers.remove(&fd);
         }
     }
-    let beep = shell.options.contains("beep");
+    let beep = shell.options.contains_id(opt!("beep"));
     let zbeep = shell.get("ZBEEP").map(|v| v.scalar());
     let bell = |t: &mut T| {
         if let Some(bytes) = &zbeep {
@@ -1043,7 +1043,7 @@ impl Interactive {
         let mut initial = String::new();
         let mut memory = Memory::default();
         let mut decoder = Decoder::default();
-        self.shell.options.insert("zle");
+        self.shell.options.insert_id(opt!("zle"));
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
@@ -1091,7 +1091,7 @@ impl Interactive {
                 self.history().number + 1,
                 memory,
                 vi,
-                self.shell.options.contains("overstrike"),
+                self.shell.options.contains_id(opt!("overstrike")),
             );
             if let Some(at) = stacked {
                 editor.line.cursor = at.min(editor.line.text.len());
@@ -1117,7 +1117,7 @@ impl Interactive {
                     editor.queued = decoder.queued();
                     self.shell
                         .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
-                    let last_prompt = self.shell.options.contains("alwayslastprompt");
+                    let last_prompt = self.shell.options.contains_id(opt!("alwayslastprompt"));
                     let e = self.shell.editor.as_mut().unwrap();
                     let frame = Redisplay::take(e, last_prompt);
                     paint(term, &frame)?;
