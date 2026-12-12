@@ -292,10 +292,7 @@ impl WorkerState {
                     src.extend_from_slice(source);
                     src.extend(b"\n}");
                 }
-                functions::FunctionKind::Pending { .. } => {
-                    src.extend(b"autoload -Uz ");
-                    literal(&mut src, name);
-                }
+                functions::FunctionKind::Pending { .. } => unreachable!("encoded above"),
             }
             if let Some(spec) = &func.sticky {
                 let definition = src.split_off(start);
@@ -386,6 +383,52 @@ impl WorkerState {
 #[cfg(test)]
 mod worker_associations {
     use super::*;
+
+    #[test]
+    fn worker_keeps_pinned_autoload_selection_and_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, status) in [("first", 7), ("second", 8)] {
+            let path = dir.path().join(folder);
+            std::fs::create_dir(&path).unwrap();
+            for name in ["explicit", "resolved", "missing", "sticky"] {
+                std::fs::write(path.join(name), format!("return {status}")).unwrap();
+            }
+        }
+        let fds = Descriptors::new();
+        let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        parent.shell.evaluate(
+            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -t sticky; fpath=(second first)",
+            "setup", &fds
+        ).unwrap();
+        let mut packet = vec![];
+        parent.shell.worker_source(&mut packet).unwrap();
+        let mut worker = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut worker.shell;
+        sh.evaluate(b"fpath=(second first)", "child", &fds).unwrap();
+        restore_worker_functions(sh, &packet).unwrap();
+        for (name, ksh, no_alias) in [
+            ("explicit", false, false),
+            ("resolved", false, true),
+            ("missing", true, false),
+            ("sticky", false, true),
+        ] {
+            let f = &sh.functions[name.as_bytes()];
+            assert!(matches!(&f.kind, functions::FunctionKind::Pending {
+                path: Some(path), ksh: k, no_alias: u
+            } if path == &dir.path().join("first").join(name) && *k == ksh && *u == no_alias));
+            if name == "sticky" {
+                assert!(f.trace.nested && f.sticky.as_ref().unwrap().overrides["extendedglob"]);
+            }
+        }
+        for name in ["explicit", "resolved"] {
+            assert_eq!(sh.evaluate(name.as_bytes(), "child", &fds).unwrap(), 7);
+        }
+        std::fs::remove_file(dir.path().join("first/missing")).unwrap();
+        assert_eq!(
+            sh.evaluate(b"autoload +X missing", "child", &fds).unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn ordinary_bytes_round_trip_and_attributed_associations_use_the_prelude() {
@@ -949,15 +992,14 @@ fn write_worker_function(
     function: &functions::Function,
 ) -> io::Result<bool> {
     use functions::FunctionKind;
-    if name.starts_with(b"TRAP")
-        || function.sticky.is_some()
-        || function.trace.local
-        || function.trace.nested
-    {
-        return Ok(false);
-    }
     match &function.kind {
-        FunctionKind::Defined(d) if d.plain_worker_definition() => {
+        FunctionKind::Defined(d)
+            if d.plain_worker_definition()
+                && !name.starts_with(b"TRAP")
+                && function.sticky.is_none()
+                && !function.trace.local
+                && !function.trace.nested =>
+        {
             out.push(u8::from(d.no_alias));
             write_field(out, name)?;
             write_field(out, d.location.0.as_bytes())?;
@@ -966,12 +1008,31 @@ fn write_worker_function(
             write_field(out, &d.definition)?;
         }
         FunctionKind::Pending {
-            path: None,
+            path,
             ksh,
             no_alias,
         } => {
-            out.push(2 + u8::from(*no_alias) + 2 * u8::from(*ksh));
+            // A pending function has no definition to evaluate. Preserve the
+            // selected native path even if fpath has changed since registration.
+            out.push(2);
             write_field(out, name)?;
+            out.extend(
+                [*no_alias, *ksh, function.trace.local, function.trace.nested].map(u8::from),
+            );
+            write_field(
+                out,
+                path.as_deref()
+                    .map_or(&[], |p| p.as_os_str().as_encoded_bytes()),
+            )?;
+            if let Some(spec) = &function.sticky {
+                write_field(out, spec.mode.as_bytes())?;
+                out.push(u8::from(spec.reset));
+                for (key, enabled) in &spec.overrides {
+                    write_field(out, key.as_bytes())?;
+                    out.push(u8::from(*enabled));
+                }
+            }
+            write_field(out, &[])?;
         }
         _ => return Ok(false),
     }
@@ -1004,7 +1065,8 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
     while let Some((&tag, rest)) = input.split_first() {
         input = rest;
         let name = read_field(&mut input)?;
-        let no_alias = tag & 1 != 0;
+        let mut sticky = None;
+        let mut trace = functions::Trace::default();
         let kind = match tag {
             0..=1 => {
                 let file =
@@ -1016,25 +1078,61 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
                         file.into(),
                         usize::try_from(u64::from_le_bytes(line)).map_err(io::Error::other)?,
                     ),
-                    no_alias,
+                    no_alias: tag == 1,
                     parse_options: read_parser_options(&mut input)?,
                     definition: read_field(&mut input)?.into(),
                     tree: FunctionCode::Inherited(Default::default()),
                 })
             }
-            2..=5 => FunctionKind::Pending {
-                path: None,
-                ksh: tag >= 4,
-                no_alias,
-            },
+            2 => {
+                let mut flags = [0; 4];
+                input.read_exact(&mut flags)?;
+                let [no_alias, ksh, local, nested] = flags.map(|v| v != 0);
+                trace = functions::Trace { local, nested };
+                let path = read_field(&mut input)?;
+                let path = if path.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(
+                        word::native(path).map_err(|e| io::Error::other(e.message))?,
+                    ))
+                };
+                let mode =
+                    std::str::from_utf8(read_field(&mut input)?).map_err(io::Error::other)?;
+                if !mode.is_empty() {
+                    let mut flag = [0];
+                    input.read_exact(&mut flag)?;
+                    let reset = flag[0] != 0;
+                    let mut overrides = BTreeMap::new();
+                    loop {
+                        let key = std::str::from_utf8(read_field(&mut input)?)
+                            .map_err(io::Error::other)?;
+                        if key.is_empty() {
+                            break;
+                        }
+                        input.read_exact(&mut flag)?;
+                        overrides.insert(key.into(), flag[0] != 0);
+                    }
+                    sticky = Some(Arc::new(functions::Emulation {
+                        mode: mode.into(),
+                        reset,
+                        overrides,
+                    }));
+                }
+                FunctionKind::Pending {
+                    path,
+                    ksh,
+                    no_alias,
+                }
+            }
             _ => return Err(io::Error::other("invalid worker function record")),
         };
         shell.functions.insert(
             name.into(),
             Function {
                 kind,
-                sticky: None,
-                trace: Default::default(),
+                sticky,
+                trace,
             },
         );
     }
