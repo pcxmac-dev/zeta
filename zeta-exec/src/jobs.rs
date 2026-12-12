@@ -151,25 +151,51 @@ impl WorkerLaunch {
         if file.len() as u64 > MAX_PACKET {
             return Err(Fault::error("worker state too large"));
         }
-        let (input, output) = platform::pipe()?;
-        // The reader can run synchronously during launch. Let it drain larger
-        // packets concurrently, without blocking on the pipe's capacity.
-        thread::Builder::new()
-            .name("zeta-worker-input".into())
-            .spawn(move || send_packet(output, &file))?;
-        let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
-        child_fds.insert(fd, Some(Arc::new(input)));
-        let num = fd.to_string();
-        key_span!(Worker);
-        let child = platform::spawn(
-            self.exe.as_os_str(),
-            &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
-            &self.cwd,
-            &child_fds,
-            &self.env,
-            launch,
-        )?;
-        Ok(child)
+        spawn_with_packet(file, move |input| {
+            let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+            child_fds.insert(fd, Some(Arc::new(input)));
+            let num = fd.to_string();
+            key_span!(Worker);
+            Ok(platform::spawn(
+                self.exe.as_os_str(),
+                &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
+                &self.cwd,
+                &child_fds,
+                &self.env,
+                launch,
+            )?)
+            // child_fds drops here: the parent's read end closes, so a child
+            // that exits unread ends the sender with a broken pipe.
+        })
+    }
+}
+
+/// Starts a reader of `packet` and returns only once the whole packet is in
+/// the pipe. The reader can run synchronously during launch, so a thread
+/// writes while `spawn` runs (a packet may exceed the pipe's capacity); it is
+/// joined before returning, because a launching shell that exits right after
+/// `&` would otherwise end the thread mid-packet and the worker would read a
+/// truncated state ("failed to fill whole buffer").
+fn spawn_with_packet<T>(
+    packet: Vec<u8>,
+    spawn: impl FnOnce(std::fs::File) -> Result<T>,
+) -> Result<T> {
+    let (input, output) = platform::pipe()?;
+    let sender = thread::Builder::new()
+        .name("zeta-worker-input".into())
+        .spawn(move || send_packet(output, &packet))?;
+    let spawned = spawn(input);
+    let sent = sender
+        .join()
+        .map_err(|_| Fault::error("worker input thread panicked"))?;
+    let child = spawned?;
+    match sent {
+        // The child exited before reading; its status reports that.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(child),
+        sent => {
+            sent?;
+            Ok(child)
+        }
     }
 }
 
@@ -415,6 +441,26 @@ impl WorkerState {
 #[cfg(test)]
 mod worker_associations {
     use super::*;
+
+    #[test]
+    fn worker_launch_returns_only_after_its_packet_is_in_the_pipe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let packet = vec![7u8; 1 << 20];
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let reader = spawn_with_packet(packet.clone(), move |input| {
+            Ok(thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(50));
+                flag.store(true, Ordering::SeqCst);
+                receive_packet(&input)
+            }))
+        })
+        .unwrap();
+        // A detached sender would let the launch return before the reader
+        // drained anything; a 1 MiB packet cannot fit in the pipe unread.
+        assert!(started.load(Ordering::SeqCst));
+        assert_eq!(reader.join().unwrap().unwrap(), packet);
+    }
 
     #[test]
     fn worker_state_uses_a_pipe_and_rejects_incomplete_commands() {
