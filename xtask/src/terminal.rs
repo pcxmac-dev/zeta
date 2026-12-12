@@ -10,6 +10,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+const REGIONS: &str = "X04regionshift";
+
 pub(super) fn names(arg: &OsStr) -> io::Result<Vec<String>> {
     if arg == "all" {
         return discover(&xtask::test_dir());
@@ -31,7 +33,7 @@ pub(super) fn names(arg: &OsStr) -> io::Result<Vec<String>> {
 }
 
 fn discover(dir: &Path) -> io::Result<Vec<String>> {
-    xtask::suite_files(dir)?
+    let mut names = xtask::suite_files(dir)?
         .into_iter()
         .map(|path| {
             path.file_stem()
@@ -39,7 +41,10 @@ fn discover(dir: &Path) -> io::Result<Vec<String>> {
                 .map(str::to_owned)
                 .ok_or_else(|| io::Error::other("non-UTF-8 suite name"))
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    names.push(REGIONS.into());
+    names.sort();
+    Ok(names)
 }
 
 fn shell_path(path: &Path) -> String {
@@ -194,7 +199,14 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let mut passed = 0;
     let mut skipped = 0;
     for suite in suites {
-        let test = dir.join(format!("{suite}.ztst"));
+        // The ztst driver stays in the upstream Test tree. Our region
+        // regression runs with that driver from the zeta checkout.
+        let test = if suite == REGIONS {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/suites")
+        } else {
+            dir.clone()
+        }
+        .join(format!("{suite}.ztst"));
         fs::metadata(&test)?;
         let mut ok = true;
         let mut candidate_skipped = false;
@@ -236,7 +248,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             println!("{suite} ({label})");
             // In the job and completion suites the subject is the child in
             // the PTY. Other suites evaluate the test bodies in ztst itself.
-            let interpreter = if jobs || suite.starts_with('Y') {
+            let interpreter = if jobs || suite.starts_with('Y') || suite == REGIONS {
                 host
             } else {
                 target
@@ -352,7 +364,10 @@ fn all_suites_are_discovered_in_filename_order() {
         fs::write(dir.path().join(entry), "").unwrap();
     }
     fs::create_dir(dir.path().join("B01empty.ztst")).unwrap();
-    assert_eq!(discover(dir.path()).unwrap(), ["A01test", "Z01test"]);
+    assert_eq!(
+        discover(dir.path()).unwrap(),
+        ["A01test", REGIONS, "Z01test"]
+    );
     assert_eq!(
         names(OsStr::new("A01test,Z01is-at-least")).unwrap(),
         ["A01test", "Z01is-at-least"]
