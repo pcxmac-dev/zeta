@@ -282,7 +282,7 @@ fn command_hash_respects_suffix_precedence_and_path_assignments() {
     let fds = Descriptors::new();
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     for script in [
-        "path=(.); PATHEXT='.EXE;.CMD'; [[ $commands[PROBE] = *.exe ]]",
+        "path=($PWD); PATHEXT='.EXE;.CMD'; [[ $commands[PROBE] = *.exe ]]",
         "PATHEXT='.CMD;.EXE'; [[ $commands[probe] = *.cmd ]]",
         "PATH=missing; [[ -z $commands[probe] ]]",
     ] {
@@ -3001,20 +3001,23 @@ fn bare_command_lookup_and_commands_parameter_follow_the_shell_path() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    for (setup, found) in [
-        ("unset PATH", 0),
-        ("PATH=''", 0),
-        ("path=()", 0),
-        ("path=(.)", 1),
+    // A live search can use the current directory, but hash filling skips it.
+    for (setup, status, present) in [
+        ("unset PATH", 1, 0),
+        ("PATH=''", 1, 0),
+        ("path=()", 1, 0),
+        ("path=(.)", 0, 0),
+        ("path=(.); unsetopt hashlistall", 0, 1),
+        ("path=($PWD)", 0, 1),
     ] {
         let (_, out, err) = eval_at(
             &format!(
-                "{setup}; zmodload zsh/parameter; command -v lookup-marker.EXE >/dev/null; print $? ${{+commands[lookup-marker.EXE]}}"
+                "PATHEXT=.EXE; {setup}; zmodload zsh/parameter; command -v lookup-marker.EXE >/dev/null; print $? ${{+commands[lookup-marker.EXE]}}"
             ),
             dir.path(),
         );
         assert_eq!(err, "", "{setup}");
-        assert_eq!(out, format!("{} {found}\n", 1 - found), "{setup}");
+        assert_eq!(out, format!("{status} {present}\n"), "{setup}");
     }
 }
 
@@ -3146,7 +3149,7 @@ fn command_table_includes_extensionless_names_in_pathext_order() {
         fs::write(dir.path().join(name), []).unwrap();
     }
     let (status, out, err) = eval_at(
-        "path=(.); PATHEXT='.CMD;.EXE'; print ${commands[sample]:t} ${commands[sample.exe]:t}",
+        "path=($PWD); PATHEXT='.CMD;.EXE'; print ${commands[sample]:t} ${commands[sample.exe]:t}",
         dir.path(),
     );
     assert_eq!(status.last, 0);
@@ -4245,8 +4248,14 @@ fn local_command_path_controls_discovery_and_restores_the_outer_path() {
         r#"
         export PATH=elsewhere PATHEXT=.EXE
         zmodload zsh/parameter
-        scan() { local -a path=(.); [[ $PATH = . && -n ${commands[fixture.exe]} ]] }
-        scan && [[ $PATH = elsewhere && $path[1] = elsewhere && -z ${commands[fixture.exe]} ]]
+        scan() {
+            local -a path=(.)
+            [[ $PATH = . && -z ${commands[fixture.exe]} ]] &&
+                command -v fixture.exe >/dev/null &&
+                unsetopt hashlistall && [[ -n ${commands[fixture.exe]} ]]
+        }
+        scan && [[ $PATH = elsewhere && $path[1] = elsewhere && -z ${commands[fixture.exe]} ]] &&
+            ! command -v fixture.exe >/dev/null
     "#,
         dir.path(),
     );

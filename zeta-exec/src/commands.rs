@@ -58,15 +58,10 @@ impl Directory {
                 .map(|s| s.trim_start_matches('.'))
         };
         let mut observed = HashSet::new();
-        let (mut watch, listing) = self
-            .relative
-            .is_none()
-            .then(|| platform::DirectoryWatch::listing(&self.path))
-            .flatten()
-            .map_or_else(
-                || (None, self.path.read_dir()),
-                |(watch, files)| (Some(watch), Ok(files)),
-            );
+        let (mut watch, listing) = platform::DirectoryWatch::listing(&self.path).map_or_else(
+            || (None, self.path.read_dir()),
+            |(watch, files)| (Some(watch), Ok(files)),
+        );
         #[cfg(windows)]
         if extensions().any(|ext| ext.contains(['/', '\\', ':', '.'])) {
             watch = None;
@@ -273,7 +268,8 @@ impl Table {
         };
         for i in 0..self.visible {
             let dir = &self.directories[i];
-            if cfg!(unix) && dir.relative.is_some() {
+            // Like zsh's hashdir, leave cwd-dependent entries to live searches.
+            if dir.relative.is_some() {
                 continue;
             }
             let scan = match mode {
@@ -294,22 +290,20 @@ impl Table {
         }
     }
     fn record(&mut self, sh: &Shell<'_>, key: &[u8], path: &Path) {
-        Arc::make_mut(&mut self.removed).remove(key);
         if let Some(i) = self
             .directories
             .iter()
             .position(|d| Some(d.path.as_path()) == path.parent())
+            && self.directories[i].relative.is_none()
         {
-            if sh.options.contains("hashdirs")
-                && !(cfg!(unix) && self.directories[i].relative.is_some())
-            {
+            Arc::make_mut(&mut self.removed).remove(key);
+            if sh.options.contains("hashdirs") {
                 self.visible = self.visible.max(i + 1);
             }
-            if self.directories[i].relative.is_none()
-                && self
-                    .found_budget
-                    .charge(key.len() + path.as_os_str().len())
-                    .is_some()
+            if self
+                .found_budget
+                .charge(key.len() + path.as_os_str().len())
+                .is_some()
             {
                 Arc::make_mut(&mut self.found).insert(key.into(), word::directory_bytes(path));
             }
@@ -434,15 +428,25 @@ impl Shell<'_> {
         if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
             return Some(p.clone());
         }
-        if self.options.contains("hashlistall") {
+        let path = if self.options.contains("hashlistall") {
             self.index_commands(Index::Until(key));
             t = self.command_table().as_ref()?.clone();
             let hit = t.indexed(key);
             if hit.is_some() || !t.exhausted || t.removed.contains_key(key) {
                 return hit;
             }
-        }
-        let path = t.executable(self, word::native(key).ok()?)?;
+            // A bounded fill may miss a later absolute directory. Keep the
+            // same restriction on PATH entries when probing for that name.
+            let name = word::native(key).ok()?;
+            if Path::new(name).file_name() != Some(name) {
+                return None;
+            }
+            platform::hash_executable(name, &self.environment)?
+        } else if let Some(hit) = t.indexed(key) {
+            return Some(hit);
+        } else {
+            t.executable(self, word::native(key).ok()?)?
+        };
         drop(t);
         if self.options.contains("hashcmds") {
             self.command_table().as_mut()?.record(self, key, &path);
@@ -622,6 +626,85 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn relative_path_hits_stay_out_of_the_hash_across_cd() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        tool(&dir.path().join("bin/local.EXE"));
+        tool(&dir.path().join("other.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"path=($PWD bin); PATHEXT=.EXE; unsetopt hashlistall; setopt hashdirs",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        assert!(sh.command_parameter(b"local.EXE").is_some());
+        assert!(sh.command_paths().is_empty());
+        sh.evaluate(b"hash -f", "test", &fds).unwrap();
+        let paths = sh.command_paths();
+        assert!(paths.contains_key(b"other.EXE".as_slice()));
+        assert!(!paths.contains_key(b"local.EXE".as_slice()));
+        sh.evaluate(b"cd sub", "test", &fds).unwrap();
+        assert_eq!(sh.command_parameter(b"local.EXE"), None);
+    }
+
+    #[test]
+    fn relative_path_shadows_an_absolute_command_only_in_live_search() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("fixed")).unwrap();
+        let local = dir.path().join("sample.EXE");
+        let fixed = dir.path().join("fixed/sample.EXE");
+        tool(&local);
+        tool(&fixed);
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=(. $PWD/fixed); PATHEXT=.EXE; hash -f", "test", &fds)
+            .unwrap();
+        let expected = Some(word::directory_bytes(&fixed));
+        assert_eq!(sh.command_parameter(b"sample.EXE"), expected);
+        assert_eq!(
+            sh.find_command(OsStr::new("sample.EXE"), false),
+            Some(local)
+        );
+        sh.evaluate(b"unsetopt hashlistall", "test", &fds).unwrap();
+        assert_eq!(sh.command_parameter(b"sample.EXE"), expected);
+        assert_eq!(sh.evaluate(b"unhash sample.EXE", "test", &fds).unwrap(), 0);
+        // Only the relative file remains, so a live hit must not revive the old hash.
+        fs::remove_file(fixed).unwrap();
+        assert!(sh.command_parameter(b"sample.EXE").is_some());
+        assert!(!sh.command_paths().contains_key(b"sample.EXE".as_slice()));
+    }
+
+    #[test]
+    fn exhausted_hash_still_skips_relative_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("fixed")).unwrap();
+        let fixed = dir.path().join("fixed/sample.EXE");
+        tool(&fixed);
+        tool(&dir.path().join("sample.EXE"));
+        tool(&dir.path().join("local.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=(. $PWD/fixed); PATHEXT=.EXE", "test", &fds)
+            .unwrap();
+        sh.command_table().as_mut().unwrap().budget.records = 0;
+        assert_eq!(sh.command_parameter(b"local.EXE"), None);
+        assert!(sh.command_table().as_ref().unwrap().exhausted);
+        assert_eq!(sh.command_parameter(b"./sample.EXE"), None);
+        assert_eq!(
+            sh.command_parameter(b"sample.EXE"),
+            Some(word::directory_bytes(&fixed))
+        );
+        sh.evaluate(b"unsetopt hashlistall", "test", &fds).unwrap();
+        assert!(sh.command_parameter(b"local.EXE").is_some());
     }
 
     #[test]
