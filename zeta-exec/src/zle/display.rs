@@ -895,7 +895,7 @@ impl Display {
         self.go(&mut out, next.cursor);
         self.last = next;
         if !out.is_empty() {
-            key_span!("write", b"");
+            key_span!(Write);
             term.write(out.as_bytes())?;
         }
         Ok(())

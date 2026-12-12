@@ -72,7 +72,7 @@ impl FunctionTree {
         encoding: SourceEncoding,
         options: zeta_parse::Options,
     ) -> zeta_parse::Result<Arc<Self>> {
-        key_span!("compile", b"function");
+        key_span!(Compile);
         Self::try_new(Self::source(text, encoding), |source| {
             zeta_parse::parse_with(source, options)
         })
@@ -100,7 +100,7 @@ impl Shell<'_> {
         let entry = cache::Entry::for_file(self, &raw, no_alias);
         let bytes = zeta_lex::normalize_script(raw);
         let cached = {
-            key_span!("cache-load", name.as_bytes());
+            key_span!(CacheLoad);
             entry.as_ref().and_then(|entry| {
                 let hit = entry.load()?;
                 let tree = FunctionTree::unpack(&bytes, hit.payload())?;
@@ -122,7 +122,7 @@ impl Shell<'_> {
         let source = zeta_parse::decode_source(&input);
         let tree = {
             let _ = name;
-            key_span!("parse", name.as_bytes());
+            key_span!(Parse);
             FunctionTree::compile(&source, source.encoding(), self.parser_options())
         };
         if let (Some(entry), Ok(tree)) = (entry, &tree)
@@ -609,7 +609,7 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        key_span!("function", handler);
+        key_span!(Function);
         let mut saved_mode = None;
         if let Some(sticky) = self.functions.get(handler).and_then(|f| f.sticky.clone())
             && self.sticky.as_ref() != Some(&sticky)

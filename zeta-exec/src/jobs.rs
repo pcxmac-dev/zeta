@@ -128,7 +128,7 @@ impl WorkerLaunch {
         let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
         child_fds.insert(fd, Some(Arc::new(file)));
         let num = fd.to_string();
-        key_span!("worker", b"launch process");
+        key_span!(Worker);
         let child = platform::spawn(
             self.exe.as_os_str(),
             &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
@@ -216,7 +216,7 @@ impl WorkerState {
         definitions: &mut Vec<u8>,
         associations: &mut Vec<u8>,
     ) -> Result<Vec<u8>> {
-        key_span!("worker", b"encode shell state");
+        key_span!(Worker);
         let mut src = vec![];
         for name in &self.ignored {
             src.extend(b"trap '' ");
@@ -865,7 +865,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
             .map_err(|e| io::Error::other(e.message))?;
     }
     {
-        key_span!("worker", b"restore variables and prelude");
+        key_span!(Worker);
         restore_worker_associations(&mut shell, associations)?;
         shell
             .evaluate(prelude, "zsh", &fds)
@@ -1195,7 +1195,7 @@ impl Shell<'_> {
         substitution_stdin(&mut output, group, terminal)?;
         #[cfg(unix)]
         if self.owns_process && platform::single_threaded() {
-            key_span!("worker", b"fork in place");
+            key_span!(Worker);
             let (child, reader) = platform::fork_substitution(
                 reader,
                 &output,

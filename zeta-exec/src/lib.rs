@@ -3,9 +3,9 @@
 #[cfg(feature = "trace-keys")]
 mod keytrace;
 macro_rules! key_span {
-    ($category:expr, $label:expr) => {
+    ($category:ident) => {
         #[cfg(feature = "trace-keys")]
-        let _span = crate::keytrace::span($category, $label);
+        let _span = crate::keytrace::span(crate::keytrace::Category::$category);
     };
 }
 mod arithmetic;
@@ -827,7 +827,7 @@ fn runtime_from_environment(
 
 impl<'a> Shell<'a> {
     fn subshell(&self, keep_traps: bool) -> Self {
-        key_span!("copy", b"subshell");
+        key_span!(Copy);
         let mut child = self.clone();
         child.widget_refresh = None;
         #[cfg(windows)]
@@ -904,7 +904,7 @@ impl<'a> Shell<'a> {
         argzero: &[u8],
         fds: &Descriptors,
     ) -> Result<i32> {
-        key_span!("source", path.as_bytes());
+        key_span!(Source);
         let saved = self.argzero.clone();
         if self.options.contains("functionargzero") {
             self.argzero = argzero.into();
@@ -935,7 +935,7 @@ impl<'a> Shell<'a> {
         let source = zeta_parse::decode_source(&bytes);
         let options = self.parser_options();
         let parsed = {
-            key_span!("parse", name.as_bytes());
+            key_span!(Parse);
             zeta_parse::parse_with(&source, options)
         };
         let script = match parsed {
@@ -1090,7 +1090,7 @@ impl<'a> Shell<'a> {
             4
         };
         let status = if self.depth.is_multiple_of(segment) {
-            key_span!("stack", b"grow evaluation stack");
+            key_span!(Stack);
             thread::scope(|scope| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || self.list_items(list, fds))

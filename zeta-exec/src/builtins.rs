@@ -2781,10 +2781,7 @@ impl Shell<'_> {
     }
 
     fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        key_span!(
-            "builtin read",
-            args.last().map_or(b"".as_slice(), Vec::as_slice)
-        );
+        key_span!(BuiltinRead);
         let mut timeout = None;
         let mut from_stack = false;
         let (mut fd, mut delim, mut count) = (0, &b"\n"[..], None);

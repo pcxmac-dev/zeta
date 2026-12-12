@@ -91,7 +91,7 @@ impl Redisplay {
         left: &str,
         right: &str,
     ) -> io::Result<()> {
-        key_span!("paint", b"");
+        key_span!(Paint);
         if self.redraw {
             term.write(if self.clear_screen {
                 b"\x1b[2J\x1b[H"
@@ -112,7 +112,7 @@ impl Redisplay {
             *display = Display::default();
         }
         {
-            key_span!("regions", b"");
+            key_span!(Regions);
             display.set_regions(&self.regions);
         }
         display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
@@ -563,7 +563,7 @@ impl Shell<'_> {
         })
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        key_span!("widget", w.as_bytes());
+        key_span!(Widget);
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
         let result = if let Some(f) = self.widgets.get(w).cloned() {
             self.call_function(&f, args, fds)
@@ -796,7 +796,7 @@ fn perform<T: Terminal>(
         Key::Bound(k, b) => (k, b),
     };
     {
-        key_span!("read", &keys);
+        key_span!(Read);
     }
     let mut w = match binding {
         Binding::Widget(w) => w,

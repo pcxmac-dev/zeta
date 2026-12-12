@@ -799,7 +799,7 @@ impl Pattern {
         Ok(pat)
     }
     fn parse(source: &[u8], extended: bool, flags: Flags, shell: Option<&Runtime>) -> Result<Self> {
-        key_span!("pattern compile", b"");
+        key_span!(PatternCompile);
         let mut parser = Parser {
             shell,
             chars: chars(source),
@@ -865,7 +865,7 @@ impl Pattern {
 
 impl Shell<'_> {
     pub fn compile_pattern(&self, pat: &[u8]) -> Result<Pattern> {
-        key_span!("pattern", b"");
+        key_span!(Pattern);
         Pattern::compile_in(
             pat,
             self.options.contains("extendedglob"),

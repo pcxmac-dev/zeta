@@ -268,7 +268,7 @@ fn bare_command(name: &OsStr, env: &Environment) -> bool {
             .is_none_or(|v| !v.as_encoded_bytes().iter().any(|b| b"/\\:".contains(b)))
 }
 fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) -> Option<PathBuf> {
-    key_span!("probe directory", dir.as_os_str().as_encoded_bytes());
+    key_span!(ProbeDirectory);
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
         Storage::FileSystem::{

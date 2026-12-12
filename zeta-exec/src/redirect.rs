@@ -197,7 +197,7 @@ impl Redirections {
                     .strip_prefix("<(")
                     .and_then(|s| s.strip_suffix(')'))
             {
-                key_span!("spawn", b"process substitution");
+                key_span!(Spawn);
                 Arc::new(shell.substitution_reader(&word::bytes(code, shell.encoding), &self.fds)?)
             } else if let Some(i) = redir.document {
                 let doc = &shell.script.documents[i];

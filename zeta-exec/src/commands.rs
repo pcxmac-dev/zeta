@@ -23,7 +23,7 @@ struct Directory {
 }
 impl Directory {
     fn scan(&mut self, shell: &Shell<'_>) {
-        key_span!("scan", self.path.as_os_str().as_encoded_bytes());
+        key_span!(Scan);
         let mut entries = Entries::new();
         #[cfg(windows)]
         let mut stems = BTreeMap::new();
@@ -234,7 +234,7 @@ impl Table {
         }
     }
     fn executable(&self, sh: &Shell<'_>, name: &OsStr) -> Option<PathBuf> {
-        key_span!("PATH search", name.as_encoded_bytes());
+        key_span!(PathSearch);
         #[cfg(windows)]
         if Path::new(name).file_name() == Some(name)
             && let Some(lookup) = &self.lookup
@@ -380,7 +380,7 @@ impl Shell<'_> {
         self.command_table().as_ref()?.named.get(name).cloned()
     }
     pub(super) fn find_command(&self, name: &OsStr, default_path: bool) -> Option<PathBuf> {
-        key_span!("find command", name.as_encoded_bytes());
+        key_span!(FindCommand);
         if default_path || Path::new(name).file_name() != Some(name) {
             let mut env = self.environment.clone();
             env.use_default_path = default_path;

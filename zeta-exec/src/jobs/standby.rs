@@ -121,7 +121,7 @@ impl Shell<'_> {
         {
             return None;
         }
-        key_span!("worker", b"prepare standby");
+        key_span!(Worker);
         let base = Arc::new(Baseline::capture(self));
         let snapshot = base.clone();
         let env = self.child_environment();
@@ -296,7 +296,7 @@ impl Standby {
 
 impl Worker {
     fn start_editor(mut self, job: &[u8], extra: &[(i32, Arc<File>)]) -> Option<platform::Child> {
-        key_span!("worker", b"dispatch standby");
+        key_span!(Worker);
         let mut packet;
         let job = if extra.is_empty() {
             job
@@ -338,7 +338,7 @@ pub(super) fn run_job(
     if job.is_empty() {
         return Ok(0);
     }
-    key_span!("worker", b"evaluate dispatched job");
+    key_span!(Worker);
     let mut frame = job.as_slice();
     let mut bytes = read_field(&mut frame)?;
     if !frame.is_empty() {

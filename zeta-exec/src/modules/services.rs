@@ -259,7 +259,7 @@ impl Shell<'_> {
     }
 
     pub(crate) fn module_parameter(&self, name: &str) -> Option<Data> {
-        key_span!("module parameter", name.as_bytes());
+        key_span!(ModuleParameter);
         Some(match name {
             "EPOCHSECONDS" => scalar(now().as_secs()),
             "EPOCHREALTIME" => {
