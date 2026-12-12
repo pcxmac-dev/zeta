@@ -191,7 +191,7 @@ impl Clone for ShellState<'_> {
     }
 }
 
-type SourceLocation = (String, usize);
+type SourceLocation = (Arc<str>, usize);
 
 #[derive(Clone)]
 struct CallFrame {
@@ -253,7 +253,7 @@ struct Runtime {
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     host: Option<signals::Host>,
-    traps: Shared<BTreeMap<String, Vec<u8>>>,
+    traps: signals::Traps,
     in_trap: bool,
     replaced: bool,
     owns_process: bool,
@@ -290,7 +290,7 @@ struct Runtime {
     active_aliases: HashSet<Vec<u8>>,
     no_alias: bool,
     optchar: usize,
-    emulation: String,
+    emulation: &'static str,
     sticky: Option<Arc<functions::Emulation>>,
     local_trace: bool,
     history: history::History,
@@ -329,7 +329,7 @@ struct Runtime {
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
     eval_line: Option<usize>,
-    eval_context: Vec<String>,
+    eval_context: Vec<std::borrow::Cow<'static, str>>,
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
@@ -348,8 +348,18 @@ enum ErrorSuppression {
     ExitAndReturn,
 }
 
+fn empty_scope() -> Shared<HashMap<String, Saved>> {
+    static EMPTY: std::sync::OnceLock<Shared<HashMap<String, Saved>>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(Shared::default).clone()
+}
+
 impl Runtime {
-    fn trap_functions(&self) -> impl Iterator<Item = (&Vec<u8>, &functions::Function)> {
+    fn has_any_traps(&self) -> bool {
+        !self.traps.is_empty() || self.functions.has_traps()
+    }
+
+    fn trap_functions(&self) -> impl Iterator<Item = (&Vec<u8>, &Arc<functions::Function>)> {
         use std::ops::Bound::{Excluded, Included};
         self.functions
             .range::<[u8], _>((Included(b"TRAP".as_slice()), Excluded(b"TRAQ".as_slice())))
@@ -781,7 +791,7 @@ fn runtime_from_environment(
         active_aliases: HashSet::new(),
         no_alias: false,
         optchar: 0,
-        emulation: "zsh".into(),
+        emulation: "zsh",
         sticky: None,
         local_trace: false,
         variables,
@@ -859,7 +869,9 @@ impl<'a> Shell<'a> {
         if keep_traps {
             child.traps.remove("EXIT");
         } else {
-            child.traps.retain(|sig, _| sig == "ZERR" || sig == "DEBUG");
+            child
+                .traps
+                .retain_by(|sig, _| sig == "ZERR" || sig == "DEBUG");
         }
         child.functions.remove(b"TRAPEXIT".as_slice());
         child.options.remove_id(opt!("monitor"));
@@ -958,7 +970,12 @@ impl<'a> Shell<'a> {
             }
         };
         let line = self.line;
-        let start = if self.in_trap && self.eval_context.last().is_some_and(|s| s == "trap") {
+        let start = if self.in_trap
+            && self
+                .eval_context
+                .last()
+                .is_some_and(|s| s.as_ref() == "trap")
+        {
             self.line
         } else {
             1
@@ -1091,7 +1108,7 @@ impl<'a> Shell<'a> {
             && !self
                 .eval_context
                 .iter()
-                .any(|c| matches!(c.as_str(), "globqual" | "equalsubst"))
+                .any(|c| matches!(c.as_ref(), "globqual" | "equalsubst"))
         {
             24
         } else {
@@ -1196,8 +1213,10 @@ impl<'a> Shell<'a> {
             let before = self.options.contains_id(opt!("debugbeforecmd"));
             if before
                 && !self.in_trap
+                && self.has_any_traps()
                 && (self.traps.contains_key("DEBUG")
-                    || self.functions.contains_key(b"TRAPDEBUG".as_slice()))
+                    || self.functions.has_traps()
+                        && self.functions.contains_key(b"TRAPDEBUG".as_slice()))
             {
                 self.line = self.source_line(item.source).unwrap_or(self.line);
                 let errexit = self.options.remove_id(opt!("errexit"));
@@ -1790,17 +1809,40 @@ impl<'a> Shell<'a> {
                         .map_err(|e| Fault::error(e.message))?,
                     ),
                 };
+                let mut shared: Option<Arc<functions::Function>> = None;
+                let mut saved = Some(saved);
                 for key in keys {
                     let mut attrs = self.functions.get(&key).map_or(trace, |f| f.trace);
                     attrs.local |= trace.local;
-                    self.define_function(
-                        key,
-                        functions::Function {
-                            kind: functions::FunctionKind::Defined(saved.clone()),
+                    let func = if attrs.local == trace.local && attrs.nested == trace.nested {
+                        if let Some(existing) = &shared {
+                            existing.clone()
+                        } else {
+                            let f = Arc::new(functions::Function {
+                                kind: functions::FunctionKind::Defined(
+                                    saved.take().unwrap_or_else(|| unreachable!()),
+                                ),
+                                sticky: self.sticky.clone(),
+                                trace: attrs,
+                            });
+                            shared = Some(f.clone());
+                            f
+                        }
+                    } else {
+                        let def = match &shared {
+                            Some(f) => match &f.kind {
+                                functions::FunctionKind::Defined(d) => d.clone(),
+                                _ => unreachable!(),
+                            },
+                            None => saved.as_ref().unwrap().clone(),
+                        };
+                        Arc::new(functions::Function {
+                            kind: functions::FunctionKind::Defined(def),
                             sticky: self.sticky.clone(),
                             trace: attrs,
-                        },
-                    )?;
+                        })
+                    };
+                    self.define_function(key, func)?;
                 }
                 Ok(0)
             }
@@ -1851,7 +1893,7 @@ impl<'a> Shell<'a> {
                 {
                     jump = None;
                 }
-                self.restore(HashMap::from([("TRY_BLOCK_ERROR".into(), saved_error)]));
+                self.restore_one("TRY_BLOCK_ERROR", saved_error);
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }
@@ -1984,7 +2026,7 @@ impl<'a> Shell<'a> {
     }
     fn push_frame(&mut self, name: &[u8], source: SourceLocation) {
         let caller = self.file_location(self.line);
-        let caller_function = (self.name.to_owned(), self.line);
+        let caller_function = (self.name.into(), self.line);
         self.callstack.push(CallFrame {
             caller_function,
             name: name.into(),
@@ -2001,9 +2043,25 @@ impl<'a> Shell<'a> {
         trace: functions::Trace,
         work: impl FnOnce(&mut Self) -> Result<i32>,
     ) -> Result<i32> {
-        let limit = self
-            .get("FUNCNEST")
-            .and_then(|v| std::str::from_utf8(&v.scalar()).ok()?.parse::<usize>().ok());
+        let limit = if let Some(p) = self.variables.get("FUNCNEST") {
+            if p.unset {
+                None
+            } else if p.reference_depth.is_none()
+                && p.case.is_none()
+                && p.justification.is_none()
+                && matches!(p.number, params::Numeric::None)
+                && let Data::Scalar(bytes) = &p.data
+            {
+                std::str::from_utf8(bytes).ok().and_then(|s| s.parse().ok())
+            } else {
+                self.get("FUNCNEST")
+                    .and_then(|v| std::str::from_utf8(&v.scalar()).ok()?.parse().ok())
+            }
+        } else {
+            self.environment
+                .get("FUNCNEST")
+                .and_then(|v| v.to_str()?.parse().ok())
+        };
         if self.calls >= limit.unwrap_or(500).min(500) {
             if self.math_calls != 0 {
                 self.last_math = arithmetic::Number::Int(0);
@@ -2011,8 +2069,8 @@ impl<'a> Shell<'a> {
                 .eval_context
                 .iter()
                 .rev()
-                .find(|context| matches!(context.as_str(), "file" | "trap" | "eval"))
-                .is_some_and(|context| context != "eval")
+                .find(|context| matches!(context.as_ref(), "file" | "trap" | "eval"))
+                .is_some_and(|context| context.as_ref() != "eval")
             {
                 // A sourced file or trap consumes its own execution error.
                 self.jump = Some(Jump::Funcnest);
@@ -2023,11 +2081,12 @@ impl<'a> Shell<'a> {
         }
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, args.to_vec());
-        let zero = self.argzero.clone();
-        if self.options.contains_id(opt!("functionargzero")) {
-            self.argzero = name.unwrap_or(b"(anon)").into();
-        }
-        self.scopes.push(Default::default());
+        let zero = if self.options.contains_id(opt!("functionargzero")) {
+            std::mem::replace(&mut self.argzero, name.unwrap_or(b"(anon)").into())
+        } else {
+            self.argzero.clone()
+        };
+        self.scopes.push(empty_scope());
         let opts = self.options;
         let parent_trace = self.local_trace;
         self.local_trace = trace.local || (name.is_none() && parent_trace);
@@ -2036,19 +2095,26 @@ impl<'a> Shell<'a> {
         } else if parent_trace {
             self.options.remove_id(opt!("xtrace"));
         }
-        let emulation = self.emulation.clone();
+        let emulation = self.emulation;
         self.push_frame(name.unwrap_or(b"(anon)"), location);
-        let optind = self.snapshot("OPTIND");
+        let optind = (self.variables.contains_key("OPTIND")
+            || self.environment.get("OPTIND").is_some())
+        .then(|| self.snapshot("OPTIND"));
         let optchar = self.optchar;
         if !self.options.contains_id(opt!("posixbuiltins")) {
             self.optchar = 0;
-            self.variables.remove("OPTIND");
+            if optind.is_some() {
+                self.variables.remove("OPTIND");
+            }
         }
         let saved_traps = self.traps.clone();
-        let saved_funcs = self
-            .trap_functions()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Vec<_>>();
+        let saved_funcs: Vec<_> = if self.functions.has_traps() {
+            self.trap_functions()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let exit = self.traps.remove("EXIT");
         let exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
         self.eval_context.push("shfunc".into());
@@ -2063,18 +2129,20 @@ impl<'a> Shell<'a> {
         let local_exit = self.traps.remove("EXIT");
         let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
         if self.options.contains_id(opt!("localtraps")) {
-            let traps_changed = self.traps != saved_traps;
+            let traps_changed = !self.traps.same(&saved_traps);
             self.traps = saved_traps;
-            let local: Vec<_> = self
-                .trap_functions()
-                .map(|(name, _)| name.clone())
-                .collect();
-            let function_traps = !local.is_empty() || !saved_funcs.is_empty();
-            for name in local {
-                self.functions.remove(&name);
-            }
-            if !saved_funcs.is_empty() {
-                self.functions.extend(saved_funcs);
+            let function_traps = self.functions.has_traps() || !saved_funcs.is_empty();
+            if function_traps {
+                let local: Vec<_> = self
+                    .trap_functions()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in local {
+                    self.functions.remove(&name);
+                }
+                if !saved_funcs.is_empty() {
+                    self.functions.extend(saved_funcs);
+                }
             }
             if self.host.is_some()
                 && (traps_changed
@@ -2099,7 +2167,16 @@ impl<'a> Shell<'a> {
             }
         }
         if !self.options.contains_id(opt!("posixbuiltins")) {
-            self.restore(HashMap::from([("OPTIND".into(), optind)]));
+            if let Some(optind) = optind {
+                self.restore_one("OPTIND", optind);
+            } else {
+                if self.variables.contains_key("OPTIND") {
+                    self.variables.remove("OPTIND");
+                }
+                if self.environment.get("OPTIND").is_some() {
+                    self.environment.remove("OPTIND");
+                }
+            }
             self.optchar = optchar;
         }
         self.callstack.pop();
@@ -2117,8 +2194,10 @@ impl<'a> Shell<'a> {
         } else {
             self.options.remove_id(opt!("xtrace"));
         }
-        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
-        self.restore(scope);
+        let scope = self.scopes.pop().unwrap();
+        if !scope.is_empty() {
+            self.restore(Arc::unwrap_or_clone(scope.0));
+        }
         self.positional = argv;
         self.argzero = zero;
         self.calls -= 1;
@@ -2132,17 +2211,23 @@ impl<'a> Shell<'a> {
         {
             let outer = self.traps.remove("EXIT");
             let outer_func = self.functions.remove(b"TRAPEXIT".as_slice());
-            self.traps.extend(local_exit.map(|v| ("EXIT".into(), v)));
-            self.functions
-                .extend(local_exit_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
+            if let Some(v) = local_exit {
+                self.traps.insert("EXIT".into(), v);
+            }
+            if let Some(v) = local_exit_func {
+                self.functions.insert(b"TRAPEXIT".to_vec(), v);
+            }
             self.last = code;
             self.dispatch_trap("EXIT", fds);
             status = Ok(self.last);
             self.traps.remove("EXIT");
             self.functions.remove(b"TRAPEXIT".as_slice());
-            self.traps.extend(outer.map(|v| ("EXIT".into(), v)));
-            self.functions
-                .extend(outer_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
+            if let Some(v) = outer {
+                self.traps.insert("EXIT".into(), v);
+            }
+            if let Some(v) = outer_func {
+                self.functions.insert(b"TRAPEXIT".to_vec(), v);
+            }
         }
         self.defer_exit = outer_defer_exit;
         match self.jump {

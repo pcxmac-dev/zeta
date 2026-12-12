@@ -544,11 +544,11 @@ impl Shell<'_> {
         };
         let active = self.snapshot(&name);
         let saved = self.scopes[i][&name].clone();
-        self.restore(HashMap::from([(name.clone(), saved)]));
+        self.restore_one(&name, saved);
         let result = operation(self, &name);
         let updated = self.snapshot(&name);
         self.scopes[i].insert(name.clone(), updated);
-        self.restore(HashMap::from([(name, active)]));
+        self.restore_one(&name, active);
         result
     }
 
@@ -711,33 +711,39 @@ impl Shell<'_> {
             },
         }
     }
+    pub fn restore_one(&mut self, name: &str, entry: Saved) {
+        self.restore_entry(std::borrow::Cow::Borrowed(name), entry);
+    }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
         for (name, entry) in saved {
-            let mut name = name;
-            if let Some(storage) = path_scalar(&name) {
-                name = storage.into();
+            self.restore_entry(std::borrow::Cow::Owned(name), entry);
+        }
+    }
+    fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
+        let storage = match path_scalar(&name) {
+            Some(storage) => std::borrow::Cow::Borrowed(storage),
+            None => name,
+        };
+        match entry.special {
+            Some(Special::Seconds(start, offset)) => {
+                self.seconds = start;
+                self.seconds_offset = offset;
             }
-            match entry.special {
-                Some(Special::Seconds(start, offset)) => {
-                    self.seconds = start;
-                    self.seconds_offset = offset;
-                }
-                Some(Special::Random(seed)) => self.random = seed,
-                Some(Special::OldPwd(path)) => self.old_cwd = path,
-                Some(Special::Argv(args)) => self.positional = args,
-                None => {}
-            }
-            if let Some(v) = entry.environment {
-                self.environment.set(&name, &v);
-            } else {
-                self.environment.remove(&name);
-            }
-            if let Some(v) = entry.parameter {
-                self.update_prompt_peers(&name, &v);
-                self.variables.insert(name, v);
-            } else {
-                self.variables.remove(&name);
-            }
+            Some(Special::Random(seed)) => self.random = seed,
+            Some(Special::OldPwd(path)) => self.old_cwd = path,
+            Some(Special::Argv(args)) => self.positional = args,
+            None => {}
+        }
+        if let Some(v) = entry.environment {
+            self.environment.set(&storage, &v);
+        } else if self.environment.get(&storage).is_some() {
+            self.environment.remove(&storage);
+        }
+        if let Some(v) = entry.parameter {
+            self.update_prompt_peers(&storage, &v);
+            self.variables.insert(storage.into_owned(), v);
+        } else if self.variables.contains_key(&storage) {
+            self.variables.remove(&storage);
         }
     }
 
@@ -1077,7 +1083,7 @@ impl Shell<'_> {
         let saved = self.snapshot(name);
         self.store_param(name, p, fds)?;
         if let Err(e) = self.with_reference(name, |_, _| Ok(())) {
-            self.restore(HashMap::from([(name.into(), saved)]));
+            self.restore_one(name, saved);
             return Err(e);
         }
         Ok(())

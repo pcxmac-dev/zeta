@@ -30,7 +30,7 @@ struct WorkerState {
     options: builtins::ShellOptions,
     automatic_fpath: Arc<HashSet<PathBuf>>,
     history: history::History,
-    eval_context: Vec<String>,
+    eval_context: Vec<std::borrow::Cow<'static, str>>,
     invocation_name: Vec<u8>,
     argzero: Vec<u8>,
     positional: Vec<Vec<u8>>,
@@ -857,13 +857,28 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.subshell_level = level;
     shell.eval_context = String::from_utf8_lossy(contexts)
         .split(':')
-        .map(str::to_owned)
+        .map(eval_context_entry)
         .collect();
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
     Ok(run(&script, &source, "zsh", &mut shell.state, fds).last)
 }
+fn eval_context_entry(name: &str) -> std::borrow::Cow<'static, str> {
+    match name {
+        "toplevel" => "toplevel".into(),
+        "cmdarg" => "cmdarg".into(),
+        "shfunc" => "shfunc".into(),
+        "eval" => "eval".into(),
+        "file" => "file".into(),
+        "trap" => "trap".into(),
+        "globqual" => "globqual".into(),
+        "equalsubst" => "equalsubst".into(),
+        "cmdsubst" => "cmdsubst".into(),
+        other => other.to_owned().into(),
+    }
+}
+
 fn read_number(bytes: &mut &[u8]) -> io::Result<u32> {
     let mut n = [0; 4];
     bytes.read_exact(&mut n)?;
@@ -1064,8 +1079,8 @@ impl Shell<'_> {
         }
     }
     fn ignore_substitution_signals(&mut self) -> Result<()> {
-        for sig in ["INT", "QUIT"] {
-            self.functions.remove(format!("TRAP{sig}").as_bytes());
+        for (sig, trap_fn) in [("INT", b"TRAPINT".as_slice()), ("QUIT", b"TRAPQUIT")] {
+            self.functions.remove(trap_fn);
             self.traps.insert(sig.into(), Vec::new());
             self.sync_trap(sig)?;
         }
@@ -1134,7 +1149,7 @@ impl Shell<'_> {
                     child.environment.substitution_dispositions = substitution_dispositions(self);
                     child
                         .traps
-                        .retain(|name, body| substitution_trap(name, body, posix));
+                        .retain_by(|name, body| substitution_trap(name, body, posix));
                     child.functions.remove(b"TRAPEXIT".as_slice());
                     if let Some(host) = &child.host {
                         // Restore the parent's original dispositions in the child.
