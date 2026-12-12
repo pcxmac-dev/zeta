@@ -251,7 +251,313 @@ pub(crate) fn calendar_field(tm: &libc::tm, conversion: char) -> Option<String> 
     (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
+fn empty_descriptors() -> Arc<Vec<(i32, Option<Arc<File>>)>> {
+    static EMPTY: std::sync::OnceLock<Arc<Vec<(i32, Option<Arc<File>>)>>> =
+        std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+/// Copy-on-write descriptor table sorted by descriptor number.
+/// Cloning shares the table until a redirection or close mutates it.
+#[derive(Clone)]
+pub(crate) struct Descriptors(Arc<Vec<(i32, Option<Arc<File>>)>>);
+
+impl Default for Descriptors {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct DescriptorsIter<'a>(std::slice::Iter<'a, (i32, Option<Arc<File>>)>);
+
+impl<'a> Iterator for DescriptorsIter<'a> {
+    type Item = (&'a i32, &'a Option<Arc<File>>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(fd, file)| (fd, file))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for DescriptorsIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|(fd, file)| (fd, file))
+    }
+}
+
+impl ExactSizeIterator for DescriptorsIter<'_> {}
+
+impl Descriptors {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(empty_descriptors())
+    }
+
+    #[inline]
+    fn position(&self, fd: i32) -> Result<usize, usize> {
+        if let Ok(index) = usize::try_from(fd)
+            && let Some(&(key, _)) = self.0.get(index)
+            && key == fd
+        {
+            return Ok(index);
+        }
+        self.0.binary_search_by_key(&fd, |&(key, _)| key)
+    }
+
+    #[inline]
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, fd: &i32) -> Option<&Option<Arc<File>>> {
+        self.position(*fd).ok().map(|index| &self.0[index].1)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, fd: &i32) -> bool {
+        self.position(*fd).is_ok()
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> DescriptorsIter<'_> {
+        DescriptorsIter(self.0.iter())
+    }
+
+    #[cfg(any(unix, test))]
+    #[inline]
+    pub(crate) fn keys(&self) -> impl DoubleEndedIterator<Item = &i32> + ExactSizeIterator + '_ {
+        self.0.iter().map(|(fd, _)| fd)
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn range(&self, bounds: impl std::ops::RangeBounds<i32>) -> DescriptorsIter<'_> {
+        use std::ops::Bound;
+        let start = match bounds.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&k) => self.0.partition_point(|&(fd, _)| fd < k),
+            Bound::Excluded(&k) => self.0.partition_point(|&(fd, _)| fd <= k),
+        };
+        let end = match bounds.end_bound() {
+            Bound::Unbounded => self.0.len(),
+            Bound::Included(&k) => self.0.partition_point(|&(fd, _)| fd <= k),
+            Bound::Excluded(&k) => self.0.partition_point(|&(fd, _)| fd < k),
+        };
+        DescriptorsIter(if start <= end {
+            self.0[start..end].iter()
+        } else {
+            [].iter()
+        })
+    }
+
+    pub(crate) fn insert(&mut self, fd: i32, file: Option<Arc<File>>) -> Option<Option<Arc<File>>> {
+        match self.position(fd) {
+            Ok(index) => {
+                let same = match (&self.0[index].1, &file) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if same {
+                    return Some(file);
+                }
+                let entries = Arc::make_mut(&mut self.0);
+                Some(std::mem::replace(&mut entries[index].1, file))
+            }
+            Err(index) => {
+                Arc::make_mut(&mut self.0).insert(index, (fd, file));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn insert_if_vacant(&mut self, fd: i32, file: Option<Arc<File>>) {
+        if let Err(index) = self.position(fd) {
+            Arc::make_mut(&mut self.0).insert(index, (fd, file));
+        }
+    }
+
+    pub(crate) fn remove(&mut self, fd: &i32) -> Option<Option<Arc<File>>> {
+        let index = self.position(*fd).ok()?;
+        if self.0.len() == 1 {
+            let removed = self.0[index].1.clone();
+            self.0 = empty_descriptors();
+            return Some(removed);
+        }
+        Some(Arc::make_mut(&mut self.0).remove(index).1)
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if !self.0.is_empty() {
+            self.0 = empty_descriptors();
+        }
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&i32, &Option<Arc<File>>) -> bool) {
+        if self.0.is_empty() {
+            return;
+        }
+        if let Some(entries) = Arc::get_mut(&mut self.0) {
+            entries.retain(|(fd, file)| keep(fd, file));
+            if entries.is_empty() {
+                self.0 = empty_descriptors();
+            }
+            return;
+        }
+        let Some(first_drop) = self.0.iter().position(|(fd, file)| !keep(fd, file)) else {
+            return;
+        };
+        let mut entries = Vec::new();
+        if first_drop > 0 {
+            entries.reserve(self.0.len() - 1);
+            entries.extend_from_slice(&self.0[..first_drop]);
+        }
+        for (fd, file) in &self.0[first_drop + 1..] {
+            if keep(fd, file) {
+                entries.push((*fd, file.clone()));
+            }
+        }
+        self.0 = if entries.is_empty() {
+            empty_descriptors()
+        } else {
+            Arc::new(entries)
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl std::ops::Index<&i32> for Descriptors {
+    type Output = Option<Arc<File>>;
+
+    #[inline]
+    fn index(&self, fd: &i32) -> &Self::Output {
+        self.get(fd).expect("no entry found for key")
+    }
+}
+
+impl<'a> IntoIterator for &'a Descriptors {
+    type Item = (&'a i32, &'a Option<Arc<File>>);
+    type IntoIter = DescriptorsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl FromIterator<(i32, Option<Arc<File>>)> for Descriptors {
+    fn from_iter<I: IntoIterator<Item = (i32, Option<Arc<File>>)>>(iter: I) -> Self {
+        let mut entries: Vec<(i32, Option<Arc<File>>)> = iter.into_iter().collect();
+        if entries.is_empty() {
+            return Self::new();
+        }
+        entries.sort_by_key(|&(fd, _)| fd);
+        if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            let mut deduped: Vec<(i32, Option<Arc<File>>)> = Vec::with_capacity(entries.len());
+            for (fd, file) in entries {
+                if let Some(last) = deduped.last_mut()
+                    && last.0 == fd
+                {
+                    last.1 = file;
+                } else {
+                    deduped.push((fd, file));
+                }
+            }
+            entries = deduped;
+        }
+        Self(Arc::new(entries))
+    }
+}
+
+impl<const N: usize> From<[(i32, Option<Arc<File>>); N]> for Descriptors {
+    fn from(entries: [(i32, Option<Arc<File>>); N]) -> Self {
+        entries.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn descriptors_clone_shares_storage_until_mutated_and_releases_pipe_on_clear_or_close() {
+    use std::io::Read;
+
+    let (mut reader, writer) = pipe().unwrap();
+    let mut parent = Descriptors::from([(0, None), (1, Some(Arc::new(writer))), (2, None)]);
+    let mut child = parent.clone();
+    assert!(parent.ptr_eq(&child));
+
+    // No-op mutations keep the table shared without allocating.
+    child.insert(0, None);
+    child.insert(1, child[&1].clone());
+    child.insert_if_vacant(2, None);
+    assert!(child.remove(&9).is_none());
+    child.retain(|&fd, _| fd <= 2);
+    assert!(parent.ptr_eq(&child));
+
+    // Clearing releases the shared table to the static empty instance without cloning.
+    child.clear();
+    assert!(child.is_empty());
+    assert!(!parent.ptr_eq(&child));
+    assert!(child.ptr_eq(&Descriptors::new()));
+    assert!(!ready(&reader, std::time::Duration::ZERO).unwrap());
+
+    // Closing the last writer entry delivers immediate EOF.
+    parent.insert(1, None);
+    assert!(ready(&reader, std::time::Duration::ZERO).unwrap());
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+
+    // Detaching via retain or insert isolates changes and releases dropped writers on EOF.
+    let (mut reader2, writer2) = pipe().unwrap();
+    let a = Descriptors::from([(0, None), (1, Some(Arc::new(writer2))), (10, None)]);
+    let mut b = a.clone();
+    assert!(a.ptr_eq(&b));
+    b.retain(|&fd, _| fd <= 2);
+    assert!(!a.ptr_eq(&b));
+    assert!(!b.contains_key(&10));
+    assert!(a.contains_key(&10));
+    let c = b.clone();
+    assert!(b.ptr_eq(&c));
+    b.insert(1, None);
+    assert!(!b.ptr_eq(&c));
+    assert!(b[&1].is_none());
+    assert!(c[&1].is_some());
+    drop(a);
+    drop(c);
+    assert!(ready(&reader2, std::time::Duration::ZERO).unwrap());
+    assert_eq!(reader2.read(&mut [0]).unwrap(), 0);
+
+    // Duplicate keys in FromIterator keep the last value in ascending key order.
+    let f1 = Arc::new(tempfile::tempfile().unwrap());
+    let f2 = Arc::new(tempfile::tempfile().unwrap());
+    let collected: Descriptors = [(5, Some(f1)), (1, None), (5, Some(f2.clone()))]
+        .into_iter()
+        .collect();
+    assert_eq!(collected.len(), 2);
+    assert_eq!(collected.keys().copied().collect::<Vec<_>>(), [1, 5]);
+    assert_eq!(
+        collected.range(3..).map(|(&fd, _)| fd).collect::<Vec<_>>(),
+        [5]
+    );
+    assert!(Arc::ptr_eq(collected[&5].as_ref().unwrap(), &f2));
+}
 
 #[derive(Default)]
 pub(crate) struct FileOpen {

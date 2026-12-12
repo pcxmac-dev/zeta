@@ -139,7 +139,7 @@ pub(super) fn inherited() -> io::Result<Descriptors> {
         table.insert(fd, Some(Arc::new(copy.into())));
     }
     for fd in 0..3 {
-        table.entry(fd).or_insert(None);
+        table.insert_if_vacant(fd, None);
     }
     Ok(table)
 }

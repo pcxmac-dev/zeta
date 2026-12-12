@@ -1407,13 +1407,15 @@ impl Shell<'_> {
                 return Ok(Data::default());
             }
         };
-        let mut redirected = fds.clone();
-        let output = if capture {
+        let redirected;
+        let (eval_fds, output) = if capture {
             let file = Arc::new(tempfile::tempfile()?);
-            redirected.insert(1, Some(file.clone()));
-            Some(file)
+            let mut next = fds.clone();
+            next.insert(1, Some(file.clone()));
+            redirected = next;
+            (&redirected, Some(file))
         } else {
-            None
+            (fds, None)
         };
         let mut scope = HashMap::new();
         if parameter.is_none() {
@@ -1435,8 +1437,7 @@ impl Shell<'_> {
         self.scopes.push(Shared::new(scope));
         self.eval_context.push("cmdsubst".into());
         let outer_line = self.line;
-        let status =
-            self.evaluate_script(&script, &source, self.name, &redirected, Some(1), options);
+        let status = self.evaluate_script(&script, &source, self.name, eval_fds, Some(1), options);
         self.line = outer_line;
         self.eval_context.pop();
         let reply = if !capture && parameter.is_none() {

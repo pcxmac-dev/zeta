@@ -4356,3 +4356,93 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
     expect("zmodload -s no/such/mod", 1, "");
     expect("zmodload -F zsh/datetime b:unknown", 2, "");
 }
+
+#[test]
+fn descriptors_stay_shared_across_unredirected_commands_and_detach_on_redirect() {
+    let dir = tempdir().unwrap();
+    let fds: Descriptors = (0..3)
+        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    session.shell.host = Some(Default::default());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let expected = fds.clone();
+    let record = seen.clone();
+    session.shell.environment.worker_probe = Some(Arc::new(move |_, _, call_fds, _, _| {
+        record.lock().unwrap().push(call_fds.ptr_eq(&expected));
+        Err(io::Error::other("probed"))
+    }));
+
+    // Unredirected function call, subshell, and simple command keep sharing one table;
+    // a redirection detaches only that command's table and leaves the caller's intact.
+    session
+        .shell
+        .evaluate(
+            b"f() { (probe_cmd); }; f; probe_cmd >out; probe_cmd",
+            "test",
+            &fds,
+        )
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![true, false, true]);
+    assert!(session.fds.ptr_eq(&fds));
+
+    // Permanent redirections materialize on change, keep no-op updates shared, and
+    // subshell teardown clears inherited permanent_fds and math_fds without mutating parent.
+    session
+        .shell
+        .evaluate(b"exec 3>exec_out", "test", &fds)
+        .unwrap();
+    session.shell.update_descriptors(0, &mut session.fds);
+    assert!(!session.fds.ptr_eq(&fds));
+    assert!(session.fds.get(&3).is_some_and(Option::is_some));
+    let after_exec = session.fds.clone();
+    session.shell.update_descriptors(0, &mut session.fds);
+    assert!(session.fds.ptr_eq(&after_exec));
+
+    session.shell.math_fds = session.fds.clone();
+    let mut child = session.shell.subshell(false);
+    assert!(child.math_fds.is_empty());
+    assert!(child.math_fds.ptr_eq(&Descriptors::new()));
+    child.close_redirections().unwrap();
+    assert!(child.permanent_fds.is_empty());
+    assert!(session.shell.permanent_fds.contains_key(&3));
+}
+
+#[test]
+fn cow_descriptors_deliver_pipe_eof_with_math_functions_multios_and_host_traps() {
+    // Pipeline EOF with an active math function (which populates math_fds) and nested subshells.
+    expect(
+        r#"m() { (( 7 )); }; functions -M m 0 0
+        { print one; (print two); } | { read a; read b; read c; eof=$?; print "$a:$b:$eof:$((m()))"; }"#,
+        0,
+        "one:two:1:7\n",
+    );
+
+    // Persistent multio relays opened inside a function flush and deliver EOF once closed.
+    expect(
+        r#"f() { exec 3>a 3>b; print from-fn >&3; exec 3>&-; }
+        f
+        <a; <b"#,
+        0,
+        "from-fn\nfrom-fn\n",
+    );
+
+    // Host trap_fds lazy path never blocks broken-pipe EOF on redirected or plain pipelines.
+    let dir = tempdir().unwrap();
+    let fds: Descriptors = (0..3)
+        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    session.shell.host = Some(Default::default());
+    let payload = "x".repeat(128 * 1024);
+    for cmd in [
+        format!("{{ echo '{payload}'; exit 19; }} | true"),
+        format!("{{ echo '{payload}'; exit 19; }} | true >out"),
+    ] {
+        session
+            .shell
+            .evaluate(cmd.as_bytes(), "test", &fds)
+            .unwrap();
+        assert_eq!(session.shell.pipeline, vec![141, 0], "{cmd}");
+    }
+}

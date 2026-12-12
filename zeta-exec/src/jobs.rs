@@ -100,7 +100,7 @@ impl WorkerLaunch {
             }])?;
             if matches!(self.mode, ASYNC_SUBSTITUTION | MONITORED_SUBSTITUTION) {
                 for fd in 0..3 {
-                    child_fds.entry(fd).or_insert(None);
+                    child_fds.insert_if_vacant(fd, None);
                 }
                 let open: Vec<_> = child_fds
                     .iter()

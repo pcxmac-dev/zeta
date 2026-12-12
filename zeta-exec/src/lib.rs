@@ -848,6 +848,7 @@ impl<'a> Shell<'a> {
         key_span!("copy", b"subshell");
         let mut child = self.clone();
         child.widget_refresh = None;
+        child.math_fds.clear();
         #[cfg(windows)]
         {
             child.standby.clear();
@@ -1029,16 +1030,20 @@ impl<'a> Shell<'a> {
                     return Err(Fault::error("invalid function definition"));
                 };
                 nested.source = definition;
-                let mut io = Redirections::new(fds.clone(), Connected::new());
-                let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
-                    let owner = nested.owns_process;
-                    nested.owns_process &= !io.has_relays();
-                    let code = nested.list(body, &io.fds);
-                    nested.owns_process = owner;
-                    code
-                });
-                io.finish()?;
-                result
+                if cmd.redirections.is_empty() {
+                    Ok(nested.list(body, fds))
+                } else {
+                    let mut io = Redirections::new(fds.clone(), Connected::new());
+                    let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
+                        let owner = nested.owns_process;
+                        nested.owns_process &= !io.has_relays();
+                        let code = nested.list(body, &io.fds);
+                        nested.owns_process = owner;
+                        code
+                    });
+                    io.finish()?;
+                    result
+                }
             } else {
                 Ok(nested.list(&script.list, fds))
             }
@@ -1165,7 +1170,9 @@ impl<'a> Shell<'a> {
         true
     }
     fn close_redirections(&mut self) -> io::Result<()> {
-        self.permanent_fds.clear();
+        if !self.permanent_fds.is_empty() {
+            self.permanent_fds = Shared::default();
+        }
         self.persistent_relays.reap_closed()
     }
     fn update_descriptors(&mut self, revision: u64, effective: &mut Descriptors) {
@@ -1179,11 +1186,11 @@ impl<'a> Shell<'a> {
         }
     }
     fn list_items(&mut self, list: &'a List<'a>, inherited: &Descriptors) -> i32 {
-        let mut effective = inherited.clone();
-        let mut revision = self.fd_revision;
         if list.is_empty() {
             return 0;
         }
+        let mut owned: Option<Descriptors> = None;
+        let mut revision = self.fd_revision;
         // Keep the quoting mode fixed within each input event, including
         // multiline compound commands and commands separated by semicolons.
         let top_level = std::ptr::eq(list, &self.script.list);
@@ -1201,8 +1208,9 @@ impl<'a> Shell<'a> {
             }
             if !self.options.contains_id(opt!("exec")) {
                 let checked = noexec::check_item(item, |name| self.get(name).is_none());
+                let effective = owned.as_ref().unwrap_or(inherited);
                 self.last = checked.map_or_else(
-                    |msg| self.report(Fault::error(msg), &effective, Some(item.source)),
+                    |msg| self.report(Fault::error(msg), effective, Some(item.source)),
                     |()| 0,
                 );
                 if self.last != 0 {
@@ -1228,7 +1236,7 @@ impl<'a> Shell<'a> {
                         ..Default::default()
                     },
                 );
-                self.dispatch_trap("DEBUG", &effective);
+                self.dispatch_trap("DEBUG", owned.as_ref().unwrap_or(inherited));
                 if let Some(previous) = previous {
                     self.variables.insert("ZSH_DEBUG_CMD".into(), previous);
                 } else {
@@ -1246,9 +1254,10 @@ impl<'a> Shell<'a> {
                 }
             }
             if item.end != Terminator::Sync {
-                self.last = match self.background(item, &effective) {
+                let effective = owned.as_ref().unwrap_or(inherited);
+                self.last = match self.background(item, effective) {
                     Ok(()) => 0,
-                    Err(e) => self.report(e, &effective, None),
+                    Err(e) => self.report(e, effective, None),
                 };
                 self.pipeline = vec![self.last];
                 continue;
@@ -1266,11 +1275,12 @@ impl<'a> Shell<'a> {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
                     }
                     self.error_handled = false;
-                    let checked_in_body = self.eval_pipeline(pipe, &effective);
+                    let effective = owned.as_ref().unwrap_or(inherited);
+                    let checked_in_body = self.eval_pipeline(pipe, effective);
                     if !before {
-                        self.dispatch_trap("DEBUG", &effective);
+                        self.dispatch_trap("DEBUG", effective);
                     }
-                    self.pending_signals(&effective);
+                    self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
@@ -1283,7 +1293,7 @@ impl<'a> Shell<'a> {
                                 && self.options.contains_id(opt!("errexit")))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
-                        let trapped = allow_exit && self.dispatch_trap("ZERR", &effective);
+                        let trapped = allow_exit && self.dispatch_trap("ZERR", effective);
                         // Let the caller check source's status 126 unless ZERR
                         // already handled the failing function call.
                         self.error_handled = !funcnest || trapped;
@@ -1312,7 +1322,8 @@ impl<'a> Shell<'a> {
                     }
                     self.suppress_error = suppress;
                     if revision != self.fd_revision {
-                        self.update_descriptors(revision, &mut effective);
+                        let effective = owned.get_or_insert_with(|| inherited.clone());
+                        self.update_descriptors(revision, effective);
                         revision = self.fd_revision;
                     }
                 }
@@ -1449,8 +1460,10 @@ impl<'a> Shell<'a> {
         // Resolve arguments before opening files. An unsupported expansion
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
-        let trap_fds = self.host.as_ref().map(|_| fds.clone());
-        let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
+        let defining = matches!(&cmd.form, Form::Function { names, .. } if !names.is_empty());
+        let trap_fds =
+            (self.host.is_some() && ((!defining && !cmd.redirections.is_empty()) || pipe_err))
+                .then(|| fds.clone());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
             Form::Simple(parts) => parts
@@ -1615,6 +1628,11 @@ impl<'a> Shell<'a> {
         let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
+        let trap_fds = if matches!(stage, Stage::Running(_)) && self.host.is_some() {
+            Some(trap_fds.unwrap_or_else(|| std::mem::take(&mut io.fds)))
+        } else {
+            None
+        };
         io.fds.clear();
         let status = match stage {
             Stage::Running(child) => {
