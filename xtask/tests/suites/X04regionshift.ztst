@@ -1,0 +1,74 @@
+# Read the editor's parameters inside a widget, after delivering real keys.
+%prep
+  zmodload zsh/zpty || return 1
+  wait_for_widget() {
+    local i
+    for (( i=0; i<200; i++ )); do
+      [[ -f $1 ]] && return 0
+      zpty -t regions || break
+      sleep 0.025
+    done
+    print -ru2 -- "editor did not create $1"
+    return 1
+  }
+  region_case() {
+    local -x ZDOTDIR=$PWD LC_ALL=C.UTF-8 TERM=xterm
+    local buffer declaration
+    print -r -- "$1" > setup
+    rm -f ready captured
+    zpty regions "${(q)ZTST_zsh} -i" || return 1
+    {
+      wait_for_widget ready || return 1
+      zpty -n -w regions "$2"$'\x1d\r' || return 1
+      wait_for_widget captured || return 1
+      {
+        IFS= read -r buffer && IFS= read -r declaration || return 1
+      } < snapshot
+      print -r -- "$buffer"
+      # Only the array assignment is relevant to the edit.
+      print -r -- "${declaration#*region_highlight=}"
+    } always {
+      zpty -d regions
+    }
+  }
+  print -r -- 'bindkey -e
+    bindkey "^D" delete-char
+    bindkey "^U" backward-kill-line
+    zle-line-init() {
+      . ./setup
+      : > ready
+    }
+    zle -N zle-line-init
+    capture-regions() {
+      { print -r -- "$BUFFER"; typeset -p region_highlight; } > snapshot
+      : > captured
+      BUFFER=exit
+    }
+    zle -N capture-regions
+    bindkey "^]" capture-regions' > .zshrc
+
+%test
+  region_case 'BUFFER=hel; CURSOR=2; region_highlight=("0 2 fg=red" "P2 3 bold memo=token")' l
+0:self-insert before an identical letter moves both inclusive boundaries and keeps P and memo
+>hell
+>( '0 3 fg=red' 'P3 4 bold memo=token' )
+
+  region_case 'BUFFER=abcde; CURSOR=2; region_highlight=("1 4 bold" "3 5 fg=blue")' $'\x04'
+0:delete-char clamps the removed endpoint and moves each later endpoint
+>abde
+>( '1 3 bold' '2 4 fg=blue' )
+
+  region_case 'BUFFER=abcde; CURSOR=3; region_highlight=("1 3 bold" "P2 5 fg=red memo=tail")' $'\x15'
+0:backward-kill-line collapses a deleted region and shortens an overlapping region
+>de
+>( '0 0 bold' 'P0 2 fg=red memo=tail' )
+
+  region_case 'BUFFER=abcde; CURSOR=2; region_highlight=("1 4 fg=blue"); LBUFFER=longer' ''
+0:assigning LBUFFER preserves the region offsets
+>longercde
+>( '1 4 fg=blue' )
+
+  region_case 'BUFFER="é界é"; CURSOR=4; region_highlight=("P0 4 fg=red memo=word")' x
+0:precomposed, wide and combining characters each count as one character
+>é界éx
+>( 'P0 5 fg=red memo=word' )
