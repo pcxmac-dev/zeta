@@ -199,7 +199,12 @@ impl Editor {
                     .chars()
                     .collect();
                 let start = span.start;
-                self.line.splice(span, &quoted);
+                if w == "quote-line" {
+                    // quoteline replaces the whole line in place.
+                    self.line.splice(span, &quoted);
+                } else {
+                    self.splice(span, &quoted);
+                }
                 self.line.cursor = start + quoted.len();
             }
             "copy-prev-word" | "copy-prev-shell-word" | "transpose-words" => {
@@ -227,9 +232,9 @@ impl Editor {
             }
             "pound-insert" | "vi-pound-insert" => {
                 if self.line.text.first() == Some(&'#') {
-                    self.line.splice(0..1, &[]);
+                    self.splice(0..1, &[]);
                 } else {
-                    self.line.splice(0..0, &['#']);
+                    self.splice(0..0, &['#']);
                 }
                 if w.starts_with("vi-") {
                     self.result = Outcome::Accept;
@@ -276,7 +281,7 @@ impl Editor {
                         let event = change.event;
                         return self.visit(h, event);
                     }
-                    if !change.apply(&mut self.line, redo) {
+                    if !change.apply(&mut self.line, &mut self.regions, redo) {
                         return false;
                     }
                     let change = stack.pop().unwrap();
@@ -430,7 +435,7 @@ impl Editor {
                 }
                 let index = (last.index + 1) % self.memory.ring.len();
                 let (text, whole) = self.memory.ring[index].clone();
-                self.line.splice(last.span, &[]);
+                self.splice(last.span, &[]);
                 self.line.cursor = last.cursor.min(self.line.text.len());
                 self.paste_item(text, whole, last.after, last.vi, index);
             }
@@ -580,7 +585,7 @@ impl Editor {
             "vi-open-line-above" | "vi-open-line-below" => {
                 self.begin_insert();
                 let at = if w.ends_with("above") { bol } else { eol };
-                self.line.splice(at..at, &['\n']);
+                self.splice(at..at, &['\n']);
                 self.line.cursor = at + usize::from(w.ends_with("below"));
             }
             "vi-join" => {
@@ -590,7 +595,7 @@ impl Editor {
                         break;
                     }
                     let end = self.line.first_nonblank(i + 1);
-                    self.line.splice(i..end, &[' ']);
+                    self.splice(i..end, &[' ']);
                     self.line.cursor = i;
                 }
             }

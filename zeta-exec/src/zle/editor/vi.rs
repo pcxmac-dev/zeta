@@ -23,10 +23,10 @@ impl Editor {
             );
             for i in lines.into_iter().rev() {
                 if op == "vi-indent" && self.line.text.get(i).is_some_and(|c| *c != '\n') {
-                    self.line.splice(i..i, &['\t']);
+                    self.splice(i..i, &['\t']);
                 }
                 if op == "vi-unindent" && self.line.text.get(i) == Some(&'\t') {
-                    self.line.splice(i..i + 1, &[]);
+                    self.splice(i..i + 1, &[]);
                 }
             }
             self.line.cursor = self.line.first_nonblank(start);

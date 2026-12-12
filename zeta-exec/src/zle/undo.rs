@@ -1,6 +1,6 @@
 // Common prefix/suffix edits as in mkundoent, Src/Zle/zle_utils.c.
 // Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
-use super::editor::Line;
+use super::{display::Region, editor::Line};
 
 #[derive(Clone)]
 pub(super) struct Change {
@@ -37,7 +37,7 @@ impl Change {
             after: (new.cursor, new.mark),
         })
     }
-    pub fn apply(&self, line: &mut Line, redo: bool) -> bool {
+    pub fn apply(&self, line: &mut Line, regions: &mut [Region], redo: bool) -> bool {
         let (erase, insert, (cursor, mark)) = if redo {
             (&self.removed, &self.inserted, self.after)
         } else {
@@ -47,7 +47,7 @@ impl Change {
         if line.text.get(span.clone()) != Some(erase) {
             return false;
         }
-        line.text.splice(span, insert.iter().copied());
+        line.splice(span, insert).shift_regions(regions);
         line.cursor = cursor.min(line.text.len());
         line.mark = mark.min(line.text.len());
         true
