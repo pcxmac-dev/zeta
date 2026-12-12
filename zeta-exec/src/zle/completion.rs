@@ -939,7 +939,7 @@ impl Shell<'_> {
         let editor = self.editor.as_mut().unwrap();
         if base == "delete-char-or-list" && editor.line.cursor < editor.line.text.len() {
             let i = editor.line.cursor;
-            editor.line.splice(i..i + 1, &[]);
+            editor.splice(i..i + 1, &[]);
             return Ok(0);
         }
         let mut cycling = base.contains("menu");
@@ -1204,7 +1204,13 @@ impl Shell<'_> {
         let chars: Vec<_> = value.chars().collect();
         let original =
             ((base == "menu-select" || select && cycling) && !unique).then(|| editor.line.clone());
-        editor.line.splice(ctx.range.clone(), &chars);
+        if cycling && !unique || original.is_some() {
+            // Preview a menu candidate on the saved line, just as Menu::advance does.
+            editor.line.splice(ctx.range.clone(), &chars);
+        } else {
+            // do_single and do_ambiguous delete the old word before inserting the match.
+            editor.splice(ctx.range.clone(), &chars);
+        }
         let end = ctx.range.start + chars.len();
         editor.line.cursor = if split { ctx.range.start + cursor } else { end };
         if split {

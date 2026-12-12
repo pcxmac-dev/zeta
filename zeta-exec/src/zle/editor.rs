@@ -1,6 +1,6 @@
 // Editing, word motion, kill buffers and vi operators follow Src/Zle/zle_{misc,move,word,vi,utils}.c.
 // Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
-use super::undo::Change;
+use super::{display::Region, undo::Change};
 use crate::{
     Data, Fault, Parameter, Result,
     history::{Direction, History},
@@ -15,6 +15,29 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
 };
+
+pub(super) struct Edit {
+    at: usize,
+    removed: usize,
+    inserted: usize,
+}
+
+impl Edit {
+    pub(super) fn shift_regions(self, regions: &mut [Region]) {
+        // zle_utils.c: shiftchars closes the gap, then spaceinline opens it.
+        // P coordinates use the same origin while PREDISPLAY has length zero.
+        let at = self.at as isize;
+        for region in regions {
+            for point in [&mut region.start, &mut region.end] {
+                if *point >= at {
+                    *point = (*point - self.removed as isize)
+                        .max(at)
+                        .saturating_add(self.inserted as isize);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Line {
@@ -52,7 +75,7 @@ impl Line {
             .take_while(|c| c.is_whitespace())
             .count()
     }
-    pub(super) fn splice(&mut self, r: Range<usize>, s: &[char]) {
+    pub(super) fn splice(&mut self, r: Range<usize>, s: &[char]) -> Edit {
         let adjust = |p: usize| {
             if p < r.start {
                 p
@@ -64,7 +87,13 @@ impl Line {
         if self.mark > r.start {
             self.mark = adjust(self.mark);
         }
+        let edit = Edit {
+            at: r.start,
+            removed: r.len(),
+            inserted: s.len(),
+        };
         self.text.splice(r, s.iter().copied());
+        edit
     }
 }
 #[derive(Default, Clone)]
@@ -123,7 +152,7 @@ pub(crate) struct Editor {
     pub(super) clear_screen: bool,
     pub(super) message: String,
     pub(super) postdisplay: String,
-    pub(super) regions: Vec<Vec<u8>>,
+    pub(super) regions: Vec<Region>,
     pub(super) menu: Option<super::completion::Menu>,
     pub(super) auto_suffix: Option<(usize, char)>,
     pub(super) matches: Option<super::listing::Matches>,
@@ -327,7 +356,7 @@ impl Editor {
             }
             "region_highlight" => {
                 return Some(Parameter {
-                    data: Data::Array(self.regions.clone()),
+                    data: Data::Array(self.regions.iter().map(Region::parameter).collect()),
                     ..Default::default()
                 });
             }
@@ -374,7 +403,12 @@ impl Editor {
             return Some(Ok(()));
         }
         if name == "region_highlight" {
-            self.regions = value.clone().fields();
+            self.regions = value
+                .clone()
+                .fields()
+                .iter()
+                .map(|raw| Region::parse(raw))
+                .collect();
             return Some(Ok(()));
         }
         if !matches!(
@@ -394,7 +428,9 @@ impl Editor {
                 l.cursor = l.cursor.min(l.text.len());
                 l.mark = l.mark.min(l.text.len());
             }
-            "LBUFFER" => l.splice(0..l.cursor, &s.chars().collect::<Vec<_>>()),
+            "LBUFFER" => {
+                l.splice(0..l.cursor, &s.chars().collect::<Vec<_>>());
+            }
             "RBUFFER" => {
                 let at = l.cursor;
                 l.splice(at..l.text.len(), &s.chars().collect::<Vec<_>>());
@@ -434,12 +470,18 @@ impl Editor {
         l.cursor = (target + col).min(l.eol(target));
         true
     }
+    pub(super) fn splice(&mut self, range: Range<usize>, text: &[char]) {
+        self.line
+            .splice(range, text)
+            .shift_regions(&mut self.regions);
+    }
+
     fn cut(&mut self, r: Range<usize>, kill: bool, whole: bool, copy: bool) {
         if kill {
             self.save_cut(r.clone(), whole, copy);
         }
         if !copy {
-            self.line.splice(r, &[]);
+            self.splice(r, &[]);
         }
     }
     fn save_cut(&mut self, r: Range<usize>, whole: bool, copy: bool) {
@@ -536,7 +578,7 @@ impl Editor {
                 }
             }
             let n = replacement.len();
-            self.line.splice(range, &replacement);
+            self.splice(range, &replacement);
             self.line.cursor = if whole {
                 self.line.first_nonblank(at)
             } else {
@@ -570,7 +612,8 @@ impl Editor {
         } else {
             (l.cursor + usize::from(vi && after && l.cursor < l.eol(l.cursor))).min(l.text.len())
         };
-        l.splice(start..start, &text);
+        l.splice(start..start, &text)
+            .shift_regions(&mut self.regions);
         l.cursor = start + text.len();
         if vi {
             l.cursor = if whole {
@@ -595,6 +638,10 @@ impl Editor {
         } else {
             at
         };
-        self.line.splice(at..end, &chars);
+        let mut edit = self.line.splice(at..end, &chars);
+        // doinsert writes over existing positions and opens only the extra space at the cursor.
+        edit.inserted -= edit.removed;
+        edit.removed = 0;
+        edit.shift_regions(&mut self.regions);
     }
 }
