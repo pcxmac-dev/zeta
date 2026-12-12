@@ -1,7 +1,102 @@
 // Follows zsh Src/subst.c (prefork, paramsubst and command substitution).
 // Paul Falstad's zsh notice applies. See LICENSE.md.
 use super::*;
-use std::io::{Read, Seek};
+use std::{
+    io::Read,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+const CAPTURE_LIMIT: u64 = 64 << 20;
+
+// An exec redirection or a background child may keep a duplicate of stdout.
+// Once evaluation ends, drain pending bytes without waiting for that alias.
+struct Capture {
+    done: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+}
+impl Capture {
+    fn start(fds: &mut Descriptors, limit: u64) -> io::Result<Self> {
+        let (mut input, output) = platform::pipe()?;
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let reader = thread::Builder::new()
+            .name("zeta-capture".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let mut buf = [0; 8192];
+                loop {
+                    let closing = finished.load(Ordering::Acquire);
+                    let wait = if closing {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(10)
+                    };
+                    match platform::ready(&input, wait) {
+                        Ok(false) if closing => break,
+                        Ok(false) => continue,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        result => {
+                            result?;
+                        }
+                    }
+                    let n = match input.read(&mut buf) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        result => result?,
+                    };
+                    if bytes.len() as u64 + n as u64 > limit {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "substitution output too large",
+                        ));
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                Ok(bytes)
+            })?;
+        fds.insert(1, Some(Arc::new(output)));
+        Ok(Self {
+            done,
+            reader: Some(reader),
+        })
+    }
+    fn finish(mut self) -> io::Result<Vec<u8>> {
+        self.done.store(true, Ordering::Release);
+        self.reader
+            .take()
+            .unwrap()
+            .join()
+            .expect("capture reader panicked")
+    }
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn substitution_capture_drains_a_pipe_with_a_live_duplicate_and_rejects_excess() {
+    let mut fds = Descriptors::new();
+    let capture = Capture::start(&mut fds, CAPTURE_LIMIT).unwrap();
+    let payload = vec![b'X'; 128 << 10];
+    platform::file(&fds, 1)
+        .unwrap()
+        .write_all(&payload)
+        .unwrap();
+    assert_eq!(capture.finish().unwrap(), payload);
+    let capture = Capture::start(&mut fds, 4).unwrap();
+    platform::file(&fds, 1)
+        .unwrap()
+        .write_all(b"abcde")
+        .unwrap();
+    assert_eq!(
+        capture.finish().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
 
 #[cfg(unix)]
 impl Runtime {
@@ -248,6 +343,9 @@ pub(super) enum PatternUse {
     Replacement,
 }
 
+const FIELD_BYTES: usize = 16 * 1024 * 1024;
+const FIELD_COUNT: usize = 100_000;
+
 #[derive(Clone, Default)]
 pub(super) struct Field {
     pub(super) bytes: Vec<u8>,
@@ -255,6 +353,14 @@ pub(super) struct Field {
     keep: bool,
 }
 impl Field {
+    fn size(&self) -> usize {
+        self.bytes
+            .len()
+            .saturating_add(size_of_val(self.syntax.as_slice()))
+    }
+    fn total_size(fields: &[Self]) -> usize {
+        fields.iter().map(Self::size).fold(0, usize::saturating_add)
+    }
     pub(super) fn literal(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
@@ -454,7 +560,7 @@ impl Field {
             Ok(())
         }
     }
-    fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>) -> Result<()> {
+    fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>, used: &mut usize) -> Result<()> {
         if self.syntax.is_empty() {
             if self.keep || !self.bytes.is_empty() {
                 out.push(self);
@@ -467,11 +573,25 @@ impl Field {
                 sh.options.contains("braceccl"),
                 sh.options.contains("multibyte"),
             )? {
-                if pending.len() + out.len() + values.len() > 100_000 {
+                if pending.len() + out.len() + values.len() > FIELD_COUNT {
                     return Err(Fault::error("brace expansion too large"));
                 }
                 let before = field.part(0..open);
                 let after = field.part(close + 1..field.bytes.len());
+                // Replace this pending field with the complete batch before
+                // cloning. Finished fields remain charged across alternatives.
+                *used = used
+                    .saturating_sub(field.size())
+                    .saturating_add(Self::total_size(&values))
+                    .saturating_add(
+                        before
+                            .size()
+                            .saturating_add(after.size())
+                            .saturating_mul(values.len()),
+                    );
+                if *used > FIELD_BYTES {
+                    return Err(Fault::error("brace expansion too large"));
+                }
                 for value in values.into_iter().rev() {
                     let mut f = before.clone();
                     f.append(&value);
@@ -495,6 +615,10 @@ impl Field {
                         let name = word::native(&bytes[1..end])?;
                         if let Some(path) = sh.find_command(name, false) {
                             let replacement = word::directory_bytes(&path);
+                            *used = used.saturating_sub(end).saturating_add(replacement.len());
+                            if *used > FIELD_BYTES {
+                                return Err(Fault::error("brace expansion too large"));
+                            }
                             field.syntax.retain(|&i| i >= end);
                             for i in &mut field.syntax {
                                 *i = *i - end + replacement.len();
@@ -527,6 +651,10 @@ impl Field {
                         )));
                     };
                     let home = home.scalar();
+                    *used = used.saturating_sub(end).saturating_add(home.len());
+                    if *used > FIELD_BYTES {
+                        return Err(Fault::error("brace expansion too large"));
+                    }
                     field.syntax.retain(|&i| i >= end);
                     for i in &mut field.syntax {
                         *i = *i - end + home.len();
@@ -539,6 +667,49 @@ impl Field {
         Ok(())
     }
 }
+#[cfg(test)]
+#[test]
+fn brace_products_count_repeated_bytes_and_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    for prefix in ["x".repeat(16384), ".".repeat(4096)] {
+        let raw = format!("{prefix}{{1..1024}}");
+        assert!(matches!(sh.fields(&raw, &fds, Mode::Argument),
+            Err(e) if e.message == "brace expansion too large"));
+    }
+    assert_eq!(
+        sh.expand_words(&["a{1..2}{x,y}"], &fds).unwrap(),
+        [b"a1x", b"a1y", b"a2x", b"a2y"]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn array_products_count_repeated_bytes_and_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.assign("aa", Data::Array(vec![vec![b'x'; 16384]; 2]), false, &fds)
+        .unwrap();
+    sh.assign("bb", Data::Array(vec![b"y".to_vec(); 512]), false, &fds)
+        .unwrap();
+    assert!(matches!(sh.fields("${^aa}${^bb}", &fds, Mode::Argument),
+        Err(e) if e.message == "array expansion too large"));
+    sh.assign("aa", Data::Array(vec![vec![b'*'; 4096]; 2]), false, &fds)
+        .unwrap();
+    assert!(matches!(sh.fields("${^~aa}${^bb}", &fds, Mode::Argument),
+        Err(e) if e.message == "array expansion too large"));
+    sh.evaluate(b"aa=(a b); bb=(one two)", "test", &fds)
+        .unwrap();
+    assert_eq!(
+        sh.expand_words(&["${^aa}${^bb}"], &fds).unwrap(),
+        [b"aone", b"atwo", b"bone", b"btwo"]
+    );
+}
+
 fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>>> {
     let (Ok(lo), Ok(hi), Ok(stride)) = (
         start.parse::<i64>(),
@@ -555,7 +726,7 @@ fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>
         .find(|s| s.trim_start_matches('-').starts_with('0'))
         .map_or(0, |s| s.len());
     let steps = lo.abs_diff(hi) / stride.unsigned_abs();
-    if steps >= 100_000 || (steps as usize + 1).saturating_mul(width) > 16 * 1024 * 1024 {
+    if steps >= FIELD_COUNT as u64 || (steps as usize + 1).saturating_mul(width) > FIELD_BYTES {
         return Err(Fault::error("brace expansion too large"));
     }
     let delta = i128::from(stride).abs() * if lo > hi { -1 } else { 1 };
@@ -809,9 +980,8 @@ impl Shell<'_> {
     }
 
     fn capture(&mut self, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
-        let file = Arc::new(tempfile::tempfile()?);
         let mut cloned = fds.clone();
-        cloned.insert(1, Some(file.clone()));
+        let output = Capture::start(&mut cloned, CAPTURE_LIMIT)?;
         let mut child = self.subshell(false);
         child.eval_context.push("cmdsubst".into());
         let input_only = if code.trim_ascii_start().starts_with(b"<") {
@@ -837,10 +1007,9 @@ impl Shell<'_> {
         child.close_redirections()?;
         let status = child.last;
         self.substitution_status = Some(status);
-        let mut f = &*file;
-        f.rewind()?;
-        let mut bytes = vec![];
-        f.read_to_end(&mut bytes)?;
+        drop(child);
+        drop(cloned);
+        let mut bytes = output.finish()?;
         while bytes.last() == Some(&b'\n') {
             bytes.pop();
         }
@@ -872,8 +1041,9 @@ impl Shell<'_> {
             return Ok(fields);
         }
         let mut out = vec![];
+        let mut used = Field::total_size(&fields);
         for field in fields {
-            field.expand(self, &mut out)?;
+            field.expand(self, &mut out, &mut used)?;
         }
         Ok(out)
     }
@@ -1227,13 +1397,36 @@ impl Shell<'_> {
                 };
                 let (mut tails, attached) = self.word_fields(tail, fds, mode, depth + 1)?;
                 let rest = tails.split_off(attached);
-                if values
-                    .len()
-                    .saturating_mul(tails.len())
+                let count = values.len().saturating_mul(tails.len());
+                if count
                     .saturating_add(rest.len())
-                    > 100_000
+                    .saturating_add(fields.len())
+                    > FIELD_COUNT
                 {
                     return Err(Fault::error("array expansion too large"));
+                }
+                // Each prefix and value occurs once per attached tail. An
+                // active glob byte also allocates an offset in Field::syntax.
+                let mut size = Field::total_size(&fields)
+                    .saturating_add(Field::total_size(&rest))
+                    .saturating_add(prefix.size().saturating_mul(count))
+                    .saturating_add(Field::total_size(&tails).saturating_mul(values.len()));
+                for value in &values {
+                    let offsets = if glob_subst {
+                        value.iter().filter(|b| pattern::META.contains(b)).count()
+                    } else {
+                        0
+                    };
+                    let item = value
+                        .len()
+                        .saturating_add(offsets.saturating_mul(size_of::<usize>()));
+                    size = size.saturating_add(item.saturating_mul(tails.len()));
+                }
+                if size > FIELD_BYTES {
+                    return Err(Fault::error("array expansion too large"));
+                }
+                if tails.is_empty() {
+                    values.clear();
                 }
                 for value in values {
                     let mut item = prefix.clone();
@@ -1404,9 +1597,7 @@ impl Shell<'_> {
         };
         let mut redirected = fds.clone();
         let output = if capture {
-            let file = Arc::new(tempfile::tempfile()?);
-            redirected.insert(1, Some(file.clone()));
-            Some(file)
+            Some(Capture::start(&mut redirected, CAPTURE_LIMIT)?)
         } else {
             None
         };
@@ -1457,10 +1648,8 @@ impl Shell<'_> {
             return self.parameter(name, quoted, mode, fds, &mut None);
         }
         let bytes = if let Some(out) = output {
-            let mut file = &*out;
-            file.rewind()?;
-            let mut bytes = vec![];
-            file.read_to_end(&mut bytes)?;
+            drop(redirected);
+            let mut bytes = out.finish()?;
             if trim_all {
                 while bytes.last() == Some(&b'\n') {
                     bytes.pop();

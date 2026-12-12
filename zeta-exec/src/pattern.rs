@@ -423,6 +423,49 @@ fn unique(states: &mut Vec<State>) {
     let mut seen = HashSet::new();
     states.retain(|s| seen.insert(s.key()));
 }
+
+struct MatchBudget(usize);
+impl MatchBudget {
+    fn new(captures: usize) -> Self {
+        let state_bytes = size_of::<State>() + captures * size_of::<Option<Range<usize>>>();
+        Self(1_000_000.min(64 * 1024 * 1024 / state_bytes))
+    }
+    fn charge(&mut self, count: usize) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(count)
+            .ok_or_else(|| Fault::error("pattern match too large"))?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[test]
+fn approximate_transitions_emit_each_state_once() {
+    let atom = Node::Atom(
+        Atom::Literal('a'),
+        Flags {
+            approximate: 64,
+            ..Default::default()
+        },
+    );
+    let initial = State {
+        pos: 0,
+        protect_dot: false,
+        edits: 0,
+        pending: false,
+        groups: vec![],
+    };
+    let states = atom
+        .advance(&['a'; 64], initial.clone(), &mut MatchBudget(512))
+        .unwrap();
+    let keys: HashSet<_> = states.iter().map(State::key).collect();
+    assert_eq!(states.len(), keys.len());
+    assert!(keys.contains(&(64, 63, false)));
+    assert!(keys.contains(&(1, 1, true)));
+    let result = atom.advance(&['a'; 64], initial, &mut MatchBudget(32));
+    assert!(matches!(result, Err(e) if e.message == "pattern match too large"));
+}
+
 #[cfg(test)]
 #[test]
 fn compdump_indexes_distinct_literal_branches() {
@@ -461,9 +504,10 @@ impl Node {
             Self::Alternatives(branches)
         }
     }
-    fn advance(&self, input: &[char], s: State) -> Vec<State> {
+    fn advance(&self, input: &[char], s: State, work: &mut MatchBudget) -> Result<Vec<State>> {
+        work.charge(1)?;
         let initial_dot = s.protect_dot && s.pos == 0;
-        match self {
+        Ok(match self {
             Self::Star | Self::Not(_) if initial_dot => vec![],
             Self::DecimalRange(low, high) => {
                 let mut value = 0u64;
@@ -476,6 +520,7 @@ impl Node {
                             break;
                         }
                         if value >= *low {
+                            work.charge(1)?;
                             out.push(s.at(s.pos + offset + 1));
                         }
                     }
@@ -488,14 +533,14 @@ impl Node {
                 let pos = s.pos;
                 let accepts = |i| input.get(i).is_some_and(|&c| atom.accepts(c, *flags));
                 if s.pending {
-                    return if matches!(atom, Atom::Literal(_)) && accepts(pos - 1) {
+                    return Ok(if matches!(atom, Atom::Literal(_)) && accepts(pos - 1) {
                         vec![State {
                             pending: false,
                             ..s.at(pos + 1)
                         }]
                     } else {
                         vec![]
-                    };
+                    });
                 }
                 let mut out = vec![];
                 if accepts(pos) {
@@ -505,14 +550,22 @@ impl Node {
                 if budget > 0 && !initial_dot {
                     // Skip extra input before this atom, then try the remaining
                     // literal edits. Character classes only accept members.
-                    for skipped in 0..=budget.min(input.len() - pos) {
+                    let last = budget.min(input.len() - pos);
+                    work.charge(last + 1)?;
+                    let mut emitted_tails = false;
+                    for skipped in 0..=last {
                         let at = pos + skipped;
                         let state = State {
                             edits: s.edits + skipped,
                             ..s.at(at)
                         };
-                        if accepts(at) {
+                        // End position and edit count depend only on skipped
+                        // + extra. The first accepting position covers the
+                        // entire suffix reachable from all later accepts.
+                        if !emitted_tails && accepts(at) {
+                            emitted_tails = true;
                             let tail = (budget - skipped).min(input.len() - at - 1);
+                            work.charge(tail + 1)?;
                             for extra in usize::from(skipped == 0)..=tail {
                                 out.push(State {
                                     edits: state.edits + extra,
@@ -521,6 +574,7 @@ impl Node {
                             }
                         }
                         if skipped < budget && matches!(atom, Atom::Literal(_)) {
+                            work.charge(3)?;
                             let edit = State {
                                 edits: state.edits + 1,
                                 ..state
@@ -544,7 +598,10 @@ impl Node {
                 .then_some(s)
                 .into_iter()
                 .collect(),
-            Self::Star => (s.pos..=input.len()).rev().map(|pos| s.at(pos)).collect(),
+            Self::Star => {
+                work.charge(input.len() - s.pos + 1)?;
+                (s.pos..=input.len()).rev().map(|pos| s.at(pos)).collect()
+            }
             Self::Sequence(seq) => {
                 let mut states = vec![s];
                 for item in seq {
@@ -558,17 +615,13 @@ impl Node {
                                 continue;
                             }
                             let limit = limits.entry(s.edits).or_insert(input.len() + 1);
+                            work.charge(limit.saturating_sub(s.pos))?;
                             next.extend((s.pos..*limit).rev().map(|pos| s.at(pos)));
                             *limit = (*limit).min(s.pos);
                         }
                         states = next;
                     } else {
-                        let mut seen = HashSet::new();
-                        states = states
-                            .into_iter()
-                            .flat_map(|s| item.advance(input, s))
-                            .filter(|s| seen.insert(s.key()))
-                            .collect();
+                        states = item.advance_all(input, states, work)?;
                     }
                     if states.is_empty() {
                         break;
@@ -581,6 +634,7 @@ impl Node {
                 if s.pending {
                     // The first literal completes a transposition begun by the
                     // previous atom. Empty branches leave it pending.
+                    work.charge(words.len())?;
                     for (word, &order) in words {
                         if let Some((first, tail)) = word.split_first() {
                             if input.get(s.pos - 1) == Some(first)
@@ -599,6 +653,7 @@ impl Node {
                         }
                     }
                 } else {
+                    work.charge((*longest).min(input.len() - s.pos) + 1)?;
                     for len in 0..=(*longest).min(input.len() - s.pos) {
                         if let Some(order) = words.get(&input[s.pos..s.pos + len]) {
                             ends.push((*order, s.at(s.pos + len)));
@@ -608,13 +663,22 @@ impl Node {
                 ends.sort_unstable_by_key(|&(order, _)| order);
                 ends.into_iter().map(|(_, state)| state).collect()
             }
-            Self::Alternatives(branches) => branches
-                .iter()
-                .flat_map(|b| b.advance(input, s.clone()))
-                .collect(),
+            Self::Alternatives(branches) => {
+                let mut out = vec![];
+                let mut seen = HashSet::new();
+                for branch in branches {
+                    out.extend(
+                        branch
+                            .advance(input, s.clone(), work)?
+                            .into_iter()
+                            .filter(|s| seen.insert(s.key())),
+                    );
+                }
+                out
+            }
             Self::Group(inner, group) => {
                 let start = s.pos;
-                let mut states = inner.advance(input, s);
+                let mut states = inner.advance(input, s, work)?;
                 if let Some(group) = group {
                     for end in &mut states {
                         end.groups[*group] = Some(start..end.pos);
@@ -624,7 +688,7 @@ impl Node {
             }
             Self::Repeat(inner, required) => {
                 let mut out = if *required {
-                    inner.advance(input, s)
+                    inner.advance(input, s, work)?
                 } else {
                     vec![s]
                 };
@@ -632,7 +696,7 @@ impl Node {
                 let mut seen: HashSet<_> = out.iter().map(State::key).collect();
                 let mut i = 0;
                 while i < out.len() {
-                    for next in inner.advance(input, out[i].clone()) {
+                    for next in inner.advance(input, out[i].clone(), work)? {
                         if seen.insert(next.key()) {
                             out.push(next);
                         }
@@ -649,6 +713,7 @@ impl Node {
                 let mut count = 0;
                 loop {
                     if count >= *min {
+                        work.charge(frontier.len())?;
                         out.extend(
                             frontier
                                 .iter()
@@ -659,11 +724,7 @@ impl Node {
                     if Some(count) == *max || frontier.is_empty() {
                         break;
                     }
-                    let mut next: Vec<_> = frontier
-                        .iter()
-                        .flat_map(|s| inner.advance(input, s.clone()))
-                        .collect();
-                    unique(&mut next);
+                    let next = inner.advance_all(input, frontier.iter().cloned(), work)?;
                     // A nullable pattern can repeat without consuming input.
                     // Once its endpoints stabilize, larger counts add no matches.
                     if next
@@ -683,29 +744,51 @@ impl Node {
                 out
             }
             Self::Exclude(base, except) => {
-                let ends: HashSet<_> = except
-                    .iter()
-                    .flat_map(|n| n.advance(input, s.clone()))
-                    .map(|s| s.pos)
-                    .collect();
-                base.advance(input, s)
+                let mut ends = HashSet::new();
+                for n in except {
+                    ends.extend(
+                        n.advance(input, s.clone(), work)?
+                            .into_iter()
+                            .map(|s| s.pos),
+                    );
+                }
+                base.advance(input, s, work)?
                     .into_iter()
                     .filter(|s| !ends.contains(&s.pos))
                     .collect()
             }
             Self::Not(inner) => {
                 let ends: HashSet<_> = inner
-                    .advance(input, s.clone())
+                    .advance(input, s.clone(), work)?
                     .into_iter()
                     .map(|s| s.pos)
                     .collect();
+                work.charge(input.len() - s.pos + 1)?;
                 (s.pos..=input.len())
                     .rev()
                     .filter(|p| !ends.contains(p))
                     .map(|p| s.at(p))
                     .collect()
             }
+        })
+    }
+
+    fn advance_all(
+        &self,
+        input: &[char],
+        states: impl IntoIterator<Item = State>,
+        work: &mut MatchBudget,
+    ) -> Result<Vec<State>> {
+        let mut seen = HashSet::new();
+        let mut next = vec![];
+        for state in states {
+            next.extend(
+                self.advance(input, state, work)?
+                    .into_iter()
+                    .filter(|s| seen.insert(s.key())),
+            );
         }
+        Ok(next)
     }
 }
 
@@ -827,7 +910,7 @@ impl Pattern {
         end: End,
         edits: usize,
         protect_dot: bool,
-    ) -> Option<State> {
+    ) -> Result<Option<State>> {
         let initial = State {
             pos: start,
             protect_dot,
@@ -835,8 +918,9 @@ impl Pattern {
             pending: false,
             groups: vec![None; self.captures],
         };
-        self.root
-            .advance(input, initial)
+        Ok(self
+            .root
+            .advance(input, initial, &mut MatchBudget::new(self.captures))?
             .into_iter()
             .filter(|s| !s.pending && (!matches!(end, End::Full) || s.pos == input.len()))
             .min_by_key(|s| {
@@ -848,17 +932,24 @@ impl Pattern {
                         End::Longest => input.len() - s.pos,
                     },
                 )
-            })
+            }))
     }
-    pub fn filename_match(&self, input: &[u8], edits: usize, protect_dot: bool) -> Option<usize> {
-        self.matched(&chars(input), 0, End::Full, edits, protect_dot)
-            .map(|s| s.edits)
+    pub fn filename_match(
+        &self,
+        input: &[u8],
+        edits: usize,
+        protect_dot: bool,
+    ) -> Result<Option<usize>> {
+        Ok(self
+            .matched(&chars(input), 0, End::Full, edits, protect_dot)?
+            .map(|s| s.edits))
     }
     pub fn matches(&self, input: &[u8]) -> bool {
-        self.filename_match(input, 0, false).is_some()
+        matches!(self.filename_match(input, 0, false), Ok(Some(_)))
     }
     pub fn prefix_end(&self, input: &[char], start: usize) -> Option<usize> {
         self.matched(input, start, End::Longest, 0, false)
+            .ok()?
             .map(|state| state.pos)
     }
 }
@@ -911,7 +1002,7 @@ impl Shell<'_> {
         end: End,
         fds: &Descriptors,
     ) -> Result<Option<usize>> {
-        let Some(state) = pat.matched(&input.chars, start, end, 0, false) else {
+        let Some(state) = pat.matched(&input.chars, start, end, 0, false)? else {
             return Ok(None);
         };
         if pat.flags.whole_match {

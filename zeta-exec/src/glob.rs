@@ -15,6 +15,104 @@ use std::{
 pub(super) struct Group {
     matched: bool,
     missed: bool,
+    budget: ScanBudget,
+}
+
+struct ScanBudget {
+    visits: usize,
+    pending: usize,
+    retained: usize,
+    results: usize,
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self {
+            visits: 1_000_000,
+            pending: 64 * 1024 * 1024,
+            retained: 64 * 1024 * 1024,
+            results: 100_000,
+        }
+    }
+}
+
+fn charge(remaining: &mut usize, amount: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(amount)
+        .ok_or_else(|| Fault::error("glob expansion too large"))?;
+    Ok(())
+}
+
+impl ScanBudget {
+    fn enqueue(&mut self, todo: &mut Vec<Cursor>, cursor: Cursor) -> Result<()> {
+        charge(&mut self.visits, 1)?;
+        charge(&mut self.pending, cursor.size())?;
+        todo.push(cursor);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recursive_globs_limit_work_before_result_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("b.txt"), b"").unwrap();
+    fs::write(sub.join("a.txt"), b"").unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let mut out = vec![];
+    let pattern = b"**/*.txt([1])";
+    for budget in [
+        ScanBudget {
+            visits: 1,
+            ..Default::default()
+        },
+        ScanBudget {
+            pending: 1,
+            ..Default::default()
+        },
+        ScanBudget {
+            retained: 1,
+            ..Default::default()
+        },
+        ScanBudget {
+            results: 1,
+            ..Default::default()
+        },
+    ] {
+        let mut group = Group {
+            budget,
+            ..Default::default()
+        };
+        let error = session
+            .shell
+            .generate(
+                pattern.to_vec(),
+                pattern.to_vec(),
+                &mut group,
+                &mut out,
+                &fds,
+            )
+            .unwrap_err();
+        assert_eq!(error.message, "glob expansion too large");
+        assert!(out.is_empty());
+    }
+    let mut group = Group::default();
+    group.budget.results = 2;
+    let pattern = b"**/*.txt";
+    session
+        .shell
+        .generate(
+            pattern.to_vec(),
+            pattern.to_vec(),
+            &mut group,
+            &mut out,
+            &fds,
+        )
+        .unwrap();
+    assert_eq!(out, [b"sub/a.txt", b"sub/b.txt"]);
 }
 impl Group {
     pub fn finish(self) -> Result<()> {
@@ -502,6 +600,14 @@ struct Cursor {
     edited: usize,
 }
 impl Cursor {
+    fn size(&self) -> usize {
+        size_of::<Self>()
+            + self.path.capacity()
+            + self.name.capacity()
+            + self.ancestors.capacity() * size_of::<PathBuf>()
+            + self.ancestors.iter().map(PathBuf::capacity).sum::<usize>()
+    }
+
     fn child(&self, name: &[u8]) -> Result<Self> {
         let mut child = self.clone();
         child.path.push(word::native(name)?);
@@ -567,7 +673,7 @@ impl Shell<'_> {
                 ..Qualifiers::default()
             }
         };
-        let mut matches = match self.scan(source, &q, ext, fds) {
+        let mut matches = match self.scan(source, &q, ext, fds, &mut group.budget) {
             Ok(matches) => matches,
             Err(ScanError::Pattern(_)) if !self.options.contains("badpattern") => {
                 out.push(bytes);
@@ -617,6 +723,17 @@ impl Shell<'_> {
             } else {
                 0..matches.len()
             };
+            // Qualifier words are multiplied by the selected range. Check the
+            // entire batch before appending even its first argument.
+            let extra = q.before.iter().chain(&q.after).map(Vec::len).sum::<usize>();
+            charge(
+                &mut group.budget.results,
+                (q.before.len() + q.after.len()).saturating_mul(range.len()),
+            )?;
+            charge(
+                &mut group.budget.retained,
+                extra.saturating_mul(range.len()),
+            )?;
             for (name, _) in matches.drain(range) {
                 out.extend(q.before.iter().cloned());
                 out.push(name);
@@ -673,6 +790,7 @@ impl Shell<'_> {
         q: &Qualifiers,
         ext: bool,
         fds: &Descriptors,
+        budget: &mut ScanBudget,
     ) -> std::result::Result<Vec<GlobMatch>, ScanError> {
         let sections = exclusions(source, ext);
         let mut source = sections[0];
@@ -726,18 +844,23 @@ impl Shell<'_> {
             .map(|s| Pattern::compile_in(s, ext, flags.exclusion(), Some(self)))
             .collect::<Result<Vec<_>>>()
             .map_err(ScanError::Pattern)?;
-        let mut todo = vec![Cursor {
-            path,
-            name: prefix,
-            segment: 0,
-            ancestors: vec![],
-            #[cfg(windows)]
-            metadata: None,
-            edited: 0,
-        }];
+        let mut todo = vec![];
+        budget.enqueue(
+            &mut todo,
+            Cursor {
+                path,
+                name: prefix,
+                segment: 0,
+                ancestors: vec![],
+                #[cfg(windows)]
+                metadata: None,
+                edited: 0,
+            },
+        )?;
         let mut matches = vec![];
         let mut names = HashSet::new();
-        while let Some(mut here) = todo.pop() {
+        'scan: while let Some(mut here) = todo.pop() {
+            budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
                 #[cfg(windows)]
                 let metadata = here
@@ -758,7 +881,7 @@ impl Shell<'_> {
                     }
                     here.name.push(b'/');
                 }
-                if except.iter().zip(&sections[1..]).any(|(p, pat)| {
+                for (p, pat) in except.iter().zip(&sections[1..]) {
                     let candidate = if cfg!(windows)
                         && pat.starts_with(b"/")
                         && here.name.get(1) == Some(&b':')
@@ -767,11 +890,15 @@ impl Shell<'_> {
                     } else {
                         &here.name
                     };
-                    p.matches(candidate)
-                }) || !names.insert(here.name.clone())
-                {
+                    if p.filename_match(candidate, 0, false)?.is_some() {
+                        continue 'scan;
+                    }
+                }
+                if names.contains(&here.name) {
                     continue;
                 }
+                charge(&mut budget.retained, here.name.len() + size_of::<Vec<u8>>())?;
+                names.insert(here.name.clone());
                 let groups = if q.alternatives.is_empty() {
                     std::slice::from_ref(q)
                 } else {
@@ -787,8 +914,14 @@ impl Shell<'_> {
                             continue;
                         }
                         for value in values {
+                            charge(&mut budget.results, 1)?;
+                            let name = modify(value, &q.modifiers, self, fds)?;
+                            charge(
+                                &mut budget.retained,
+                                name.capacity() + size_of::<GlobMatch>(),
+                            )?;
                             matches.push((
-                                modify(value, &q.modifiers, self, fds)?,
+                                name,
                                 if q.by_time {
                                     meta.modified().ok()
                                 } else {
@@ -805,7 +938,7 @@ impl Shell<'_> {
                 let mut child = here.child(name)?;
                 child.segment += 1;
                 child.ancestors.clear();
-                todo.push(child);
+                budget.enqueue(&mut todo, child)?;
                 continue;
             }
             let recursive = matches!(segment, Segment::Recursive(_));
@@ -822,12 +955,14 @@ impl Shell<'_> {
                 let mut next = here.clone();
                 next.segment += 1;
                 next.ancestors.clear();
-                todo.push(next);
+                budget.enqueue(&mut todo, next)?;
             }
             let Ok(entries) = fs::read_dir(&here.path) else {
                 continue;
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                charge(&mut budget.visits, 1)?;
+                let Ok(entry) = entry else { continue };
                 let name = entry.file_name();
                 let dot = !q.dots && name.as_encoded_bytes().starts_with(b".");
                 if !q.dots && hidden(&entry) && (recursive || !dot) {
@@ -846,7 +981,8 @@ impl Shell<'_> {
                         }
                     }
                     Segment::Wild(pat) => {
-                        let Some(cost) = pat.filename_match(name.as_encoded_bytes(), edited, dot)
+                        let Some(cost) =
+                            pat.filename_match(name.as_encoded_bytes(), edited, dot)?
                         else {
                             continue;
                         };
@@ -863,7 +999,7 @@ impl Shell<'_> {
                         child.metadata = entry.metadata().ok();
                     }
                 }
-                todo.push(child);
+                budget.enqueue(&mut todo, child)?;
             }
         }
         Ok(matches)
