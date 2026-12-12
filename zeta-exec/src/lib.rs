@@ -1079,6 +1079,12 @@ impl<'a> Shell<'a> {
     }
 
     fn list(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
+        self.list_in_place(list, &mut fds.clone())
+    }
+
+    // A compound command owns one table across its conditions, bodies and
+    // subsequent iterations. Each pipeline still gets its own redirections.
+    fn list_in_place(&mut self, list: &'a List<'a>, fds: &mut Descriptors) -> i32 {
         self.depth += 1;
         // The parser accepts deeply nested ASTs. Grow the evaluation stack in
         // segments on demand; ordinary lists stay on the caller's thread.
@@ -1158,8 +1164,7 @@ impl<'a> Shell<'a> {
             self.last = self.report(error.into(), effective, None);
         }
     }
-    fn list_items(&mut self, list: &'a List<'a>, inherited: &Descriptors) -> i32 {
-        let mut effective = inherited.clone();
+    fn list_items(&mut self, list: &'a List<'a>, effective: &mut Descriptors) -> i32 {
         let mut revision = self.fd_revision;
         if list.is_empty() {
             return 0;
@@ -1182,7 +1187,7 @@ impl<'a> Shell<'a> {
             if !self.options.contains("exec") {
                 let checked = noexec::check_item(item, |name| self.get(name).is_none());
                 self.last = checked.map_or_else(
-                    |msg| self.report(Fault::error(msg), &effective, Some(item.source)),
+                    |msg| self.report(Fault::error(msg), effective, Some(item.source)),
                     |()| 0,
                 );
                 if self.last != 0 {
@@ -1206,7 +1211,7 @@ impl<'a> Shell<'a> {
                         ..Default::default()
                     },
                 );
-                self.dispatch_trap("DEBUG", &effective);
+                self.dispatch_trap("DEBUG", effective);
                 if let Some(previous) = previous {
                     self.variables.insert("ZSH_DEBUG_CMD".into(), previous);
                 } else {
@@ -1224,9 +1229,9 @@ impl<'a> Shell<'a> {
                 }
             }
             if item.end != Terminator::Sync {
-                self.last = match self.background(item, &effective) {
+                self.last = match self.background(item, effective) {
                     Ok(()) => 0,
-                    Err(e) => self.report(e, &effective, None),
+                    Err(e) => self.report(e, effective, None),
                 };
                 self.pipeline = vec![self.last];
                 continue;
@@ -1244,11 +1249,11 @@ impl<'a> Shell<'a> {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
                     }
                     self.error_handled = false;
-                    let checked_in_body = self.eval_pipeline(pipe, &effective);
+                    let checked_in_body = self.eval_pipeline(pipe, effective);
                     if !before {
-                        self.dispatch_trap("DEBUG", &effective);
+                        self.dispatch_trap("DEBUG", effective);
                     }
-                    self.pending_signals(&effective);
+                    self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
@@ -1260,7 +1265,7 @@ impl<'a> Shell<'a> {
                             || self.jump == Some(Jump::Return) && self.options.contains("errexit"))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
-                        let trapped = allow_exit && self.dispatch_trap("ZERR", &effective);
+                        let trapped = allow_exit && self.dispatch_trap("ZERR", effective);
                         // Let the caller check source's status 126 unless ZERR
                         // already handled the failing function call.
                         self.error_handled = !funcnest || trapped;
@@ -1288,7 +1293,7 @@ impl<'a> Shell<'a> {
                     }
                     self.suppress_error = suppress;
                     if revision != self.fd_revision {
-                        self.update_descriptors(revision, &mut effective);
+                        self.update_descriptors(revision, effective);
                         revision = self.fd_revision;
                     }
                 }
@@ -1556,7 +1561,7 @@ impl<'a> Shell<'a> {
                             | Form::Repeat { .. }
                     ));
                     self.loops += is_loop;
-                    let result = self.form(cmd, &io.fds);
+                    let result = self.form(cmd, &mut io.fds);
                     self.loops -= is_loop;
                     result.map(Stage::Finished)
                 }
@@ -1616,9 +1621,9 @@ impl<'a> Shell<'a> {
         }
     }
 
-    fn form(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> Result<i32> {
+    fn form(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> Result<i32> {
         match &cmd.form {
-            Form::Group(body) => Ok(self.list(body, fds)),
+            Form::Group(body) => Ok(self.list_in_place(body, fds)),
             Form::Subshell(body) => {
                 let mut child = self.subshell(false);
                 child.list(body, fds);
@@ -1643,13 +1648,15 @@ impl<'a> Shell<'a> {
                     }
                     if code == 0 {
                         self.prompt_context.push("then");
-                        let status = self.list(body, fds);
+                        let status = self.list_in_place(body, fds);
                         self.prompt_context.pop();
                         return Ok(status);
                     }
                 }
                 self.prompt_context.push("else");
-                let status = otherwise.as_ref().map_or(0, |body| self.list(body, fds));
+                let status = otherwise
+                    .as_ref()
+                    .map_or(0, |body| self.list_in_place(body, fds));
                 self.prompt_context.pop();
                 Ok(status)
             }
@@ -1670,7 +1677,7 @@ impl<'a> Shell<'a> {
                     if (code == 0) == *until {
                         break;
                     }
-                    result = self.list(body, fds);
+                    result = self.list_in_place(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -1683,7 +1690,7 @@ impl<'a> Shell<'a> {
             } => {
                 let words = if let Some(words) = words {
                     self.substitution_status = None;
-                    let values = self.expand_words(words, fds)?;
+                    let values = self.loop_header(fds, |sh, fds| sh.expand_words(words, fds))?;
                     if let Some(status) = self.substitution_status.take() {
                         self.last = status;
                     }
@@ -1697,7 +1704,7 @@ impl<'a> Shell<'a> {
                         let value = values.get(i).cloned().unwrap_or_default();
                         self.assign(name, Data::Scalar(value), false, fds)?;
                     }
-                    code = self.list(body, fds);
+                    code = self.list_in_place(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -1708,14 +1715,14 @@ impl<'a> Shell<'a> {
                 header: Iteration::Arithmetic([init, test, step]),
                 body,
             } => {
-                self.math_word(init, fds)?;
+                self.loop_math(init, fds)?;
                 let mut status = 0;
-                while test.trim().is_empty() || self.math_word(test, fds)?.truth() {
-                    status = self.list(body, fds);
+                while test.trim().is_empty() || self.loop_math(test, fds)?.truth() {
+                    status = self.list_in_place(body, fds);
                     if self.leave_loop() {
                         break;
                     }
-                    self.math_word(step, fds)?;
+                    self.loop_math(step, fds)?;
                 }
                 Ok(status)
             }
@@ -1732,7 +1739,7 @@ impl<'a> Shell<'a> {
                         matches = self.match_word_pattern(pattern, &subject, fds)?;
                     }
                     if matches {
-                        result = self.list(&arm.body, fds);
+                        result = self.list_in_place(&arm.body, fds);
                         if self.jump.is_some() || arm.action == CaseAction::Stop {
                             break;
                         }
@@ -1805,10 +1812,10 @@ impl<'a> Shell<'a> {
                 .map(|v| i32::from(!v.truth()))
                 .map_err(|e| Fault { code: 2, ..e }),
             Form::Repeat { count, body } => {
-                let n = self.math_word(count, fds)?.integer();
+                let n = self.loop_math(count, fds)?.integer();
                 let mut status = 0;
                 for _ in 0..n {
-                    status = self.list(body, fds);
+                    status = self.list_in_place(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -1817,7 +1824,7 @@ impl<'a> Shell<'a> {
             }
             Form::Test(cond) => Ok(i32::from(!self.condition(cond, fds)?)),
             Form::Always { body, cleanup } => {
-                let code = self.list(body, fds);
+                let code = self.list_in_place(body, fds);
                 if self.jump == Some(Jump::Exit) {
                     return Ok(code);
                 }
@@ -1838,7 +1845,7 @@ impl<'a> Shell<'a> {
                 } else if jump == Some(Jump::Return) {
                     self.cleanup_status = Some(CleanupStatus::Return(code));
                 }
-                let cleanup_status = self.list(cleanup, fds);
+                let cleanup_status = self.list_in_place(cleanup, fds);
                 self.cleanup_status = outer_pending;
                 if error
                     && self
@@ -1859,7 +1866,7 @@ impl<'a> Shell<'a> {
             Form::Time(pipe) => self.timed(pipe.as_deref(), fds),
             Form::Select { name, words, body } => {
                 let choices = match words {
-                    Some(words) => self.expand_words(words, fds)?,
+                    Some(words) => self.loop_header(fds, |sh, fds| sh.expand_words(words, fds))?,
                     None => self.positional.clone(),
                 };
                 if choices.is_empty() {
@@ -1954,7 +1961,7 @@ impl<'a> Shell<'a> {
                         .unwrap_or_default();
                     self.assign("REPLY", Data::Scalar(reply), false, fds)?;
                     self.assign(name, Data::Scalar(choice), false, fds)?;
-                    result = self.list(body, fds);
+                    result = self.list_in_place(body, fds);
                     if self.leave_loop() {
                         return Ok(result);
                     }
@@ -1964,9 +1971,31 @@ impl<'a> Shell<'a> {
         }
     }
 
-    fn condition_list(&mut self, list: &'a List<'a>, fds: &Descriptors) -> i32 {
+    fn loop_math(&mut self, expr: &str, fds: &mut Descriptors) -> Result<arithmetic::Number> {
+        self.loop_header(fds, |sh, fds| sh.math_word(expr, fds))
+    }
+
+    // Loop headers run outside list_items. User math functions in arithmetic
+    // clauses or word expansions can use and open descriptors between passes.
+    fn loop_header<T>(
+        &mut self,
+        fds: &mut Descriptors,
+        eval: impl FnOnce(&mut Self, &Descriptors) -> Result<T>,
+    ) -> Result<T> {
+        if !self.math_functions.is_empty() {
+            self.math_fds.clone_from(fds);
+        }
+        let revision = self.fd_revision;
+        let value = eval(self, fds)?;
+        if revision != self.fd_revision {
+            self.update_descriptors(revision, fds);
+        }
+        Ok(value)
+    }
+
+    fn condition_list(&mut self, list: &'a List<'a>, fds: &mut Descriptors) -> i32 {
         let saved = std::mem::replace(&mut self.suppress_error, ErrorSuppression::ExitAndReturn);
-        let code = self.list(list, fds);
+        let code = self.list_in_place(list, fds);
         self.suppress_error = saved;
         code
     }

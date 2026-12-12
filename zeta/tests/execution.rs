@@ -137,18 +137,33 @@ fn native_children_preserve_argv_and_descriptor_numbers() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn named_descriptors_skip_live_substitution_pipes() {
-    // Allocate through the pipe's actual number even if the host has other fds open.
-    let code = r#"f() {
-        local x=0 limit=${1:t}
-        while (( x < limit )); do exec {x}>/dev/null || return 1; done
-        cat "$1"
-    }
-    f <(print collide)"#;
+    // Reserve a slot before creating the pipe, then free it to force a second
+    // allocation even when the runner has no extra descriptors open.
+    let setup = r#"exec {gap}>/dev/null || exit 1
+    advance() {
+        local x=0 previous limit=$1
+        exec {gap}>&- || return 1
+        repeat $limit {
+            previous=$x
+            exec {x}>/dev/null || return 1
+            (( x <= previous || x >= limit )) && break
+        }
+        (( x > limit )) || {
+            print -u2 "named descriptor $x failed to advance past pipe $limit"
+            return 1
+        }
+    }"#;
+    #[cfg(unix)]
+    let probe = r#"f() { advance ${1:t} && cat "$1"; }; f <(print collide)"#;
+    // Windows supports process substitution as an input redirect, without /dev/fd.
+    #[cfg(windows)]
+    let probe = r#"exec {pipe}< <(print collide)
+        advance $pipe && read -r value <&$pipe && print "$value""#;
+    let code = format!("{setup}\n{probe}");
     check(
-        shell_command().args(["-f", "-c", code]).output().unwrap(),
+        shell_command().args(["-f", "-c", &code]).output().unwrap(),
         0,
         b"collide\n",
     );

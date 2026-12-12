@@ -1844,6 +1844,130 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 }
 
 #[test]
+fn repeat_keeps_exec_descriptors() {
+    expect(
+        r#"repeat 3 { exec {x}>/dev/null; print -n "$x " }; print"#,
+        0,
+        "10 11 12 \n",
+    );
+}
+
+#[test]
+fn while_keeps_exec_descriptors() {
+    expect(
+        r#"i=0; while (( i++ < 3 )); do exec {x}>/dev/null; print -n "$x "; done; print"#,
+        0,
+        "10 11 12 \n",
+    );
+}
+
+#[test]
+fn until_keeps_exec_descriptors() {
+    expect(
+        r#"i=0; until (( i++ == 3 )); do exec {x}>/dev/null; print -n "$x "; done; print"#,
+        0,
+        "10 11 12 \n",
+    );
+}
+
+#[test]
+fn word_for_keeps_exec_descriptors() {
+    expect(
+        r#"for i in a b c; do exec {x}>/dev/null; print -n "$x "; done; print"#,
+        0,
+        "10 11 12 \n",
+    );
+}
+
+#[test]
+fn arithmetic_for_keeps_exec_descriptors() {
+    expect(
+        r#"for (( i=0; i<3; i++ )); do exec {x}>/dev/null; print -n "$x "; done; print"#,
+        0,
+        "10 11 12 \n",
+    );
+}
+
+#[test]
+fn select_keeps_exec_descriptors() {
+    expect(
+        r#"select i in a; do exec {x}>/dev/null; print -n "$x "; done <<<$'1\n1\n1' 2>/dev/null; print"#,
+        0,
+        "10 11 12 \n",
+    );
+}
+
+#[test]
+fn later_pass_reads_and_closes_an_exec_descriptor() {
+    expect(
+        r#"for action in open read reuse; do
+            case $action in
+                open) exec {input}<<<payload ;;
+                read) read -r value <&$input; print "$value"; exec {input}<&- ;;
+                reuse) exec {next}>/dev/null; print $input $next ;;
+            esac
+        done"#,
+        0,
+        "payload\n10 10\n",
+    );
+}
+
+#[test]
+fn loop_condition_and_body_share_exec_descriptors() {
+    expect(
+        r#"i=0
+        while (( i++ < 2 )) && exec {x}>&1; do
+            print -u $x $x
+            exec {y}>&1
+        done"#,
+        0,
+        "10\n12\n",
+    );
+}
+
+#[test]
+fn loop_math_functions_share_exec_descriptors_with_the_body() {
+    expect(
+        r#"step() { exec {x}>&1; print -u $x step:$x; (( $1 + 1 )); }
+        functions -M step 1 1
+        for (( i=0; i<2; i=step(i) )); do
+            exec {y}>&1
+            print -u $y body:$y
+        done
+        repeat "step(0)" { print -u $x repeat:$x }
+        for i in $((step(0))); do print -u $x word:$x; done
+        select i in $((step(0))); do print -u $x select:$x; done <<<1 2>/dev/null"#,
+        0,
+        "body:10\nstep:11\nbody:12\nstep:13\nstep:14\nrepeat:14\nstep:15\nword:15\nstep:16\nselect:16\n",
+    );
+}
+
+#[test]
+fn function_exec_descriptors_outlive_temporary_loop_redirections() {
+    expect(
+        r#"exec 3>&1
+        f() { exec {x}>&3; }
+        repeat 2 { f; print -u $x $x; : 3>/dev/null } 3>saved
+        print -u3 outer
+        print -u $x after
+        <saved"#,
+        0,
+        "outer\n10\n11\nafter\n",
+    );
+}
+
+#[test]
+fn compound_lists_share_exec_descriptors() {
+    expect(
+        r#"if exec {x}>&1; then print -u $x branch; fi
+        case a in a) exec {x}>&1 ;& b) print -u $x fallthrough ;; esac
+        { exec {x}>&1 } always { print -u $x cleanup }"#,
+        0,
+        "branch\nfallthrough\ncleanup\n",
+    );
+}
+
+#[test]
 fn exec_redirection_only_drains_multios_on_close_or_exit() {
     expect(
         "exec 3>{one,two}; print message >&3; exec 3>&-; <{one,two}",
