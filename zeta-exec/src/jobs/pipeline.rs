@@ -1,21 +1,74 @@
 // Native pipeline groups and source-order wait statuses, following Src/jobs.c.
 // Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
 use super::*;
+use crate::redirect::PendingRelays;
 
-struct Member {
+struct Member<C> {
     pid: u32,
     text: String,
-    child: Option<platform::Child>,
+    child: Option<C>,
     state: JobState,
+    relays: Option<PendingRelays>,
+    relay_error: Option<io::Error>,
 }
-pub(super) struct NativePipeline {
+impl<C: JobBackend> Member<C> {
+    fn running(child: C, text: &str, relays: Option<PendingRelays>) -> Self {
+        Self {
+            pid: child.pid(),
+            text: text.into(),
+            child: Some(child),
+            state: JobState::Running,
+            relays,
+            relay_error: None,
+        }
+    }
+
+    fn refresh(&mut self) -> io::Result<()> {
+        if let Some(child) = &self.child
+            && let Some(event) = child.event(false)?
+        {
+            self.state = event;
+            if event.exit_status().is_some() {
+                self.child = None;
+            }
+        }
+        if self.child.is_none() && self.relays.as_ref().is_some_and(PendingRelays::is_finished) {
+            self.relay_error = self.relays.take().unwrap().finish().err();
+            if self.relay_error.is_some() && self.state == JobState::Done(0) {
+                self.state = JobState::Done(1);
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) struct NativePipeline<C = platform::Child> {
     leader: u32,
     last_pid: u32,
-    members: Mutex<Vec<Member>>,
+    members: Mutex<Vec<Member<C>>>,
     pipefail: bool,
     substitution_files: Vec<Arc<tempfile::TempPath>>,
 }
-impl NativePipeline {
+impl<C: JobBackend> NativePipeline<C> {
+    fn single(child: C, text: &str, relays: PendingRelays) -> Self {
+        let member = Member::running(child, text, Some(relays));
+        Self {
+            leader: member.pid,
+            last_pid: member.pid,
+            members: Mutex::new(vec![member]),
+            pipefail: false,
+            substitution_files: vec![],
+        }
+    }
+
+    fn report_relay_error(&self, fds: Option<&Descriptors>) {
+        let members = self.members.lock().unwrap();
+        if let Some(e) = members.iter().find_map(|m| m.relay_error.as_ref())
+            && let Some(mut stderr) = fds.and_then(|fds| platform::file(fds, 2).ok())
+        {
+            let _ = writeln!(stderr, "zsh: multio: {e}");
+        }
+    }
+
     fn statuses(&self) -> Vec<i32> {
         self.members
             .lock()
@@ -31,14 +84,7 @@ impl NativePipeline {
     fn refresh(&self) -> io::Result<JobState> {
         let mut members = self.members.lock().unwrap();
         for m in &mut *members {
-            if let Some(child) = &m.child
-                && let Some(event) = child.event(false)?
-            {
-                m.state = event;
-                if event.exit_status().is_some() {
-                    m.child = None;
-                }
-            }
+            m.refresh()?;
         }
         if members.iter().any(|m| m.state == JobState::Running) {
             return Ok(JobState::Running);
@@ -49,6 +95,11 @@ impl NativePipeline {
         {
             return Ok(m.state);
         }
+        // A stopped downstream process may be needed to drain the pipe.
+        // Only wait for pending output once the whole pipeline has exited.
+        if members.iter().any(|m| m.relays.is_some()) {
+            return Ok(JobState::Running);
+        }
         let state = members
             .iter()
             .rev()
@@ -58,7 +109,7 @@ impl NativePipeline {
         Ok(state)
     }
 }
-impl JobBackend for NativePipeline {
+impl<C: JobBackend> JobBackend for NativePipeline<C> {
     fn has_substitution_files(&self) -> bool {
         !self.substitution_files.is_empty()
     }
@@ -78,7 +129,11 @@ impl JobBackend for NativePipeline {
             .map(|m| platform::JobStage {
                 pid: m.pid,
                 text: m.text.clone(),
-                state: m.state,
+                state: if m.child.is_none() && m.relays.is_some() {
+                    JobState::Running
+                } else {
+                    m.state
+                },
             })
             .collect()
     }
@@ -95,10 +150,10 @@ impl JobBackend for NativePipeline {
         }
     }
     fn signal(&self, sig: i32) -> io::Result<()> {
-        if self.leader == 0 {
+        let mut members = self.members.lock().unwrap();
+        if self.leader == 0 || members.iter().all(|m| m.child.is_none()) {
             return Err(io::Error::other("no live process group"));
         }
-        let mut members = self.members.lock().unwrap();
         #[cfg(unix)]
         platform::send_signal(-(self.leader as i32), sig)?;
         for m in &mut *members {
@@ -114,6 +169,20 @@ impl JobBackend for NativePipeline {
     }
 }
 impl Shell<'_> {
+    pub(crate) fn foreground_relay_child(
+        &mut self,
+        child: platform::Child,
+        text: &str,
+        fds: Option<&Descriptors>,
+        relays: PendingRelays,
+    ) -> io::Result<i32> {
+        let group = NativePipeline::single(child, text, relays);
+        self.foreground(group, text, fds, |pipeline, _| {
+            pipeline.report_relay_error(fds);
+            pipeline.statuses()[0]
+        })
+    }
+
     pub(crate) fn native_command(&self, cmd: &Command<'_>) -> bool {
         let Form::Simple(parts) = &cmd.form else {
             return false;
@@ -307,6 +376,7 @@ impl Shell<'_> {
                 connected.insert(0, Direction::Input);
             }
             let link = p.pipes.get(i);
+            let mut relays = None;
             let launch = (|| {
                 if link.is_some() {
                     let (r, w) = platform::pipe()?;
@@ -365,7 +435,7 @@ impl Shell<'_> {
                     );
                 }
                 if io.has_relays() {
-                    thread::spawn(move || io.finish());
+                    relays = Some(io.into_relays());
                 }
                 result
             })();
@@ -375,12 +445,7 @@ impl Shell<'_> {
                         group.leader = c.pid();
                     }
                     group.last_pid = c.pid();
-                    Member {
-                        pid: c.pid(),
-                        text: cmd.source.into(),
-                        child: Some(c),
-                        state: JobState::Running,
-                    }
+                    Member::running(c, cmd.source, relays)
                 }
                 Err(e) => {
                     let code = self.clone().report(e, fds, None);
@@ -389,6 +454,8 @@ impl Shell<'_> {
                         text: cmd.source.into(),
                         child: None,
                         state: JobState::Done(code),
+                        relays,
+                        relay_error: None,
                     }
                 }
             };
@@ -456,6 +523,7 @@ impl Shell<'_> {
         }
         let (mut statuses, state) =
             self.foreground(group, p.source, Some(fds), |pipeline, state| {
+                pipeline.report_relay_error(Some(fds));
                 (pipeline.statuses(), state)
             })?;
         if let Some(file) = file {
@@ -511,5 +579,86 @@ impl Shell<'_> {
             };
             self.assign(name, value, false, fds)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, sync::mpsc};
+
+    struct Scripted(u32, Mutex<VecDeque<JobState>>);
+
+    impl JobBackend for Scripted {
+        fn pid(&self) -> u32 {
+            self.0
+        }
+        fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+            assert!(!block);
+            Ok(Some(
+                self.1
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("child already reaped"),
+            ))
+        }
+        fn signal(&self, _: i32) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn monitored_child_waits_for_the_last_relay_byte() {
+        let mut output = tempfile::tempfile().unwrap();
+        let mut writer = output.try_clone().unwrap();
+        let (release, gate) = mpsc::channel();
+        let relays = PendingRelays::simulated(move || {
+            let _ = gate.recv();
+            writer.write_all(b"last")
+        });
+        let child = Scripted(10, Mutex::new([JobState::Done(0)].into()));
+        let job = NativePipeline::single(child, "one", relays);
+        assert_eq!(job.event(false).unwrap(), None);
+        assert_eq!(job.stages()[0].state, JobState::Running);
+        release.send(()).unwrap();
+        assert_eq!(job.event(true).unwrap(), Some(JobState::Done(0)));
+        output.rewind().unwrap();
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"last");
+    }
+
+    #[test]
+    fn stopped_pipeline_keeps_relays_and_reports_failure_after_resume() {
+        let (release, gate) = mpsc::channel();
+        let relays = PendingRelays::simulated(move || {
+            let _ = gate.recv();
+            Err(io::Error::other("short write"))
+        });
+        let producer = Scripted(10, Mutex::new([JobState::Done(0)].into()));
+        let mut job = NativePipeline::single(producer, "producer", relays);
+        let events = [JobState::Stopped(19), JobState::Running, JobState::Done(0)];
+        let consumer = Scripted(11, Mutex::new(events.into()));
+        job.members
+            .get_mut()
+            .unwrap()
+            .push(Member::running(consumer, "consumer", None));
+        job.pipefail = true;
+        assert_eq!(job.event(false).unwrap(), Some(JobState::Stopped(19)));
+        assert_eq!(job.event(false).unwrap(), None);
+        assert_eq!(job.event(false).unwrap(), None);
+        release.send(()).unwrap();
+        assert_eq!(job.event(true).unwrap(), Some(JobState::Done(1)));
+        assert_eq!(job.statuses(), [1, 0]);
+        job.pipefail = false;
+        assert_eq!(job.event(false).unwrap(), Some(JobState::Done(0)));
+        let mut stderr = tempfile::tempfile().unwrap();
+        let fds = Descriptors::from([(2, Some(Arc::new(stderr.try_clone().unwrap())))]);
+        job.report_relay_error(Some(&fds));
+        stderr.rewind().unwrap();
+        let mut diagnostic = String::new();
+        stderr.read_to_string(&mut diagnostic).unwrap();
+        assert!(diagnostic.contains("multio: short write"));
     }
 }

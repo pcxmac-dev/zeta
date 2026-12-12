@@ -7,7 +7,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     sync::{Arc, Mutex, Weak},
     thread,
 };
@@ -27,9 +27,63 @@ struct Relay {
 
 impl Relay {
     fn join(self) -> io::Result<()> {
-        match self.worker.join().expect("descriptor relay panicked") {
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            result => result,
+        self.worker.join().expect("descriptor relay panicked")
+    }
+}
+
+pub(crate) struct PendingRelays(Vec<Relay>);
+
+impl PendingRelays {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.iter().all(|relay| relay.worker.is_finished())
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        let mut result = Ok(());
+        for relay in self.0 {
+            result = result.and(relay.join());
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulated(worker: impl FnOnce() -> io::Result<()> + Send + 'static) -> Self {
+        Self(vec![Relay {
+            endpoint: Weak::new(),
+            worker: thread::spawn(worker),
+        }])
+    }
+}
+
+fn relay<const N: usize>(
+    direction: Direction,
+    mut source: impl Read,
+    writers: [&mut dyn Write; N],
+) -> io::Result<()> {
+    let mut active = writers.map(Some);
+    let mut result = Ok(());
+    let mut buf = [0; 8192];
+    loop {
+        let n = match source.read(&mut buf) {
+            Ok(0) => return result,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return result.and(Err(e)),
+        };
+        for slot in &mut active {
+            if let Some(writer) = slot
+                && let Err(e) = writer.write_all(&buf[..n])
+            {
+                // Only the command reading a concatenated input can cancel early.
+                if direction == Direction::Input && e.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                result = result.and(Err(e));
+                *slot = None;
+            }
+        }
+        if active.iter().all(Option::is_none) {
+            return result;
         }
     }
 }
@@ -132,6 +186,30 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
 }
 
 impl Redirections {
+    fn here_input(&mut self, bytes: Vec<u8>, limit: usize) -> io::Result<Arc<File>> {
+        if bytes.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "here input too large",
+            ));
+        }
+        let (read, mut write) = platform::pipe()?;
+        let endpoint = Arc::new(read);
+        // read -t must see a here-string immediately. Prime an empty pipe
+        // with at most the minimum atomic pipe write before starting a relay.
+        let prefix = bytes.len().min(512);
+        write.write_all(&bytes[..prefix])?;
+        if prefix == bytes.len() {
+            return Ok(endpoint);
+        }
+        let worker = thread::Builder::new()
+            .spawn(move || relay(Direction::Input, &bytes[prefix..], [&mut write]))?;
+        self.workers.push(Relay {
+            endpoint: Arc::downgrade(&endpoint),
+            worker,
+        });
+        Ok(endpoint)
+    }
     pub fn new(fds: Descriptors, connected: Connected) -> Self {
         Self {
             fds,
@@ -211,10 +289,7 @@ impl Redirections {
                         .collect::<Vec<_>>()
                         .join(&b' ')
                 };
-                let mut file = tempfile::tempfile()?;
-                file.write_all(&body)?;
-                file.rewind()?;
-                Arc::new(file)
+                self.here_input(body, 64 << 20)?
             } else {
                 if !matches!(redir.operator, "<<<" | ">&" | "<&") {
                     let names = if shell.options.contains("multios") {
@@ -238,11 +313,9 @@ impl Redirections {
                 let name = String::from_utf8_lossy(&bytes);
                 match redir.operator {
                     "<<<" => {
-                        let mut file = tempfile::tempfile()?;
-                        file.write_all(&bytes)?;
-                        file.write_all(b"\n")?;
-                        file.rewind()?;
-                        Arc::new(file)
+                        let mut bytes = bytes;
+                        bytes.push(b'\n');
+                        self.here_input(bytes, 64 << 20)?
                     }
                     ">&" | "<&" if name == "p" => shell.coprocess_fd(!input)?,
                     ">&" | "<&" if name == "-" => {
@@ -314,28 +387,16 @@ impl Redirections {
                 return Err(Fault::error("file mode mismatch on fd"));
             }
             let old = self.fds.get(&fd).and_then(Clone::clone).unwrap();
-            let (mut read, mut write) = platform::pipe()?;
+            let (read, mut write) = platform::pipe()?;
             let (endpoint, worker) = match dir {
                 Direction::Input => {
-                    let worker = thread::Builder::new().spawn(move || {
-                        io::copy(&mut &*old, &mut write)?;
-                        io::copy(&mut &*file, &mut write)?;
-                        Ok(())
-                    })?;
+                    let worker = thread::Builder::new()
+                        .spawn(move || relay(dir, (&*old).chain(&*file), [&mut write]))?;
                     (read, worker)
                 }
                 Direction::Output => {
-                    let worker = thread::Builder::new().spawn(move || {
-                        let mut buf = [0; 8192];
-                        loop {
-                            let n = read.read(&mut buf)?;
-                            if n == 0 {
-                                return Ok(());
-                            }
-                            (&*old).write_all(&buf[..n])?;
-                            (&*file).write_all(&buf[..n])?;
-                        }
-                    })?;
+                    let worker = thread::Builder::new()
+                        .spawn(move || relay(dir, read, [&mut &*old, &mut &*file]))?;
                     (write, worker)
                 }
             };
@@ -356,14 +417,64 @@ impl Redirections {
     pub fn persist(&mut self, relays: &PersistentRelays) {
         relays.0.lock().unwrap().append(&mut self.workers);
     }
+    pub fn into_relays(self) -> PendingRelays {
+        // Release the launcher's pipe ends before waiting for the child.
+        PendingRelays(self.workers)
+    }
     pub fn finish(self) -> io::Result<()> {
-        drop(self.fds);
-        let mut result = Ok(());
-        for worker in self.workers {
-            if let Err(e) = worker.join() {
-                result = Err(e);
-            }
-        }
-        result
+        self.into_relays().finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Seek;
+
+    #[test]
+    fn here_inputs_are_bounded_and_drained_without_a_file() {
+        let mut io = Redirections::new(Default::default(), Default::default());
+        assert!(io.here_input(vec![0; 5], 4).is_err());
+        assert!(!io.has_relays());
+        let immediate = io.here_input(b"now\n".to_vec(), 4).unwrap();
+        assert!(platform::ready(&immediate, std::time::Duration::ZERO).unwrap());
+        assert!(!io.has_relays());
+        let bytes = vec![b'h'; 128 << 10];
+        let input = io.here_input(bytes.clone(), bytes.len()).unwrap();
+        assert!(io.has_relays());
+        let mut result = vec![];
+        input.as_ref().read_to_end(&mut result).unwrap();
+        assert_eq!(result, bytes);
+        io.finish().unwrap();
+    }
+
+    #[test]
+    fn broken_multio_output_preserves_sibling_and_reports_failure() {
+        let (reader, broken) = platform::pipe().unwrap();
+        drop(reader);
+        let mut healthy = tempfile::tempfile().unwrap();
+        let mut io = Redirections::new(Default::default(), Default::default());
+        io.connect(1, Arc::new(broken), Direction::Output).unwrap();
+        io.connect(1, Arc::new(healthy.try_clone().unwrap()), Direction::Output)
+            .unwrap();
+        let payload = vec![b'x'; 32 * 1024];
+        let mut writer = io.fds[&1].as_deref().unwrap();
+        writer.write_all(&payload).unwrap();
+        assert_eq!(io.finish().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        healthy.rewind().unwrap();
+        let mut received = Vec::new();
+        healthy.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn multio_input_allows_an_early_reader_close() {
+        let mut io = Redirections::new(Default::default(), Default::default());
+        let input = tempfile::tempfile().unwrap();
+        input.set_len(128 * 1024).unwrap();
+        io.connect(0, Arc::new(input), Direction::Input).unwrap();
+        io.connect(0, Arc::new(tempfile::tempfile().unwrap()), Direction::Input)
+            .unwrap();
+        io.finish().unwrap();
     }
 }

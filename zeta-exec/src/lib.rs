@@ -241,7 +241,7 @@ struct Runtime {
     source_trace_fd: Option<Arc<std::fs::File>>,
     prompt_context: Vec<&'static str>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
-    ptys: Shared<BTreeMap<Vec<u8>, Arc<std::sync::Mutex<zpty::Session>>>>,
+    ptys: Shared<BTreeMap<Vec<u8>, Arc<zpty::Session>>>,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
@@ -1593,11 +1593,14 @@ impl<'a> Shell<'a> {
         let status = match stage {
             Stage::Running(child) => {
                 if self.monitor_foreground() && io.has_relays() {
-                    // A stopped foreground process can retain a pipe until a later fg.
-                    thread::spawn(move || io.finish());
                     return (
-                        self.foreground_child(child, cmd.source, trap_fds.as_ref())
-                            .unwrap_or(1),
+                        self.foreground_relay_child(
+                            child,
+                            cmd.source,
+                            trap_fds.as_ref(),
+                            io.into_relays(),
+                        )
+                        .unwrap_or(1),
                         false,
                     );
                 }
