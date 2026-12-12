@@ -459,6 +459,7 @@ struct Frame {
     rows: Vec<String>,
     cursor: (usize, usize),
     width: usize,
+    right_prompt_row: Option<usize>,
 }
 // Split a rendered row at glyph and complete SGR boundaries. A row with
 // cursor-moving control sequences needs a full repaint after the edit.
@@ -723,6 +724,7 @@ impl Frame {
         let mut grid = Layout::new(width);
         grid.prompt(left);
         let mut pos = grid.pos();
+        let prompt_row = pos.0;
         // A colored prompt may leave attributes active. After a highlighted
         // glyph the explicit reset makes a following "none" region redundant.
         let mut default_attributes = !left.contains('\x1b');
@@ -755,16 +757,6 @@ impl Frame {
         if cursor >= buf.len() {
             pos = grid.pos();
         }
-        if !right.is_empty() && !right.contains('\t') {
-            let mut r = Layout::new(width);
-            r.prompt(right);
-            let mut first = Layout::new(width);
-            first.prompt(&grid.rows[0]);
-            if r.rows.len() == 1 && first.col + r.col + 1 < width {
-                grid.rows[0].extend(std::iter::repeat_n(' ', width - 1 - first.col - r.col));
-                grid.rows[0].push_str(&r.rows[0]);
-            }
-        }
         while grid.rows.len() <= pos.0 {
             grid.newline();
         }
@@ -775,6 +767,11 @@ impl Frame {
         let top = pos.0.saturating_add(1).saturating_sub(height.max(1));
         Self {
             width,
+            right_prompt_row: if right.is_empty() || right.contains('\t') {
+                None
+            } else {
+                prompt_row.checked_sub(top)
+            },
             rows: grid
                 .rows
                 .into_iter()
@@ -784,12 +781,29 @@ impl Frame {
             cursor: (pos.0 - top, pos.1),
         }
     }
+
+    fn with_right_prompt(mut self, right: &str, indent: usize) -> Self {
+        if let Some(row) = self.right_prompt_row {
+            let mut r = Layout::new(self.width);
+            r.prompt(right);
+            let mut occupied = Layout::new(self.width);
+            occupied.prompt(&self.rows[row]);
+            let start = self.width.saturating_sub(indent).saturating_sub(r.col);
+            if r.rows.len() == 1 && occupied.col < start {
+                self.rows[row].extend(std::iter::repeat_n(' ', start - occupied.col));
+                self.rows[row].push_str(&r.rows[0]);
+            }
+        }
+        self
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Display {
     last: Frame,
     pub(super) at: (usize, usize),
+    pub(super) rprompt_indent: Option<usize>,
+    invalidated: bool,
 }
 impl Display {
     fn go(&mut self, out: &mut String, (row, col): (usize, usize)) {
@@ -821,9 +835,11 @@ impl Display {
     ) -> io::Result<()> {
         let next = Frame::build(left, right, buf, cursor, status, term.size()?, regions);
         let mut out = String::new();
+        let next = next.with_right_prompt(right, self.rprompt_indent.unwrap_or(1));
+        let same_width = !std::mem::take(&mut self.invalidated) && self.last.width == next.width;
         for i in 0..self.last.rows.len().max(next.rows.len()) {
             let new = next.rows.get(i);
-            if self.last.rows.get(i) == new && self.last.width == next.width {
+            if same_width && self.last.rows.get(i) == new {
                 continue;
             }
             let line = new.map_or("", String::as_str);
@@ -846,7 +862,7 @@ impl Display {
             let mut end_col = metrics.col;
             let mut attributes = String::new();
             let mut final_attributes = String::new();
-            if self.last.width == next.width
+            if same_width
                 && let Some(old) = self.last.rows.get(i)
                 && (line.contains('\x1b') || old.contains('\x1b'))
             {
@@ -888,7 +904,7 @@ impl Display {
                     final_attributes = trailing;
                 }
             }
-            if self.last.width == next.width
+            if same_width
                 && !line.contains('\x1b')
                 && let Some(old) = self.last.rows.get(i)
                 && !old.contains('\x1b')
@@ -931,6 +947,16 @@ impl Display {
             term.write(out.as_bytes())?;
         }
         Ok(())
+    }
+    pub fn with_indent(indent: usize) -> Self {
+        Self {
+            rprompt_indent: Some(indent),
+            ..Self::default()
+        }
+    }
+    pub fn invalidate(&mut self) {
+        // Preserve cursor and row extents so a shorter prompt erases stale cells.
+        self.invalidated = true;
     }
     pub fn finish(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
