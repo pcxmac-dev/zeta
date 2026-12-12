@@ -12,7 +12,8 @@ use zeta_lex::{
     heredoc::HereDoc,
 };
 pub use zeta_lex::{
-    DecodedSource, Error, Options, ParseSource, Result, SourceEncoding, decode_source, read_script,
+    DecodedSource, Error, MAX_SOURCE_BYTES, Options, ParseSource, Result, SourceEncoding,
+    decode_source, read_bounded, read_script,
 };
 
 pub fn parse(source: &(impl ParseSource + ?Sized)) -> Result<Script<'_>> {

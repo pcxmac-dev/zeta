@@ -7,7 +7,7 @@ use zeta_parse::{decode_source, parse};
 
 fn run(
     mut args: &[OsString],
-    mut stdin: impl Read,
+    stdin: impl Read,
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
     let mut check = false;
@@ -153,8 +153,8 @@ fn run(
             rest.get(1..).unwrap_or_default(),
         ),
         (false, []) => {
-            let mut bytes = vec![];
-            stdin.read_to_end(&mut bytes).map_err(io_error)?;
+            let bytes =
+                zeta_parse::read_bounded(stdin, zeta_parse::MAX_SOURCE_BYTES).map_err(io_error)?;
             ("zsh".into(), bytes, &[][..])
         }
         (true, []) => return Err(usage()),

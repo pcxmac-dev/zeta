@@ -25,15 +25,9 @@ self_cell::self_cell! {
 }
 impl FunctionTree {
     fn unpack(raw: &[u8], payload: &[u8]) -> Option<Arc<Self>> {
-        let (size, rest) = payload.split_first_chunk::<4>()?;
-        let size = u32::from_le_bytes(*size);
-        // Only substituted aliases need a separate source buffer on disk.
-        let (input, code) = if size == u32::MAX {
-            (raw, rest)
-        } else {
-            rest.split_at_checked(size as usize)?
-        };
-        let source = zeta_parse::decode_source(input);
+        // Only accept source-relative spans. Never restore embedded alias text.
+        let code = payload.strip_prefix(&u32::MAX.to_le_bytes())?;
+        let source = zeta_parse::decode_source(raw);
         Self::try_new(Self::source(&source, source.encoding()), |owner| {
             zeta_parse::binary::decode(&owner.text, code).ok_or(())
         })
@@ -125,18 +119,13 @@ impl Shell<'_> {
             key_span!(Parse);
             FunctionTree::compile(&source, source.encoding(), self.parser_options())
         };
-        if let (Some(entry), Ok(tree)) = (entry, &tree)
+        if matches!(input, std::borrow::Cow::Borrowed(_))
+            && let (Some(entry), Ok(tree)) = (entry, &tree)
+            && tree.borrow_dependent().documents.is_empty()
             && let Some(code) =
                 zeta_parse::binary::encode(&tree.borrow_owner().text, tree.borrow_dependent())
         {
-            let mut payload = vec![];
-            match &input {
-                std::borrow::Cow::Borrowed(_) => payload.extend(u32::MAX.to_le_bytes()),
-                std::borrow::Cow::Owned(expanded) => {
-                    payload.extend((expanded.len() as u32).to_le_bytes());
-                    payload.extend(expanded);
-                }
-            }
+            let mut payload = u32::MAX.to_le_bytes().to_vec();
             payload.extend(code);
             let _ = entry.store(&payload);
         }
@@ -536,8 +525,7 @@ impl Shell<'_> {
             }
             None => self.function_file(name)?,
         };
-        let mut raw = Vec::new();
-        std::io::Read::read_to_end(&mut &file, &mut raw)
+        let raw = zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)
             .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
         let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
         let bytes = compiled.bytes;

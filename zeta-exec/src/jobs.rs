@@ -763,12 +763,11 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
 }
 
 fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) -> io::Result<i32> {
-    let mut bytes = vec![];
     let file = fds
         .remove(&fd)
         .flatten()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    file.as_ref().read_to_end(&mut bytes)?;
+    let bytes = zeta_lex::read_bounded(file.as_ref(), 128 << 20)?;
     drop(file);
     let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
     let mut bytes = bytes;

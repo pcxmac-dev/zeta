@@ -697,6 +697,47 @@ fn worker_preamble_preserves_sticky_and_trace_attributes() {
 }
 
 #[test]
+fn source_and_eval_share_a_nesting_limit_and_recover() {
+    let dir = tempdir().unwrap();
+    // A finite backstop also makes it safe to exercise this on an unguarded build.
+    fs::write(dir.path().join("a"), "(( ++n < 40 )) && source ./b").unwrap();
+    fs::write(dir.path().join("b"), "eval 'source ./a'").unwrap();
+    for code in [
+        "source ./a",
+        r#"again='(( ++n < 100 )) && eval "$again"'; eval "$again""#,
+    ] {
+        let (status, out, err) = eval_at(&format!("n=0; {code}; print recovered"), dir.path());
+        assert_eq!(
+            err.matches("maximum nested evaluation level reached")
+                .count(),
+            1,
+            "{err}"
+        );
+        assert_eq!((status.last, out.as_str()), (0, "recovered\n"));
+    }
+}
+
+#[test]
+fn test_builtin_respects_groups_precedence_and_input_limits() {
+    expect(
+        r#"test '(' '' ')' -o '(' x ')' && print yes; [ ! '(' a = a -o '' ')' -o x -a '' ]; print $?"#,
+        0,
+        "yes\n1\n",
+    );
+    let chain = "x -a ".repeat(2048);
+    expect(&format!("test {chain}x && print wide"), 0, "wide\n");
+    for code in [
+        format!("test {}x {}", "'(' ".repeat(257), "')' ".repeat(257)),
+        format!("test {}x", "x -a ".repeat(8192)),
+        "test '(' x ')' ')'".to_owned(),
+    ] {
+        let (status, _, err) = eval(&code);
+        assert_eq!(status.last, 2, "{err}");
+        assert!(!err.is_empty());
+    }
+}
+
+#[test]
 fn test_builtin_reports_unconsumed_arguments_and_missing_bracket() {
     for (cmd, name, message) in [
         ("[ -n foo extra ]", "[", "too many arguments"),

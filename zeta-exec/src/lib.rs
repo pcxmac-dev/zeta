@@ -865,15 +865,20 @@ impl<'a> Shell<'a> {
             {
                 break;
             }
-            let Some(dir) = self.get("ZDOTDIR").or_else(|| self.get("HOME")) else {
+            let Some(dir) = ["ZDOTDIR", "HOME"]
+                .into_iter()
+                .filter_map(|name| self.get(name).map(|value| value.scalar()))
+                .find(|dir| !dir.is_empty())
+            else {
                 continue;
             };
-            let dir = dir.scalar();
             let path = self
                 .cwd
                 .join(word::native(&dir).map_err(|e| io::Error::other(e.message))?)
                 .join(file);
-            let source = match std::fs::read(&path) {
+            let source = match std::fs::File::open(&path)
+                .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
+            {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),

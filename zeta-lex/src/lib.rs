@@ -360,11 +360,38 @@ pub fn read_script(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     read_script_from(std::fs::File::open(path)?)
 }
 /// Read from the same handle whose permissions the caller inspected.
-pub fn read_script_from(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+pub fn read_script_from(file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    Ok(normalize_script(read_bounded(file, MAX_SOURCE_BYTES)?))
+}
+
+pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
+
+/// Read one byte past the limit to distinguish EOF from truncated input.
+/// A metadata length check alone misses growing files and pipes.
+pub fn read_bounded(reader: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, Read};
     let mut bytes = vec![];
-    file.read_to_end(&mut bytes)?;
-    Ok(normalize_script(bytes))
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input exceeds byte limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn bounded_reads_stop_at_first_excess_byte() {
+    let mut input = &b"abcdef"[..];
+    assert_eq!(
+        read_bounded(&mut input, 3).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(input, b"ef");
+    assert_eq!(read_bounded(input, 2).unwrap(), b"ef");
 }
 
 pub fn normalize_script(bytes: Vec<u8>) -> Vec<u8> {

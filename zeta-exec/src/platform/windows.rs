@@ -555,6 +555,26 @@ pub(crate) fn system_directory() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&system[..len])))
 }
 
+#[test]
+fn argv_zero_is_a_single_valid_windows_field() {
+    use std::os::windows::ffi::OsStringExt;
+    let path = Path::new("actual.exe");
+    let args = [OsStr::new("second word")];
+    for bad in [
+        OsString::from("a\" b"),
+        OsString::from("a\0b"),
+        OsString::from_wide(&[0xd800]),
+    ] {
+        assert_eq!(
+            command_line(path, &bad, &args).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    let (exe, line) = command_line(path, OsStr::new("display name"), &args).unwrap();
+    assert_eq!(exe, path);
+    assert_eq!(line, r#""display name" "second word""#);
+}
+
 fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
     let batch = path
         .extension()
@@ -580,7 +600,12 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
         line.push('"');
         Ok((cmd, line))
     } else {
-        let mut line = format!("\"{}\"", name.to_string_lossy());
+        // The first field has its own grammar, with no escape for a quote.
+        let name = name
+            .to_str()
+            .filter(|s| !s.contains(['"', '\0']))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut line = format!("\"{name}\"");
         for arg in args {
             line.push(' ');
             line.push_str(&quote(&arg.to_string_lossy()));

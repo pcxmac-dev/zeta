@@ -15,6 +15,60 @@ fn run(home: &Path, prelude: &str, code: &str) -> (crate::Status, String, String
 }
 
 #[test]
+fn empty_startup_settings_do_not_select_the_working_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for file in [".zshenv", ".zshrc"] {
+        fs::write(work.path().join(file), "project_marker=yes").unwrap();
+        fs::write(home.path().join(file), "private_marker=yes").unwrap();
+    }
+    for (dotdir, fallback, expected) in [
+        (Some(Path::new("")), home.path(), true),
+        (None, Path::new(""), false),
+        (Some(home.path()), Path::new(""), true),
+    ] {
+        let mut session =
+            crate::Interactive::with_io(work.path().into(), crate::Descriptors::new(), false)
+                .unwrap();
+        let sh = &mut session.shell;
+        sh.environment.set("HOME", fallback.as_os_str());
+        sh.environment.set("ZETA_NO_CACHE", OsStr::new("1"));
+        if let Some(dir) = dotdir {
+            sh.environment.set("ZDOTDIR", dir.as_os_str());
+        } else {
+            sh.environment.remove("ZDOTDIR");
+        }
+        sh.startup(&mut session.fds).unwrap();
+        assert!(sh.get("project_marker").is_none());
+        assert_eq!(sh.get("private_marker").is_some(), expected);
+    }
+}
+
+#[test]
+fn expanded_aliases_and_heredocs_never_publish_cache_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fs::write(home.join("aliased"), "print ARG").unwrap();
+    fs::write(
+        home.join("document"),
+        "read value <<END\nbody-marker\nEND\nprint $value\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (status, out, err) = run(
+            home,
+            "alias -g ARG=expanded-marker",
+            "source ./aliased; source ./document",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "expanded-marker\nbody-marker\n", "")
+        );
+        assert!(!root(|_| Some(home.into())).unwrap().exists());
+    }
+}
+
+#[test]
 fn file_and_autoload_semantics_across_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
@@ -72,7 +126,9 @@ fn file_and_autoload_semantics_across_sessions() {
             baseline,
             "{code} warm"
         );
-        if !code.starts_with("source ./bad") {
+        if code.starts_with("alias -g ") {
+            assert_eq!(HITS.get(), 0, "expanded input must stay in memory");
+        } else if !code.starts_with("source ./bad") {
             assert!(HITS.get() > 0, "{code} missed");
         }
         HITS.set(0);
@@ -99,22 +155,27 @@ fn fixture(root: &Path, value: u8) -> Entry {
 fn parse_state_and_raw_source_select_distinct_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
-    fs::write(home.join("src"), "print ARG\n").unwrap();
-    for (setup, expected_hits, expected) in [
-        ("alias -g ARG=one", 0, "one"),
-        ("alias -g ARG=one", 1, "one"),
-        ("alias -g ARG=two", 0, "two"),
-        ("alias -g ARG=two; setopt KSH_ARRAYS", 0, "two"),
-        ("alias -g ARG=two; setopt SH_GLOB", 0, "two"),
-        ("alias -g ARG=two; setopt RC_QUOTES", 0, "two"),
-        ("emulate ksh; alias -g ARG=two", 0, "two"),
+    // Vary the alias table without actually substituting source.
+    fs::write(home.join("src"), "print plain\n").unwrap();
+    for (setup, expected_hits) in [
+        ("alias -g ARG=one", 0),
+        ("alias -g ARG=one", 1),
+        ("alias -g ARG=two", 0),
+        ("alias -g ARG=two; setopt KSH_ARRAYS", 0),
+        ("alias -g ARG=two; setopt SH_GLOB", 0),
+        ("alias -g ARG=two; setopt RC_QUOTES", 0),
+        ("emulate ksh; alias -g ARG=two", 0),
     ] {
         HITS.set(0);
         let (status, out, err) = run(home, setup, "source ./src");
-        assert_eq!((status.last, out.trim(), err.as_str()), (0, expected, ""));
+        assert_eq!(
+            (status.last, out.trim(), err.as_str()),
+            (0, "plain", ""),
+            "{setup}"
+        );
         assert_eq!(HITS.get(), expected_hits, "{setup}");
     }
-    fs::write(home.join("src"), "print ARG\r\n").unwrap();
+    fs::write(home.join("src"), "print plain\r\n").unwrap();
     HITS.set(0);
     run(home, "alias -g ARG=one", "source ./src");
     assert_eq!(HITS.get(), 0);
@@ -129,7 +190,8 @@ fn startup_files_use_the_cache_before_commands_run() {
         "seen=before; f() { print ARG; }; seen=after",
     )
     .unwrap();
-    for (disable, expected_hits) in [(true, 0), (false, 0), (false, 2)] {
+    // Only .zshenv is reusable. The .zshrc definition expands ARG.
+    for (disable, expected_hits) in [(true, 0), (false, 0), (false, 1)] {
         let mut session =
             crate::Interactive::with_io(tmp.path().into(), crate::Descriptors::new(), false)
                 .unwrap();

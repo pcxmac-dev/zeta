@@ -1715,6 +1715,7 @@ impl Shell<'_> {
                 Ok(i32::from(!self.test(args, builtin)?))
             }
             "eval" => {
+                self.check_nested_input()?;
                 let outer = std::mem::replace(&mut self.in_eval, true);
                 self.eval_context.push("eval".into());
                 let saved_line = self.eval_line;
@@ -1734,6 +1735,7 @@ impl Shell<'_> {
                 result
             }
             "." | "source" => {
+                self.check_nested_input()?;
                 let Some((file, argv)) = args.split_first() else {
                     return Err(Fault::error("not enough arguments"));
                 };
@@ -1752,8 +1754,9 @@ impl Shell<'_> {
                             Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
                         })?
                 };
-                let code =
-                    std::fs::read(&path).map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                let code = std::fs::File::open(&path)
+                    .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
+                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
                 let old = if argv.is_empty() {
                     None
                 } else {
@@ -2600,7 +2603,117 @@ impl Shell<'_> {
         }
         Ok(true)
     }
-    fn test(&mut self, args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
+    // The file/eval frames are popped by their callers even on an error. Check
+    // their combined depth before joining eval arguments or opening a file.
+    fn check_nested_input(&self) -> Result<()> {
+        if self
+            .eval_context
+            .iter()
+            .filter(|c| matches!(c.as_str(), "eval" | "file"))
+            .count()
+            >= 64
+        {
+            return Err(Fault::error("maximum nested evaluation level reached"));
+        }
+        Ok(())
+    }
+
+    fn test(&mut self, mut args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
+        if builtin.is_none() || args.len() <= 2 {
+            return self.test_atom(args, builtin);
+        }
+        let invalid = |message| Fault {
+            code: 2,
+            builtin,
+            ..Fault::error(message)
+        };
+        if args.len() > 16_384 {
+            return Err(invalid("test expression too large"));
+        }
+        // Finish each conjunction before merging it into the disjunction.
+        // Each '(' saves one outer pair plus its pending negation.
+        let mut groups = Vec::new();
+        let (mut any, mut all) = (false, true);
+        loop {
+            let mut invert = false;
+            let mut value = loop {
+                let Some(first) = args.first() else {
+                    return Err(invalid("argument expected"));
+                };
+                let binary = args.len() >= 3
+                    && matches!(
+                        args[1].as_slice(),
+                        b"=" | b"=="
+                            | b"!="
+                            | b"<"
+                            | b">"
+                            | b"-eq"
+                            | b"-ne"
+                            | b"-lt"
+                            | b"-le"
+                            | b"-gt"
+                            | b"-ge"
+                            | b"-nt"
+                            | b"-ot"
+                            | b"-ef"
+                    );
+                let width = if binary {
+                    3
+                } else if first == b"!" && args.len() > 1 {
+                    invert = !invert;
+                    args = &args[1..];
+                    continue;
+                } else if first == b"(" {
+                    if groups.len() == 256 {
+                        return Err(invalid("test expression too deep"));
+                    }
+                    groups.push((any, all, invert));
+                    (any, all, invert) = (false, true, false);
+                    args = &args[1..];
+                    continue;
+                } else if first == b")" {
+                    return Err(invalid("unexpected closing parenthesis"));
+                } else if args.len() >= 2
+                    && matches!(first.as_slice(), [b'-', op] if b"abcdefghknoprstuvwxzLONGS".contains(op))
+                {
+                    2
+                } else {
+                    1
+                };
+                let atom = self.test_atom(&args[..width], builtin)?;
+                args = &args[width..];
+                break atom;
+            };
+            loop {
+                all &= value ^ invert;
+                let Some(next) = args.first() else {
+                    return if groups.is_empty() {
+                        Ok(any || all)
+                    } else {
+                        Err(invalid("closing parenthesis expected"))
+                    };
+                };
+                args = &args[1..];
+                match next.as_slice() {
+                    b"-a" => break,
+                    b"-o" => {
+                        any |= all;
+                        all = true;
+                        break;
+                    }
+                    b")" => {
+                        value = any || all;
+                        (any, all, invert) = groups
+                            .pop()
+                            .ok_or_else(|| invalid("unexpected closing parenthesis"))?;
+                    }
+                    _ => return Err(invalid("too many arguments")),
+                }
+            }
+        }
+    }
+
+    fn test_atom(&mut self, args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
         match args {
             [] => Ok(false),
@@ -2706,23 +2819,7 @@ impl Shell<'_> {
                 )?
                 .truth())
             }
-            [open, inner @ .., close] if open == b"(" && close == b")" => self.test(inner, builtin),
             _ => {
-                for op in [b"-o", b"-a"] {
-                    if let Some(i) = args
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .find_map(|(i, arg)| (arg == op).then_some(i))
-                    {
-                        let l = self.test(&args[..i], builtin)?;
-                        let r = self.test(&args[i + 1..], builtin)?;
-                        return Ok(if op == b"-o" { l || r } else { l && r });
-                    }
-                }
-                if args[0] == b"!" {
-                    return Ok(!self.test(&args[1..], builtin)?);
-                }
                 if builtin.is_some()
                     && args.len() > 2
                     && matches!(args[0].as_slice(), [b'-', op] if b"abcdefghknoprstuvwxzLONGS".contains(op))
