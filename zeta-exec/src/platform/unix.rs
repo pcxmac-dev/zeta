@@ -184,12 +184,39 @@ fn cstr(s: &OsStr) -> io::Result<CString> {
     Ok(CString::new(s.as_bytes())?)
 }
 pub(super) fn check_execute(path: &Path) -> io::Result<()> {
+    check_mode(path, libc::X_OK)
+}
+pub(crate) fn check_access(path: &Path, write: bool) -> io::Result<()> {
+    check_mode(path, if write { libc::W_OK } else { libc::R_OK })
+}
+fn check_mode(path: &Path, mode: i32) -> io::Result<()> {
     let path = cstr(path.as_os_str())?;
     // SAFETY: path is NUL-terminated for the duration of faccessat.
-    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } < 0 {
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+#[test]
+fn access_predicates_check_special_files_without_opening_them() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+
+    let dir = tempfile::tempdir().unwrap();
+    // Like a FIFO, this node has independent access bits. Unlike a FIFO an
+    // accidental data open fails immediately, so a regression cannot hang CI.
+    let path = dir.path().join("socket");
+    let _socket = UnixDatagram::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    assert_eq!(sh.evaluate(b"test -r socket", "test", &fds).unwrap(), 0);
+    assert_eq!(sh.evaluate(b"[[ -w socket ]]", "test", &fds).unwrap(), 0);
+    // A write bit for others does not grant the owner access.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o002)).unwrap();
+    if identity("EUID") != 0 {
+        assert_eq!(sh.evaluate(b"test -w socket", "test", &fds).unwrap(), 1);
+    }
 }
 fn check(rc: i32) -> io::Result<()> {
     if rc == 0 {

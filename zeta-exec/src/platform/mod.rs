@@ -37,23 +37,25 @@ pub(crate) enum ReadEvent {
     #[cfg(unix)]
     Error,
 }
-pub(crate) use os::{file_access, identity, identity_name};
+pub(crate) use os::{check_access, file_access, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{
     fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{PathLookup, pty_stdio, receive_fd, system_directory};
-#[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};
 #[cfg(windows)]
-pub(crate) use windows::{check_history_replacement, create_private_history, private_history};
+pub(crate) use windows::{
+    check_history_replacement, create_private_history, private_history, same_history_file,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,
 };
 #[cfg(all(windows, test))]
 pub(crate) use windows::{fixture_directory, fixture_directory_acl};
+#[cfg(windows)]
+pub(crate) use windows::{pty_stdio, receive_fd, system_directory};
 #[derive(Clone, Copy)]
 pub(crate) enum Launch<'a> {
     Inherited,
@@ -564,11 +566,33 @@ pub fn drive_pty<T>(
         Launch::Pty(&console),
     )?;
     let result = drive(reader, &mut writer);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    finish_driver(&child, writer, result, std::time::Duration::from_secs(5))
+}
+
+#[cfg(feature = "pty-driver")]
+fn finish_driver<T>(
+    child: &dyn JobBackend,
+    mut input: impl io::Write,
+    result: io::Result<T>,
+    timeout: std::time::Duration,
+) -> io::Result<T> {
+    if result.is_err() {
+        // The benchmark may have failed in the middle of an edit. Cancel the
+        // partial line before asking the interactive shell to exit.
+        let _ = input.write_all(b"\x03exit 1\r");
+    }
+    drop(input);
+    let deadline = std::time::Instant::now() + timeout;
+    let mut late = false;
     loop {
         if let Some(status) = child.event(false)?.and_then(JobState::exit_status) {
             return result.and_then(|value| {
-                if status == 0 {
+                if late {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "shell exit was delayed",
+                    ))
+                } else if status == 0 {
                     Ok(value)
                 } else {
                     Err(io::Error::other(format!(
@@ -577,15 +601,71 @@ pub fn drive_pty<T>(
                 }
             });
         }
-        if std::time::Instant::now() >= deadline {
-            child.signal(9)?;
-            child.wait()?;
-            return result.and(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "shell did not exit",
-            )));
+        if !late && std::time::Instant::now() >= deadline {
+            // Retain ownership and let the reader drain until the shell and
+            // its children have acknowledged exit, even after the deadline.
+            late = true;
+            eprintln!("PTY shutdown timed out, waiting for PID {}", child.pid());
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(all(test, feature = "pty-driver"))]
+#[test]
+fn pty_driver_closes_input_and_waits_for_a_delayed_exit_without_force() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Delayed {
+        closed: AtomicBool,
+        requested: AtomicBool,
+        events: AtomicUsize,
+    }
+    struct Input<'a>(&'a Delayed);
+    impl io::Write for Input<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert_eq!(bytes, b"\x03exit 1\r");
+            self.0.requested.store(true, Ordering::SeqCst);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Input<'_> {
+        fn drop(&mut self) {
+            self.0.closed.store(true, Ordering::SeqCst);
+        }
+    }
+    impl JobBackend for Delayed {
+        fn pid(&self) -> u32 {
+            1
+        }
+        fn signal(&self, _: i32) -> io::Result<()> {
+            panic!("unexpected termination")
+        }
+        fn event(&self, _: bool) -> io::Result<Option<JobState>> {
+            assert!(self.closed.load(Ordering::SeqCst));
+            Ok((self.events.fetch_add(1, Ordering::SeqCst) == 1).then_some(JobState::Done(0)))
+        }
+    }
+    for (result, expected) in [
+        (Ok(()), io::ErrorKind::TimedOut),
+        (
+            Err(io::Error::other("driver failure")),
+            io::ErrorKind::Other,
+        ),
+    ] {
+        let job = Delayed {
+            closed: false.into(),
+            requested: false.into(),
+            events: 0.into(),
+        };
+        let failed = result.is_err();
+        let error =
+            finish_driver(&job, Input(&job), result, std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert_eq!(job.requested.load(Ordering::SeqCst), failed);
+        assert_eq!(job.events.load(Ordering::SeqCst), 2);
     }
 }
 

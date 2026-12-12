@@ -2,7 +2,7 @@
 use super::*;
 use std::os::windows::fs::OpenOptionsExt;
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{ERROR_NO_TOKEN, LocalFree},
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -151,6 +151,22 @@ fn create_private_file(path: &Path, sharing: u32) -> io::Result<File> {
     }
 }
 
+pub(crate) fn same_history_file(a: &File, b: &File) -> io::Result<bool> {
+    fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the borrowed handle is live and the output structure is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+    Ok(identity(a)? == identity(b)?)
+}
+
 // The handle used for an append must itself refer to a protected, private file.
 pub(crate) fn private_history(file: &File) -> io::Result<bool> {
     if !file.metadata()?.is_file() {
@@ -241,6 +257,36 @@ pub(crate) fn fixture_directory_acl(path: &Path, grants: &str) {
     create_directory_acl(path, grants).unwrap();
 }
 
+#[test]
+fn access_predicates_check_denials_without_opening_file_data() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture_directory_acl(&dir.path().join("restricted"), "(D;;0x2;;;WD)");
+    // No other handle may open the file for data while this handle is live.
+    let _exclusive = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(dir.path().join("exclusive"))
+        .unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    for (code, expected) in [
+        ("test -w restricted", 1),
+        ("test -r restricted", 0),
+        ("[[ -r exclusive && -w exclusive ]]", 0),
+        ("test -r missing", 1),
+    ] {
+        assert_eq!(
+            session
+                .shell
+                .evaluate(code.as_bytes(), "test", &fds)
+                .unwrap(),
+            expected,
+            "{code}"
+        );
+    }
+}
+
 pub(crate) fn create_cache_dir(path: &Path) -> io::Result<()> {
     create_directory_acl(path, "")
 }
@@ -265,6 +311,95 @@ pub(crate) fn file_access(
     follow: bool,
 ) -> io::Result<(u32, u32, u32)> {
     path_access(path, follow, false)
+}
+
+// AccessCheck takes an impersonation token. Only fall back to the process
+// when the caller is not impersonating anyone.
+fn effective_token() -> io::Result<OwnedHandle> {
+    // SAFETY: each successful token call transfers one fresh handle, wrapped
+    // before any fallible work. The thread and process pseudo-handles are borrowed.
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
+                return Err(error);
+            }
+            let mut process = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut process) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let process = OwnedHandle::from_raw_handle(process);
+            if DuplicateToken(process.as_raw_handle(), SecurityIdentification, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+pub(crate) fn check_access(path: &Path, write: bool) -> io::Result<()> {
+    let file = File::options()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if write && meta.is_file() && meta.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let token = effective_token()?;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    // FILE_READ_DATA and FILE_WRITE_DATA are the same bits as listing a
+    // directory and creating a child file, respectively.
+    let desired = if write {
+        FILE_WRITE_DATA
+    } else {
+        FILE_READ_DATA
+    };
+    // SAFETY: both handles stay live. GetSecurityInfo allocates the descriptor
+    // guarded through AccessCheck. All output buffers are sized for their types.
+    unsafe {
+        let mut sd = ptr::null_mut();
+        let rc = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let sd = Descriptor(sd);
+        let mut privileges = PRIVILEGE_SET::default();
+        let mut size = size_of::<PRIVILEGE_SET>() as u32;
+        let (mut granted, mut allowed) = (0, 0);
+        if AccessCheck(
+            sd.0,
+            token.as_raw_handle(),
+            desired,
+            &mapping,
+            &mut privileges,
+            &mut size,
+            &mut granted,
+            &mut allowed,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if allowed == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn ancestor_access(path: &Path) -> io::Result<(u32, u32, u32)> {

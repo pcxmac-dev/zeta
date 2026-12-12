@@ -3,7 +3,8 @@ use super::{Entry, History, now};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +24,16 @@ pub(super) struct Cursor {
     last: Option<Record>,
 }
 
-fn decode(data: &[u8]) -> Vec<Record> {
+// Bound both long commands and the per-record overhead of many tiny ones.
+const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HISTORY_RECORDS: usize = 1_000_000;
+
+fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<Vec<Record>> {
+    let mut data = Vec::new();
+    source.take(max_bytes + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max_bytes {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let mut records = vec![];
     let mut pending = vec![];
     for physical in data.split_inclusive(|&b| b == b'\n') {
@@ -66,6 +76,9 @@ fn decode(data: &[u8]) -> Vec<Record> {
                 },
             )
         });
+        if !text.is_empty() && records.len() >= max_records {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let mut command = Vec::with_capacity(text.len());
         let mut bytes = text.iter().copied();
         while let Some(b) = bytes.next() {
@@ -84,7 +97,7 @@ fn decode(data: &[u8]) -> Vec<Record> {
         }
         pending.clear();
     }
-    records
+    Ok(records)
 }
 
 fn encode(out: &mut impl Write, r: &Record, extended: bool) -> io::Result<()> {
@@ -106,65 +119,162 @@ fn encode(out: &mut impl Write, r: &Record, extended: bool) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
-// The stable OS lock serializes zeta writers across atomic replacements and
-// stale-lock recovery. Native zsh recognizes the transient .LOCK name.
+// The sidecar survives replacement. Lock an existing history file too, so
+// hard links with different sidecar names cannot append concurrently.
 struct HistoryLock {
-    marker: std::path::PathBuf,
+    path: PathBuf,
+    file: Option<File>,
+    marker: PathBuf,
+    marker_file: File,
     _guard: File,
 }
-impl Drop for HistoryLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.marker);
+
+#[cfg(unix)]
+fn same_history_file(a: &File, b: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+fn open_regular(path: &Path, write: bool, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(write)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || crate::fpath::linked(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history requires a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+impl HistoryLock {
+    fn owns_marker(&self) -> bool {
+        open_regular(&self.marker, false, false)
+            .and_then(|f| same_history_file(&self.marker_file, &f))
+            .unwrap_or(false)
+    }
+    fn validate(&self) -> io::Result<()> {
+        if self.owns_marker() {
+            match (self.file.as_ref(), open_regular(&self.path, false, false)) {
+                (Some(old), Ok(new)) if same_history_file(old, &new)? => return Ok(()),
+                (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                _ => {}
+            }
+        }
+        Err(io::Error::other("history destination or lock changed"))
+    }
+
+    fn publish(&mut self, file: tempfile::NamedTempFile) -> io::Result<()> {
+        self.validate()?;
+        if self.file.is_some() {
+            // MoveFileEx cannot replace an open destination. Retain the
+            // sidecar lock and marker until the rename has completed.
+            #[cfg(windows)]
+            drop(self.file.take());
+            file.persist(&self.path)?;
+        } else {
+            file.persist_noclobber(&self.path)?;
+        }
+        Ok(())
     }
 }
-fn lock(path: &Path) -> io::Result<HistoryLock> {
-    use std::time::{Duration, Instant};
-    let mut guard_name = path.as_os_str().to_owned();
-    guard_name.push(".zeta-lock");
-    let guard = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(guard_name)?;
-    guard.lock()?;
-    let mut marker = path.as_os_str().to_owned();
-    marker.push(".LOCK");
-    let marker = std::path::PathBuf::from(marker);
-    let wait = Instant::now();
-    loop {
-        match File::create_new(&marker) {
-            Ok(mut file) => {
-                let held = HistoryLock {
-                    marker,
-                    _guard: guard,
-                };
-                writeln!(file, "{}", std::process::id())?;
-                return Ok(held);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let m = match fs::symlink_metadata(&marker) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    other => other?,
-                };
-                if m.modified()?
-                    .elapsed()
-                    .is_ok_and(|age| age >= Duration::from_secs(10))
-                {
-                    match fs::remove_file(&marker) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                } else if wait.elapsed() > Duration::from_secs(12) {
-                    return Err(io::ErrorKind::TimedOut.into());
-                } else {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-            Err(e) => return Err(e),
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        if self.owns_marker() {
+            let _ = fs::remove_file(&self.marker);
         }
     }
+}
+
+fn pause(deadline: Instant) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    Ok(())
+}
+
+fn acquire(file: &File, deadline: Instant) -> io::Result<()> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => pause(deadline)?,
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn destination(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Ok(fs::canonicalize(parent)?.join(path.file_name().ok_or(e)?))
+        }
+        other => other,
+    }
+}
+
+fn lock(path: &Path, append: bool) -> io::Result<HistoryLock> {
+    lock_until(path, append, Instant::now() + Duration::from_secs(12))
+}
+
+fn lock_until(path: &Path, append: bool, deadline: Instant) -> io::Result<HistoryLock> {
+    let path = destination(path)?;
+    let mut guard_name = path.as_os_str().to_owned();
+    guard_name.push(".zeta-lock");
+    let guard = open_regular(Path::new(&guard_name), true, true)?;
+    acquire(&guard, deadline)?;
+    let mut marker = path.as_os_str().to_owned();
+    marker.push(".LOCK");
+    let marker = PathBuf::from(marker);
+    let marker_file = loop {
+        match File::create_new(&marker) {
+            Ok(file) => break file,
+            // A native writer may still be alive regardless of mtime.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => pause(deadline)?,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut held = HistoryLock {
+        path,
+        file: None,
+        marker,
+        marker_file,
+        _guard: guard,
+    };
+    writeln!(held.marker_file, "{}", std::process::id())?;
+    match open_regular(&held.path, append, false) {
+        Ok(file) => {
+            acquire(&file, deadline)?;
+            held.file = Some(file);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    held.validate()?;
+    Ok(held)
 }
 #[cfg(unix)]
 fn private_history(file: &File) -> io::Result<bool> {
@@ -176,7 +286,7 @@ fn private_history(file: &File) -> io::Result<bool> {
     Ok(meta.mode() & 0o077 == 0)
 }
 #[cfg(windows)]
-use crate::platform::private_history;
+use crate::platform::{private_history, same_history_file};
 
 fn private_temp(
     parent: &Path,
@@ -209,20 +319,29 @@ fn private_temp(
     Ok(temp)
 }
 
-fn load(path: &Path) -> io::Result<Vec<Record>> {
-    if let Ok(meta) = fs::metadata(path)
-        && !meta.is_file()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "history source must be a regular file",
-        ));
+fn load(file: Option<&File>) -> io::Result<Vec<Record>> {
+    let Some(file) = file else {
+        return Ok(Vec::new());
+    };
+    if file.metadata()?.len() > MAX_HISTORY_BYTES {
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
-    match fs::read(path) {
-        Ok(bytes) => Ok(decode(&bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e),
+    decode(file, MAX_HISTORY_BYTES, MAX_HISTORY_RECORDS)
+}
+
+// On Windows an append-only handle cannot truncate. The exclusive lock lets
+// us seek and write through the same validated read/write handle throughout.
+fn append_data(
+    mut file: &File,
+    data: &[u8],
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    let original = file.seek(SeekFrom::End(0))?;
+    if let Err(e) = file.write_all(data).and_then(|()| sync(file)) {
+        file.set_len(original)?;
+        return Err(e);
     }
+    Ok(())
 }
 
 impl History {
@@ -289,9 +408,9 @@ impl History {
             Err(e) => return Err(e),
             _ => {}
         }
-        let _guard = lock(path)?;
-        let records = load(path)?;
-        self.import(path, &records, incremental, false);
+        let held = lock(path, false)?;
+        let records = load(held.file.as_ref())?;
+        self.import(&held.path, &records, incremental, false);
         Ok(())
     }
     pub fn write_file(
@@ -303,17 +422,18 @@ impl History {
         if self.settings.save == 0 {
             return Ok(());
         }
-        let _guard = lock(path)?;
-        let mut records = if mode == WriteMode::Append {
-            load(path)?
+        let append = mode == WriteMode::Append;
+        let held = lock(path, append)?;
+        let mut records = if append {
+            load(held.file.as_ref())?
         } else {
             vec![]
         };
-        self.write_locked(path, &mut records, incremental, mode == WriteMode::Append)
+        self.write_locked(held, &mut records, incremental, append)
     }
     fn write_locked(
         &mut self,
-        path: &Path,
+        mut held: HistoryLock,
         records: &mut Vec<Record>,
         incremental: bool,
         append: bool,
@@ -333,32 +453,14 @@ impl History {
             return Ok(());
         }
         let keep = records.len().saturating_sub(self.settings.save);
-        let target = if path.is_symlink() {
-            fs::canonicalize(path)?
-        } else {
-            path.to_owned()
-        };
-        let metadata = match target.metadata() {
-            Ok(m) if m.is_file() => Some(m),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "history destination must be a regular file",
-                ));
-            }
-        };
-        let append_file = if append && keep == 0 && metadata.is_some() {
-            let file = OpenOptions::new().read(true).append(true).open(&target)?;
-            private_history(&file)?.then_some(file)
-        } else {
-            None
-        };
-        if let Some(mut file) = append_file {
-            let meta = file.metadata()?;
+        let target = &held.path;
+        if append
+            && keep == 0
+            && let Some(mut file) = held.file.as_ref()
+            && private_history(file)?
+        {
             let mut data = Vec::new();
-            if meta.len() > 0 {
+            if file.metadata()?.len() > 0 {
                 file.seek(SeekFrom::End(-1))?;
                 let mut last = [0];
                 file.read_exact(&mut last)?;
@@ -374,21 +476,17 @@ impl History {
             for r in &records[prior..] {
                 encode(&mut data, r, extended)?;
             }
-            if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
-                OpenOptions::new()
-                    .write(true)
-                    .open(&target)?
-                    .set_len(meta.len())?;
-                return Err(e);
-            }
+            held.validate()?;
+            append_data(file, &data, File::sync_data)?;
         } else {
+            let metadata = held.file.as_ref().map(File::metadata).transpose()?;
             let parent = target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             #[cfg(windows)]
             if metadata.is_some() {
-                crate::platform::check_history_replacement(&target)?;
+                crate::platform::check_history_replacement(target)?;
             }
             let mut file = private_temp(parent, metadata.as_ref())?;
             {
@@ -399,7 +497,7 @@ impl History {
                 out.flush()?;
             }
             file.as_file().sync_all()?;
-            file.persist(target)?;
+            held.publish(file)?;
         }
         for e in std::sync::Arc::make_mut(&mut self.entries) {
             if incremental && !e.temporary {
@@ -413,7 +511,7 @@ impl History {
                 r.elapsed = 0;
             }
         }
-        self.remember(path, &records[keep..]);
+        self.remember(&held.path, &records[keep..]);
         Ok(())
     }
     /// Import shared events and append a new interactive event under one file lock.
@@ -426,15 +524,15 @@ impl History {
         else {
             return Ok(self.record(command, start));
         };
-        let _guard = lock(&path)?;
-        let mut records = load(&path)?;
+        let held = lock(&path, self.settings.save > 0)?;
+        let mut records = load(held.file.as_ref())?;
         let mut staged = self.clone();
         if staged.settings.share {
-            staged.import(&path, &records, true, true);
+            staged.import(&held.path, &records, true, true);
         }
         let number = staged.record(command, start);
         if staged.settings.save > 0 {
-            staged.write_locked(&path, &mut records, true, true)?;
+            staged.write_locked(held, &mut records, true, true)?;
         }
         *self = staged;
         Ok(number)
@@ -459,6 +557,125 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn releasing_history_lock_preserves_another_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("hist.LOCK");
+        let held = lock(&dir.path().join("hist"), false).unwrap();
+        fs::rename(&marker, dir.path().join("old")).unwrap();
+        fs::write(&marker, b"peer").unwrap();
+        drop(held);
+        assert_eq!(fs::read(marker).unwrap(), b"peer");
+    }
+
+    #[test]
+    fn history_lock_deadline_preserves_old_native_markers_and_busy_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let marker = dir.path().join("hist.LOCK");
+        let sidecar = File::create_new(dir.path().join("hist.zeta-lock")).unwrap();
+        sidecar.lock().unwrap();
+        let blocked = || {
+            assert!(matches!(lock_until(&path, false, Instant::now()),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        };
+        blocked();
+        assert!(!marker.exists());
+        drop(sidecar);
+        fs::write(&marker, b"peer").unwrap();
+        File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+        blocked();
+        assert_eq!(fs::read(&marker).unwrap(), b"peer");
+    }
+
+    #[test]
+    fn history_append_rollback_uses_original_handle_after_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let moved = dir.path().join("moved");
+        fs::write(&path, b"old\n").unwrap();
+        let held = lock(&path, true).unwrap();
+        let err = append_data(held.file.as_ref().unwrap(), b"new\n", |_| {
+            fs::rename(&path, &moved).unwrap();
+            fs::write(&path, b"replacement\n").unwrap();
+            Err(io::Error::other("sync failed"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "sync failed");
+        drop(held);
+        assert_eq!(fs::read(moved).unwrap(), b"old\n");
+        assert_eq!(fs::read(path).unwrap(), b"replacement\n");
+    }
+
+    #[test]
+    fn history_file_locks_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"old\n").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        let held = lock(&path, true).unwrap();
+        assert!(matches!(lock_until(&alias, true, Instant::now()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        drop(held);
+        lock_until(&alias, true, Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn history_refuses_changed_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        fs::write(&path, b"old\n").unwrap();
+        let held = lock(&path, false).unwrap();
+        fs::rename(&path, dir.path().join("original")).unwrap();
+        fs::write(&path, b"replacement\n").unwrap();
+        let mut history = History::default();
+        history.settings.save = 2;
+        history.record(b"new", 1);
+        assert!(
+            history
+                .write_locked(held, &mut vec![], false, false)
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"replacement\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_symlink_uses_target_lock_and_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"old\n").unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let _held = lock(&alias, true).unwrap();
+        assert!(dir.path().join("hist.LOCK").exists());
+        assert!(dir.path().join("hist.zeta-lock").exists());
+        assert!(!dir.path().join("alias.LOCK").exists());
+    }
+
+    #[test]
+    fn history_decode_limits_input_and_record_count() {
+        let mut input = io::Cursor::new(b"x\ny\nz\n");
+        assert_eq!(
+            decode(&mut input, 4, 3).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(input.position(), 5);
+        input.rewind().unwrap();
+        assert_eq!(
+            decode(&mut input, 6, 2).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        input.rewind().unwrap();
+        assert_eq!(decode(input, 6, 3).unwrap().len(), 3);
+    }
+
     #[cfg(windows)]
     #[test]
     fn replacement_stays_private_under_an_inheritable_read_grant() {
@@ -573,11 +790,14 @@ mod tests {
         let mut bytes = vec![];
         encode(&mut bytes, &r, true).unwrap();
         assert_eq!(bytes, b": 123:6;: a\\\\\n\x83\xa3\\   \n");
-        assert_eq!(decode(&bytes), std::slice::from_ref(&r));
+        assert_eq!(
+            decode(&bytes[..], 100, 1).unwrap(),
+            std::slice::from_ref(&r)
+        );
         bytes.clear();
         encode(&mut bytes, &r, false).unwrap();
         assert!(bytes.starts_with(b"\\:"));
-        assert_eq!(decode(&bytes)[0].command, r.command);
+        assert_eq!(decode(&bytes[..], 100, 1).unwrap()[0].command, r.command);
     }
     #[test]
     fn simultaneous_appenders_do_not_lose_or_repeat_events() {
@@ -601,7 +821,7 @@ mod tests {
                 });
             }
         });
-        let rows = load(&path).unwrap();
+        let rows = load(Some(&File::open(&path).unwrap())).unwrap();
         assert_eq!(rows.len(), 32);
         assert_eq!(
             rows.into_iter()
@@ -612,15 +832,11 @@ mod tests {
         );
     }
     #[test]
-    fn native_lock_is_recovered_and_unterminated_records_stay_separate() {
+    fn unterminated_records_stay_separate_and_our_marker_is_released() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hist");
         fs::write(&path, b"old\\").unwrap();
         let marker = dir.path().join("hist.LOCK");
-        File::create_new(&marker)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
-            .unwrap();
         let mut h = History::default();
         h.settings.save = 2;
         h.record(b"new", 1);
@@ -658,7 +874,7 @@ mod tests {
         b.accept(b"four", 4).unwrap();
         b.save().unwrap();
         assert_eq!(
-            load(&path)
+            load(Some(&File::open(&path).unwrap()))
                 .unwrap()
                 .iter()
                 .map(|r| &*r.command)

@@ -1,12 +1,35 @@
 //! PATH directory indexes and the entries exposed by the shell's command hash.
 use super::*;
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     path::Path,
     sync::{Mutex, MutexGuard},
 };
 
 type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
+
+// Per PATH snapshot, including watched names, folded aliases and temporary
+// stem records. Never publish a partially enumerated directory.
+#[derive(Clone, Copy)]
+struct Budget {
+    records: usize,
+    bytes: usize,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            records: 256 * 1024,
+            bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+impl Budget {
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.records = self.records.checked_sub(1)?;
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(())
+    }
+}
 
 #[derive(Clone, Default)]
 struct Directory {
@@ -22,17 +45,18 @@ struct Directory {
     folded: Arc<Entries>,
 }
 impl Directory {
-    fn scan(&mut self, shell: &Shell<'_>) {
+    fn scan(&mut self, shell: &Shell<'_>, budget: &mut Budget) -> Option<()> {
         key_span!(Scan);
         let mut entries = Entries::new();
         #[cfg(windows)]
         let mut stems = BTreeMap::new();
         #[cfg(windows)]
-        let extensions = shell
-            .environment
-            .path_extensions()
-            .map(|s| s.trim_start_matches('.'))
-            .collect::<Vec<_>>();
+        let extensions = || {
+            shell
+                .environment
+                .path_extensions()
+                .map(|s| s.trim_start_matches('.'))
+        };
         let mut observed = HashSet::new();
         let (mut watch, listing) = self
             .relative
@@ -44,14 +68,12 @@ impl Directory {
                 |(watch, files)| (Some(watch), Ok(files)),
             );
         #[cfg(windows)]
-        if extensions
-            .iter()
-            .any(|ext| ext.contains(['/', '\\', ':', '.']))
-        {
+        if extensions().any(|ext| ext.contains(['/', '\\', ':', '.'])) {
             watch = None;
         }
         if let Ok(files) = listing {
             for file in files {
+                budget.charge(0)?;
                 let Ok(file) = file else {
                     watch = None;
                     continue;
@@ -61,12 +83,19 @@ impl Directory {
                 let path = self.path.join(&name);
                 if watch.is_some() {
                     #[cfg(unix)]
-                    observed.insert(name.as_encoded_bytes().into());
+                    {
+                        budget.charge(name.len())?;
+                        observed.insert(name.as_encoded_bytes().into());
+                    }
                     #[cfg(windows)]
                     {
-                        observed.insert(fold(name.as_encoded_bytes()));
+                        let key = fold(name.as_encoded_bytes());
+                        budget.charge(key.len())?;
+                        observed.insert(key);
                         if let Some(stem) = path.file_stem() {
-                            observed.insert(fold(stem.as_encoded_bytes()));
+                            let key = fold(stem.as_encoded_bytes());
+                            budget.charge(key.len())?;
+                            observed.insert(key);
                         }
                     }
                 }
@@ -81,9 +110,10 @@ impl Directory {
                 }
                 #[cfg(windows)]
                 {
-                    let rank = path.extension().and_then(OsStr::to_str).and_then(|ext| {
-                        extensions.iter().position(|s| ext.eq_ignore_ascii_case(s))
-                    });
+                    let rank = path
+                        .extension()
+                        .and_then(OsStr::to_str)
+                        .and_then(|ext| extensions().position(|s| ext.eq_ignore_ascii_case(s)));
                     let runnable = rank.is_some()
                         && file
                             .file_type()
@@ -93,6 +123,7 @@ impl Directory {
                     }
                     if let (true, Some(rank), Some(stem)) = (runnable, rank, path.file_stem()) {
                         let key = fold(stem.as_encoded_bytes());
+                        budget.charge(key.len() + stem.len() + path.as_os_str().len())?;
                         let candidate = stems
                             .entry(key)
                             .or_insert_with(|| (rank, stem.to_owned(), path.clone()));
@@ -101,28 +132,33 @@ impl Directory {
                         }
                     }
                 }
-                entries.insert(
-                    file.file_name().as_encoded_bytes().into(),
-                    word::directory_bytes(&path),
-                );
+                budget.charge(name.len() + path.as_os_str().len())?;
+                entries.insert(name.as_encoded_bytes().into(), word::directory_bytes(&path));
             }
         } else {
             watch = None;
         }
+        if !self.scanned {
+            #[cfg(windows)]
+            {
+                for (_, (_, stem, path)) in stems {
+                    budget.charge(stem.len() + path.as_os_str().len())?;
+                    entries.insert(stem.as_encoded_bytes().into(), word::directory_bytes(&path));
+                }
+                let mut folded = Entries::new();
+                for (k, v) in &entries {
+                    let key = fold(k);
+                    budget.charge(key.len() + v.len())?;
+                    folded.insert(key, v.clone());
+                }
+                self.folded = Arc::new(folded);
+            }
+            self.entries = Arc::new(entries);
+            self.scanned = true;
+        }
         self.watch = watch;
         self.observed = Arc::new(observed);
-        if self.scanned {
-            return;
-        }
-        self.scanned = true;
-        #[cfg(windows)]
-        {
-            for (_, (_, stem, path)) in stems {
-                entries.insert(stem.as_encoded_bytes().into(), word::directory_bytes(&path));
-            }
-            self.folded = Arc::new(entries.iter().map(|(k, v)| (fold(k), v.clone())).collect());
-        }
-        self.entries = Arc::new(entries);
+        Some(())
     }
     fn can_exclude(&self, key: &[u8]) -> bool {
         // Windows accepts short names and normalizes some filename spellings.
@@ -158,18 +194,26 @@ fn fold(name: &[u8]) -> Vec<u8> {
 
 #[derive(Clone, Default)]
 struct Table {
-    path: Option<OsString>,
-    extensions: Option<OsString>,
+    path: Option<Arc<OsStr>>,
+    extensions: Option<Arc<OsStr>>,
     relative_to: Option<PathBuf>,
     executables_only: bool,
     directories: Shared<Vec<Directory>>,
-    #[cfg(windows)]
-    lookup: Option<platform::PathLookup>,
+    budget: Budget,
+    exhausted: bool,
+    found_budget: Budget,
     // Indexing a directory and publishing it in the hash are separate operations.
     visible: usize,
     named: Arc<Entries>,
     found: Arc<Entries>,
     removed: Arc<BTreeMap<Vec<u8>, usize>>,
+}
+#[derive(Clone, Copy)]
+enum Index<'a> {
+    Refresh,
+    Visible,
+    All,
+    Until(&'a [u8]),
 }
 #[derive(Default)]
 pub(super) struct CommandTable(Mutex<Option<Table>>);
@@ -198,8 +242,15 @@ impl Table {
                 table.relative_to = Some(sh.cwd.clone());
             }
             if seen.insert(path.to_owned()) {
+                let path = sh.cwd.join(path);
+                if table.directories.len() >= 4096
+                    || table.budget.charge(path.as_os_str().len()).is_none()
+                {
+                    table.exhausted = true;
+                    break;
+                }
                 table.directories.push(Directory {
-                    path: sh.cwd.join(path),
+                    path,
                     relative,
                     ..Default::default()
                 });
@@ -207,12 +258,38 @@ impl Table {
         }
         table
     }
-    fn index_visible(&mut self, sh: &Shell<'_>) {
+    fn index(&mut self, sh: &Shell<'_>, mode: Index<'_>) {
+        if self.exhausted {
+            return;
+        }
+        let target = match mode {
+            Index::Until(key) => {
+                let start = self.removed.get(key).copied().unwrap_or(0);
+                #[cfg(windows)]
+                let key = fold(key);
+                Some((start, key))
+            }
+            _ => None,
+        };
         for i in 0..self.visible {
-            if !self.directories[i].scanned
-                && !(cfg!(unix) && self.directories[i].relative.is_some())
+            let dir = &self.directories[i];
+            if cfg!(unix) && dir.relative.is_some() {
+                continue;
+            }
+            let scan = match mode {
+                // Do not prefetch a remote suffix just because ZLE started.
+                Index::Refresh => dir.watch.as_ref().is_some_and(|w| w.changed()),
+                _ => !dir.scanned,
+            };
+            if scan && self.directories[i].scan(sh, &mut self.budget).is_none() {
+                self.exhausted = true;
+                break;
+            }
+            if let Some((start, key)) = &target
+                && i >= *start
+                && self.directories[i].lookup(key).is_some()
             {
-                self.directories[i].scan(sh);
+                break;
             }
         }
     }
@@ -228,28 +305,24 @@ impl Table {
             {
                 self.visible = self.visible.max(i + 1);
             }
-            if self.directories[i].relative.is_none() {
+            if self.directories[i].relative.is_none()
+                && self
+                    .found_budget
+                    .charge(key.len() + path.as_os_str().len())
+                    .is_some()
+            {
                 Arc::make_mut(&mut self.found).insert(key.into(), word::directory_bytes(path));
             }
         }
     }
     fn executable(&self, sh: &Shell<'_>, name: &OsStr) -> Option<PathBuf> {
         key_span!(PathSearch);
-        #[cfg(windows)]
-        if Path::new(name).file_name() == Some(name)
-            && let Some(lookup) = &self.lookup
-        {
-            let directories = self.directories.clone();
-            let key = fold(name.as_encoded_bytes());
-            if let Ok(result) =
-                lookup.find(name, Arc::new(move |i| directories[i].can_exclude(&key)))
-            {
-                return result;
+        if Path::new(name).file_name() == Some(name) {
+            if self.exhausted {
+                return sh.environment.search_path().find_map(|dir| {
+                    platform::probe_directory(&sh.cwd.join(dir), name, &sh.environment)
+                });
             }
-        }
-        if Path::new(name).file_name() == Some(name)
-            && self.directories.iter().any(|d| d.watch.is_some())
-        {
             #[cfg(windows)]
             let folded = fold(name.as_encoded_bytes());
             #[cfg(windows)]
@@ -316,63 +389,63 @@ impl Shell<'_> {
                     };
                 }
             }
-            #[cfg(windows)]
-            {
-                t.lookup = None;
-            }
             t.relative_to = Some(self.cwd.clone());
         }
         table
     }
-    pub(super) fn index_interactive_commands(&self) {
-        if self.options.contains("hashlistall") {
+    fn index_commands(&self, mode: Index<'_>) {
+        let mut snapshot = {
             let mut guard = self.command_table();
             let table = guard.as_mut().unwrap();
-            #[cfg(windows)]
-            if table.lookup.is_none() && table.directories.len() >= 8 {
-                let dirs = table
-                    .directories
-                    .iter()
-                    .map(|dir| dir.path.clone())
-                    .collect::<Vec<_>>();
-                table.lookup = platform::PathLookup::new(&dirs, &self.environment);
+            if matches!(mode, Index::All | Index::Until(_)) {
+                table.visible = table.directories.len();
             }
-            for i in 0..table.directories.len() {
-                if (!table.directories[i].scanned
-                    || table.directories[i]
-                        .watch
-                        .as_ref()
-                        .is_some_and(|w| w.changed()))
-                    && !(cfg!(unix) && table.directories[i].relative.is_some())
-                {
-                    table.directories[i].scan(self);
-                }
+            table.clone()
+        };
+        // Poll watches and enumerate outside the mutex. Publish only over
+        // the same version; leave explicit hashes and live hits alone.
+        let original = snapshot.directories.clone();
+        snapshot.index(self, mode);
+        if !Arc::ptr_eq(&original.0, &snapshot.directories.0) {
+            let mut guard = self.command_table();
+            let table = guard.as_mut().unwrap();
+            if Arc::ptr_eq(&original.0, &table.directories.0) {
+                table.directories = snapshot.directories;
+                table.budget = snapshot.budget;
+                table.exhausted = snapshot.exhausted;
             }
+        }
+    }
+    pub(super) fn index_interactive_commands(&self) {
+        if self.options.contains("hashlistall") {
+            self.index_commands(Index::Refresh);
         }
     }
     pub(super) fn command_paths(&self) -> Entries {
-        let mut guard = self.command_table();
-        let t = guard.as_mut().unwrap();
-        if self.options.contains("hashlistall") {
-            t.visible = t.directories.len();
-        }
-        t.index_visible(self);
-        t.list()
+        self.index_commands(if self.options.contains("hashlistall") {
+            Index::All
+        } else {
+            Index::Visible
+        });
+        self.command_table().as_ref().unwrap().list()
     }
     pub(super) fn command_parameter(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut guard = self.command_table();
-        let t = guard.as_mut().unwrap();
+        let mut t = self.command_table().as_ref()?.clone();
         if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
             return Some(p.clone());
         }
         if self.options.contains("hashlistall") {
-            t.visible = t.directories.len();
-            t.index_visible(self);
-            return t.indexed(key);
+            self.index_commands(Index::Until(key));
+            t = self.command_table().as_ref()?.clone();
+            let hit = t.indexed(key);
+            if hit.is_some() || !t.exhausted || t.removed.contains_key(key) {
+                return hit;
+            }
         }
         let path = t.executable(self, word::native(key).ok()?)?;
+        drop(t);
         if self.options.contains("hashcmds") {
-            t.record(self, key, &path);
+            self.command_table().as_mut()?.record(self, key, &path);
         }
         Some(word::directory_bytes(&path))
     }
@@ -386,8 +459,7 @@ impl Shell<'_> {
             env.use_default_path = default_path;
             return platform::find_executable(name, &self.cwd, &env);
         }
-        let mut guard = self.command_table();
-        let t = guard.as_mut().unwrap();
+        let t = self.command_table().as_ref()?.clone();
         let key = name.as_encoded_bytes();
         if let Some(value) = t.named.get(key) {
             let path = self.cwd.join(word::native(value).ok()?);
@@ -415,8 +487,9 @@ impl Shell<'_> {
             }
         }
         let path = t.executable(self, name)?;
+        drop(t);
         if self.options.contains("hashcmds") || self.options.contains("correct") {
-            t.record(self, key, &path);
+            self.command_table().as_mut()?.record(self, key, &path);
         }
         Some(path)
     }
@@ -439,18 +512,18 @@ impl Shell<'_> {
             Ok(())
         };
         let remove = cmd == "unhash";
-        let mut guard = self.command_table();
-        let table = guard.as_mut().unwrap();
-        if flags.contains(&b'f') {
-            table.visible = table.directories.len();
-        }
-        table.index_visible(self);
+        self.index_commands(if flags.contains(&b'f') {
+            Index::All
+        } else {
+            Index::Visible
+        });
         if args.is_empty() {
             if remove {
                 return Err(Fault::error("not enough arguments"));
             }
             if !flags.contains(&b'f') {
-                for (k, v) in table.list() {
+                let entries = self.command_table().as_ref().unwrap().list();
+                for (k, v) in entries {
                     show(&k, &v)?;
                 }
             }
@@ -458,15 +531,16 @@ impl Shell<'_> {
         let mut status = 0;
         for arg in args {
             if flags.contains(&b'm') || remove {
+                let entries = self.command_table().as_ref().unwrap().list();
                 let matches = if flags.contains(&b'm') {
                     let pat = self.compile_pattern(arg)?;
-                    table
-                        .list()
+                    entries
                         .into_iter()
                         .filter(|(k, _)| pat.matches(k))
                         .collect::<Vec<_>>()
                 } else {
-                    table.list().remove_entry(arg).into_iter().collect()
+                    let mut entries = entries;
+                    entries.remove_entry(arg).into_iter().collect()
                 };
                 if matches.is_empty() && remove {
                     if let Ok(mut err) = platform::file(fds, 2) {
@@ -480,6 +554,8 @@ impl Shell<'_> {
                 }
                 for (k, v) in matches {
                     if remove {
+                        let mut guard = self.command_table();
+                        let table = guard.as_mut().unwrap();
                         Arc::make_mut(&mut table.named).remove(&k);
                         Arc::make_mut(&mut table.found).remove(&k);
                         Arc::make_mut(&mut table.removed).insert(k, table.visible);
@@ -490,21 +566,29 @@ impl Shell<'_> {
             } else {
                 let (key, value) = if let Some(pos) = arg.iter().position(|&b| b == b'=') {
                     let (key, value) = (&arg[..pos], arg[pos + 1..].to_vec());
+                    let mut guard = self.command_table();
+                    let table = guard.as_mut().unwrap();
                     Arc::make_mut(&mut table.named).insert(key.to_vec(), value.clone());
                     Arc::make_mut(&mut table.removed).remove(key);
                     (key, value)
-                } else if let Some(value) = table
-                    .named
-                    .get(arg)
-                    .or_else(|| table.found.get(arg))
-                    .cloned()
-                    .or_else(|| table.indexed(arg))
-                {
+                } else if let Some(value) = {
+                    let guard = self.command_table();
+                    let table = guard.as_ref().unwrap();
+                    table
+                        .named
+                        .get(arg)
+                        .or_else(|| table.found.get(arg))
+                        .cloned()
+                        .or_else(|| table.indexed(arg))
+                } {
                     (arg.as_slice(), value)
                 } else if let Some(path) =
                     platform::hash_executable(word::native(arg)?, &self.environment)
                 {
-                    table.record(self, arg, &path);
+                    self.command_table()
+                        .as_mut()
+                        .unwrap()
+                        .record(self, arg, &path);
                     (arg.as_slice(), word::directory_bytes(&path))
                 } else {
                     if let Ok(mut err) = platform::file(fds, 2) {
@@ -538,6 +622,94 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn oversized_path_index_discards_partial_data_and_uses_live_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["early", "later"] {
+            let path = tmp.path().join(dir);
+            fs::create_dir(&path).unwrap();
+            tool(&path.join("same.EXE"));
+            tool(&path.join("other.EXE"));
+        }
+        let late = tmp.path().join("later/last.EXE");
+        tool(&late);
+        for budget in [
+            Budget {
+                records: 1,
+                bytes: 4096,
+            },
+            Budget {
+                records: 100,
+                bytes: 1,
+            },
+        ] {
+            let fds = Descriptors::new();
+            let mut session = Interactive::with_io(tmp.path().into(), fds.clone(), false).unwrap();
+            let sh = &mut session.shell;
+            sh.evaluate(
+                b"path=($PWD/early $PWD/later); setopt hashlistall hashcmds",
+                "test",
+                &fds,
+            )
+            .unwrap();
+            {
+                let mut guard = sh.command_table();
+                let table = guard.as_mut().unwrap();
+                table.budget = budget;
+                table.found_budget = Budget {
+                    records: 0,
+                    bytes: 0,
+                };
+            }
+            assert!(sh.command_paths().is_empty());
+            assert_eq!(
+                sh.find_command(OsStr::new("same.EXE"), false),
+                Some(tmp.path().join("early/same.EXE"))
+            );
+            assert_eq!(
+                sh.command_parameter(b"last.EXE"),
+                Some(word::directory_bytes(&late))
+            );
+            let guard = sh.command_table();
+            let table = guard.as_ref().unwrap();
+            assert!(table.exhausted && table.found.is_empty());
+            for dir in table.directories.iter() {
+                assert!(dir.entries.is_empty() && dir.observed.is_empty() && dir.watch.is_none());
+                #[cfg(windows)]
+                assert!(dir.folded.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn early_local_hits_do_not_scan_or_probe_the_path_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        tool(&tmp.path().join("local.EXE"));
+        tool(&tmp.path().join("listed.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(tmp.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"path=($PWD $PWD/b $PWD/c $PWD/d $PWD/e $PWD/f $PWD/g $PWD/h); setopt hashlistall",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        sh.index_interactive_commands();
+        platform::PATH_PROBES.set(0);
+        assert_eq!(
+            sh.find_command(OsStr::new("local.EXE"), false),
+            Some(tmp.path().join("local.EXE"))
+        );
+        assert_eq!(platform::PATH_PROBES.get(), 1);
+        assert!(sh.command_parameter(b"listed.EXE").is_some());
+        let guard = sh.command_table();
+        let dirs = &guard.as_ref().unwrap().directories;
+        assert_eq!(dirs.len(), 8);
+        assert!(dirs[0].scanned);
+        assert!(dirs[1..].iter().all(|d| !d.scanned));
     }
 
     #[test]

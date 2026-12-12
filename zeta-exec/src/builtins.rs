@@ -2751,10 +2751,8 @@ impl Shell<'_> {
                     b"-d" => path.is_dir(),
                     b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
                     b"-L" | b"-h" => path.is_symlink(),
-                    b"-r" if path.is_dir() => path.read_dir().is_ok(),
-                    b"-r" => std::fs::File::open(path).is_ok(),
+                    b"-r" | b"-w" => platform::check_access(&path, op == b"-w").is_ok(),
                     b"-x" => platform::executable(&path, &self.environment),
-                    b"-w" => path.metadata().is_ok_and(|m| !m.permissions().readonly()),
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");
                         let (name, invert) = option_key(&key);

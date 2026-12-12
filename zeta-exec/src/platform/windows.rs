@@ -1,9 +1,11 @@
 use super::*;
 mod permissions;
 pub(crate) use permissions::{
-    ancestor_access, file_access, handle_access, identity, identity_name,
+    ancestor_access, check_access, file_access, handle_access, identity, identity_name,
 };
-pub(crate) use permissions::{check_history_replacement, create_private_history, private_history};
+pub(crate) use permissions::{
+    check_history_replacement, create_private_history, private_history, same_history_file,
+};
 pub(crate) use permissions::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,
 };
@@ -318,73 +320,6 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
     })
 }
 
-// Long interactive PATHs include network and redirected directories. Query
-// independent ranges concurrently, retaining PATH and PATHEXT precedence.
-type LookupReply = std::sync::mpsc::Sender<Option<(usize, PathBuf)>>;
-type Exclude = Arc<dyn Fn(usize) -> bool + Send + Sync>;
-type LookupRequest = (Arc<OsStr>, Exclude, LookupReply);
-
-#[derive(Clone)]
-pub(crate) struct PathLookup(Arc<Vec<std::sync::mpsc::Sender<LookupRequest>>>);
-impl PathLookup {
-    pub(crate) fn new(dirs: &[PathBuf], env: &Environment) -> Option<Self> {
-        if dirs.len() < 8 {
-            return None;
-        }
-        let mut senders = Vec::new();
-        // Adjacent entries often share the same slow or restricted volume.
-        // Stripe them across workers and return their original PATH positions.
-        for offset in 0..8 {
-            let dirs: Vec<_> = dirs
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .step_by(8)
-                .map(|(rank, path)| (rank, path.clone()))
-                .collect();
-            let env = env.clone();
-            let (tx, rx) = std::sync::mpsc::channel::<LookupRequest>();
-            std::thread::Builder::new()
-                .name("zeta-path".into())
-                .spawn(move || {
-                    for (name, exclude, reply) in rx {
-                        let bare = bare_command(&name, &env);
-                        let found = dirs.iter().find_map(|(rank, dir)| {
-                            if exclude(*rank) {
-                                return None;
-                            }
-                            find_in_directory(dir, &name, &env, bare).map(|path| (*rank, path))
-                        });
-                        let _ = reply.send(found);
-                    }
-                })
-                .ok()?;
-            senders.push(tx);
-        }
-        Some(Self(Arc::new(senders)))
-    }
-
-    pub(crate) fn find(&self, name: &OsStr, exclude: Exclude) -> io::Result<Option<PathBuf>> {
-        let name = Arc::<OsStr>::from(name);
-        let (reply, results) = std::sync::mpsc::channel();
-        for worker in self.0.iter() {
-            worker
-                .send((name.clone(), exclude.clone(), reply.clone()))
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        }
-        drop(reply);
-        let mut found = None;
-        for _ in self.0.iter() {
-            if let Some((rank, path)) = results.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
-                && found.as_ref().is_none_or(|(first, _)| rank < *first)
-            {
-                found = Some((rank, path));
-            }
-        }
-        Ok(found.map(|(_, path)| path))
-    }
-}
-
 #[test]
 fn indexed_lookup_probes_live_files_in_path_then_suffix_order() {
     let tmp = tempfile::tempdir().unwrap();
@@ -396,13 +331,13 @@ fn indexed_lookup_probes_live_files_in_path_then_suffix_order() {
     }
     let mut env = Environment::default();
     env.set("PATHEXT", OsStr::new(".CMD;.EXE"));
-    let lookup = PathLookup::new(&dirs, &env).unwrap();
+    env.set("PATH", &std::env::join_paths(&dirs).unwrap());
     let name = OsStr::new("lookup");
-    assert!(lookup.find(name, Arc::new(|_| false)).unwrap().is_none());
+    assert!(find_executable(name, tmp.path(), &env).is_none());
     for (rank, suffix) in [(8, "CMD"), (1, "EXE"), (1, "CMD")] {
         let path = dirs[rank].join(format!("lookup.{suffix}"));
         std::fs::write(&path, []).unwrap();
-        assert_eq!(lookup.find(name, Arc::new(|_| false)).unwrap(), Some(path));
+        assert_eq!(find_executable(name, tmp.path(), &env), Some(path));
     }
 }
 #[cfg(test)]
