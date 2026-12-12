@@ -280,6 +280,12 @@ struct Runtime {
     widgets: Shared<BTreeMap<String, Vec<u8>>>,
     completion_widgets: Shared<BTreeMap<String, (String, Vec<u8>)>>,
     editor: Option<Shared<zle::Editor>>,
+    // Width and height last reported by the terminal. Reset-prompt expands
+    // against this after a widget unsets COLUMNS.
+    terminal_size: Option<(usize, usize)>,
+    // Previous keymap when a main-loop builtin changed it and the hook has
+    // not run yet. Widget code runs the hook before it returns.
+    pending_keymap: Option<String>,
     buffer_stack: Vec<(Vec<u8>, usize)>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
@@ -778,6 +784,8 @@ fn runtime_from_environment(
         widgets: Default::default(),
         completion_widgets: Default::default(),
         editor: None,
+        terminal_size: None,
+        pending_keymap: None,
         buffer_stack: vec![],
         history: history::History::default(),
         history_stack: vec![],

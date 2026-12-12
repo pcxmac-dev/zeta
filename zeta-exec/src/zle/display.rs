@@ -939,6 +939,12 @@ impl Display {
             if old_width > metrics.col && metrics.col < next.width {
                 out.push_str("\x1b[K");
             }
+            // The last column wraps or sticks. CR returns to column 0 of this
+            // row before the next relative move, as zsh does for indent 0.
+            if end_col >= next.width {
+                out.push('\r');
+                self.at = (i, 0);
+            }
         }
         self.go(&mut out, next.cursor);
         self.last = next;
