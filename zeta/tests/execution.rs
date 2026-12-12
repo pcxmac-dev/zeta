@@ -57,7 +57,12 @@ fn check(out: Output, status: i32, stdout: &[u8]) {
         "{:?}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(out.stdout, stdout);
+    assert_eq!(
+        out.stdout,
+        stdout,
+        "stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.stderr.is_empty(), "{:?}", out.stderr);
 }
 
@@ -230,7 +235,7 @@ fn background_job_owns_file_substitutions_until_wait() {
 fn background_file_substitution_is_cleaned_after_the_launching_shell_exits() {
     let dir = tempdir().unwrap();
     let code = r#"zeta -f -c 'repeat 10000; do [[ -e ready ]] && break; done
-        [[ -e ready ]] || exit 1
+        [[ -e ready ]] || { print -u2 "ready not seen: $(print -r -- *)"; exit 1 }
         print -r -- "$1" >name; <"$1"' reader =(print bg) &"#;
     let mut shell = shell_command()
         .args(["-f", "-c", code])
