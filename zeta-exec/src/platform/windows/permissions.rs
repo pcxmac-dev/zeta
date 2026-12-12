@@ -35,10 +35,30 @@ fn user_token() -> io::Result<&'static [usize]> {
     if let Some(buf) = TOKEN.get() {
         return Ok(buf);
     }
-    let buf = read_user_token()?;
+    let buf = read_token(TokenUser)?;
     Ok(TOKEN.get_or_init(|| buf))
 }
-fn read_user_token() -> io::Result<Vec<usize>> {
+/// The owner this process stamps on what it creates: the user, or for an
+/// elevated administrator usually BUILTIN\Administrators.
+fn default_owner() -> io::Result<PSID> {
+    static TOKEN: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    let buf = match TOKEN.get() {
+        Some(buf) => buf,
+        None => {
+            let buf = read_token(TokenOwner)?;
+            TOKEN.get_or_init(|| buf)
+        }
+    };
+    // SAFETY: TOKEN_OWNER points into the same stationary allocation.
+    Ok(unsafe { (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner })
+}
+/// A private file must be ours: owned by this user, or by the default owner
+/// the token gives new objects (an elevated administrator's own files).
+fn owner_is_ours(owner: PSID, user: PSID, default: PSID) -> bool {
+    // SAFETY: every non-null SID here is a valid SID for the call's duration.
+    !owner.is_null() && unsafe { EqualSid(owner, user) != 0 || EqualSid(owner, default) != 0 }
+}
+fn read_token(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
     unsafe {
         let mut token = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -46,20 +66,14 @@ fn read_user_token() -> io::Result<Vec<usize>> {
         }
         let token = OwnedHandle::from_raw_handle(token);
         let mut size = 0;
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            ptr::null_mut(),
-            0,
-            &mut size,
-        );
+        GetTokenInformation(token.as_raw_handle(), class, ptr::null_mut(), 0, &mut size);
         if size == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut buf = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
         if GetTokenInformation(
             token.as_raw_handle(),
-            TokenUser,
+            class,
             buf.as_mut_ptr().cast(),
             size,
             &mut size,
@@ -212,7 +226,7 @@ pub(crate) fn private_acl(file: &File, require_protected: bool) -> io::Result<bo
             return Err(io::Error::last_os_error());
         }
         let current = (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        if owner.is_null() || EqualSid(owner, current) == 0 {
+        if !owner_is_ours(owner, current, default_owner()?) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if acl.is_null() || require_protected && control & SE_DACL_PROTECTED == 0 {
@@ -518,4 +532,34 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
         }
         Ok((id(owner), id(group), mode))
     }
+}
+
+#[test]
+fn an_elevated_default_owner_is_ours_and_other_owners_are_not() {
+    fn well_known(kind: WELL_KNOWN_SID_TYPE) -> Vec<usize> {
+        let mut buf = vec![0usize; 16];
+        let mut size = (buf.len() * size_of::<usize>()) as u32;
+        // SAFETY: the buffer is writable for `size` bytes.
+        let ok = unsafe {
+            CreateWellKnownSid(kind, ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+        };
+        assert_ne!(ok, 0);
+        buf
+    }
+    let mut admins = well_known(WinBuiltinAdministratorsSid);
+    let mut system = well_known(WinLocalSystemSid);
+    let token = user_token().unwrap();
+    // SAFETY: TOKEN_USER's SID points into the stationary token buffer.
+    let user = unsafe { (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let (admins, system): (PSID, PSID) = (admins.as_mut_ptr().cast(), system.as_mut_ptr().cast());
+    assert!(owner_is_ours(user, user, user));
+    // Elevated: new files belong to Administrators, the token's default owner.
+    assert!(owner_is_ours(admins, user, admins));
+    // Not elevated: an Administrators-owned file is someone else's.
+    assert!(!owner_is_ours(admins, user, user));
+    assert!(!owner_is_ours(system, user, admins));
+    assert!(!owner_is_ours(ptr::null_mut(), user, admins));
+    // This process's default owner is its user or, when elevated, Administrators.
+    let default = default_owner().unwrap();
+    assert!(owner_is_ours(default, user, default));
 }

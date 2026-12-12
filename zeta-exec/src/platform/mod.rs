@@ -361,11 +361,7 @@ impl Environment {
             preferred_command: None,
             #[cfg(unix)]
             replace_process: false,
-            values: Arc::new(
-                env::vars_os()
-                    .map(|(name, value)| (Self::key(&name), (name, value)))
-                    .collect(),
-            ),
+            values: Arc::new(Self::imported(env::vars_os())),
             #[cfg(unix)]
             ignore_interrupt: false,
             #[cfg(unix)]
@@ -403,6 +399,21 @@ impl Environment {
             );
         }
         operation(None)
+    }
+    /// Windows keeps a variable's spelling, and shells started from
+    /// PowerShell or Explorer see `Path`. zsh's PATH (tied to `path`) must
+    /// still be the parameter `PATH`, so its name is canonical here.
+    fn imported(
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> BTreeMap<OsString, (OsString, OsString)> {
+        vars.into_iter()
+            .map(|(name, value)| {
+                let key = Self::key(&name);
+                #[cfg(windows)]
+                let name = if key == "PATH" { key.clone() } else { name };
+                (key, (name, value))
+            })
+            .collect()
     }
     fn key(name: &OsStr) -> OsString {
         #[cfg(windows)]
@@ -933,4 +944,19 @@ pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {
         path
     };
     Ok(path)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn inherited_path_takes_its_canonical_name_whatever_the_spelling() {
+    let values = Environment::imported([
+        (OsString::from("Path"), OsString::from(r"C:\bin")),
+        (OsString::from("Temp"), OsString::from(r"C:\tmp")),
+    ]);
+    assert_eq!(
+        values[OsStr::new("PATH")],
+        (OsString::from("PATH"), OsString::from(r"C:\bin"))
+    );
+    // Other names keep their spelling; only zsh's tied PATH is canonical.
+    assert_eq!(values[OsStr::new("TEMP")].0, OsString::from("Temp"));
 }
