@@ -1,109 +1,132 @@
-BASE=dd3c27890439cab060426967d4648d4315584542
-# T128 · Keep exec descriptors across loop passes
+BASE=51aee57dbaffe1b13afab989f1882a580c65a4b8
+# T129 · Relative PATH entries in the command hash
 
-The original `repeat 3` probe now prints `10 11 12`. On Windows, all 12
-regression checks failed against BASE and passed with the fix. The full
-workspace passed 555 tests with one ignored. The same two parity suites
-failed before and after the change.
+## Decision
+
+For an executable found only through `path=(.)`, zsh gives the following
+results. The Linux behavior in the reported pair was correct. The tests
+assumed that every successful search populated the hash.
+
+| Operation | Default `HASH_LIST_ALL` | After `unsetopt hashlistall` |
+| --- | --- | --- |
+| `command -v x` exit status | 0 | 0 |
+| `${+commands[x]}` | 0 | 1 |
+| `${commands[x]}` | Unset, expands empty | Live match |
+| Automatically stored in the hash | No | No |
 
 ## Reading
 
-I read `planning/AGENTS.md` first, then the T128 brief, the T127 report,
-`docs/T72.md`, `docs/T73.md` and the Windows CI fixture setup. I checked
-the list and compound evaluators, function calls, arithmetic functions,
-redirection and relay handling, Unix pipe reservation and the test fixtures.
-The initial checkout was clean on `codex/T128-loop-descriptors` and matched
-`origin/main` at BASE.
+I read `planning/AGENTS.md` first, then the brief, T128's report, the CI
+workflow, the command table, PATH probes, parameter expansion and tests.
+The clean `codex/T129-relative-commands` checkout matched `claude/T128-land`.
+The local `origin/main` still pointed to `dd3c278` without T128.
 
-## Cause
+I read the reference fork `pcxmac-dev/zsh` at
+`a37653f18db2cc0cc05378b3d6d21d95bcd6f7de`.
 
-Each invocation of `list_items` cloned its input and recorded the current
-descriptor revision. A pipeline could open or close a persistent descriptor
-and later items in that list would see the update. The next iteration cloned
-the loop's original input again. Its new revision already included the change,
-so it skipped the update. This also affected transfers between a condition
-and a body, successive case arms and `always` cleanup.
+- `Src/options.c:150–153` enables `HASHCMDS`, `HASHDIRS` and `HASHLISTALL`
+  by default. `Src/Modules/parameter.c:215–252` checks the existing node
+  first. On a miss, `getpmcommand` fills and retries with `HASHLISTALL`,
+  or calls `findcmd` with it off. A missing result is unset.
+  Lines 257–274 enumerate the same table.
+- `Src/hashtable.c:601–610,712–720` dispatches the fill through `hashdir`.
+  Lines 634–647 skip relative directories before opening them, including
+  before the Windows/Cygwin suffix handling at lines 685–701.
+  `Src/exec.c:1092–1102` classifies non-rooted names such as `.` and `bin`
+  as relative. It also checks for dot components in slash-rooted paths.
+- `Src/builtin.c:4146–4149` uses `findcmd` for external command discovery.
+  `Src/exec.c:993–995,1013–1046` allows earlier relative directories to
+  shadow a hashed location and searches the full path on a miss.
+  `hashcmd` at lines 1106–1139 only inserts from slash-rooted directories.
+  `Src/params.c:5319–5320` clears the command table on a path change.
 
-A separate snapshot supplies descriptors to user-defined math functions.
-An arithmetic loop step could reuse a descriptor opened in the body, and
-a body could miss a descriptor opened while evaluating the header.
+## What changed since December 10
 
-## Changes by file
+The tests date to `803dfe9` and `293b440`. In T108 on December 9,
+`fbe18fc` stopped probing the filesystem after a miss in the filled
+index with `HASH_LIST_ALL` on. Unix already omitted relative directories
+from that index. `3c2f554` retained them for live probes while skipping them
+during fill. Windows still scanned them, which hid the incorrect assertions.
 
-- `zeta-exec/src/lib.rs` runs the lists of a compound command in place on
-  that command's own descriptor table. Each pipeline still gets its own
-  redirections. The existing revision filter propagates only new persistent
-  changes, so an older binding cannot replace a temporary redirect. Functions
-  keep the existing call boundary. Loop headers refresh the math function
-  snapshot and apply any new persistent changes before evaluation continues.
-  Descriptor allocation and pipe reservation are unchanged.
-- `zeta-exec/src/tests.rs` adds eleven in-process cases. The test harness
-  starts with descriptors 0 through 2, independent of host descriptor numbers.
-- `zeta/tests/execution.rs` reserves a named descriptor before creating the
-  substitution pipe and frees it while the pipe is live. This guarantees a
-  free slot below the pipe. Allocation is bounded by the pipe number and
-  stops early on stalled progress. It must advance strictly past the pipe
-  and preserve the payload. Unix still passes the live `/dev/fd` path to
-  `cat`. Windows supports `< <(...)`, so it reads the redirected pipe by
-  number with `read`.
-- `REPORT.md` records the T128 handoff. The T127 report remains at BASE.
+The December 10 push `e08e492` and pre-T109 `db212eb` have identical
+`zeta-exec/src/commands.rs` and `tests.rs` blobs. At `e08e492`,
+`commands.rs:210–234,362–372` skips Unix relative entries and returns the
+indexed result. `tests.rs:2037–2045` parses the input directly and
+`lib.rs:586–594` disables the compile cache in unit tests.
 
-No dependencies, worker packet handling, PATH normalization, default-owner
-logic, CI steps or unrelated tests changed.
+T127 `27bcd66` did change the index on December 12, adding budgets and
+a live fallback on exhaustion. A lone `.` costs one directory record and
+the joined path length. Unix skips its contents entirely, so the runner's
+directory size cannot trigger that fallback. Exhaustion on a mixed PATH
+could expose a relative hit, which T129 covers separately.
+
+The December 10 Linux script `planning/logs/2026-12-09/T109/linux-t109-fix2.sh`
+ran timing and oracle comparisons. It did not run the Rust workspace tests.
+`planning/logs/2026-12-11/T113/linux-t113-stack2.out:24–29` shows both
+failures. The Linux rerun of `e08e492` itself in
+`planning/logs/2026-12-12/T127/linux-ws-main.log:1,19–23` shows the same
+pair with 400 passing in that test binary. This rules out a new regression
+in T127 or T128. GitHub Actions history was inaccessible from the sandbox
+and the permission request failed. The reported green run's exact job
+and revision remain unverified. I found no evidence of a runner change
+that would alter this lookup.
+
+## Changes
+
+- `zeta-exec/src/commands.rs` skips cwd-dependent directories during fill on
+  every platform. A relative hit cannot publish directories through
+  `HASH_DIRS` or undo an `unhash`. When the index runs out of budget, the
+  fallback checks bare names in absolute directories. With `HASH_LIST_ALL`
+  off, an existing indexed entry wins before a live search.
+- `zeta-exec/src/tests.rs` checks discovery and parameter presence separately,
+  including local PATH restoration and both option states. Two Windows
+  PATHEXT tests now use the absolute `$PWD` to exercise indexed suffix order.
+  The fixtures set PATHEXT explicitly. No dependencies changed.
+- `REPORT.md` records this handoff. The T128 report remains at BASE.
 
 ## Undo table
 
-I unpacked `git archive` of BASE under `target/T128-scratch/undo`, copied
-only the two updated test files into it and ran the focused commands below
-in both trees. Both undo commands exited 101. The fixed commands exited 0.
+I ran the original pair on Windows at BASE, where both passed. I then
+unpacked BASE under `target/T129-scratch/undo` and applied only the updated
+tests from both files. The seven focused tests exited 101 there and 0
+with the fix. The two PATHEXT controls passed in both runs.
 
-| Regression | BASE with updated tests | Fixed |
+| Test | BASE with updated tests | Fixed |
 | --- | --- | --- |
-| `repeat_keeps_exec_descriptors` | 10 10 10 | 10 11 12 |
-| `while_keeps_exec_descriptors` | 10 10 10 | 10 11 12 |
-| `until_keeps_exec_descriptors` | 10 10 10 | 10 11 12 |
-| `word_for_keeps_exec_descriptors` | 10 10 10 | 10 11 12 |
-| `arithmetic_for_keeps_exec_descriptors` | 10 10 10 | 10 11 12 |
-| `select_keeps_exec_descriptors` | 10 10 10 | 10 11 12 |
-| `later_pass_reads_and_closes_an_exec_descriptor` | Read and close of 10 failed | Read payload, closed 10, reused 10 |
-| `loop_condition_and_body_share_exec_descriptors` | Two writes to 10 failed | Wrote through 10 and 12 |
-| `loop_math_functions_share_exec_descriptors_with_the_body` | Step reused 10, header descriptors missing | Body and step used 10 through 13, later headers supplied 14 through 16 |
-| `function_exec_descriptors_outlive_temporary_loop_redirections` | Saved file contained 10 twice | Saved file contained 10, 11 and the post-loop write, outer output restored |
-| `compound_lists_share_exec_descriptors` | Bad descriptors 10, 11 and 12 | Branch, fallthrough and cleanup all wrote successfully |
-| `named_descriptors_skip_live_substitution_pipes` | Exited 1 with “named descriptor 10 failed to advance past pipe 11” | Exited 0 with `collide` |
+| `bare_command_lookup_and_commands_parameter_follow_the_shell_path` | Dot printed `0 1` | Dot prints `0 0`, live and absolute controls print `0 1` |
+| `local_command_path_controls_discovery_and_restores_the_outer_path` | Exit 1 | Exit 0, local discovery works and outer lookup misses |
+| `relative_path_hits_stay_out_of_the_hash_across_cd` | Live hit published entries | Hash stays empty until fill, relative command disappears after cd |
+| `relative_path_shadows_an_absolute_command_only_in_live_search` | Hash returned local file | Hash returns fixed file, live search finds local file |
+| `exhausted_hash_still_skips_relative_path_entries` | Fallback exposed local file | Only absolute candidate visible on fill |
+
+I also reversed three changes separately in scratch. Bypassing an existing
+indexed hit and clearing a removal on a relative hit each failed the
+shadowing test. Allowing pathname keys in the exhaustion fallback failed
+the budget test. All three runs exited 101. Restoring the fix passed all
+three new tests.
 
 ## Checks
 
-Windows x86_64, Rust 1.99.1, four test threads, offline Cargo and the zsh
-reference fixture at `a37653f18db2`. I redirected HOME, USERPROFILE, ZDOTDIR,
-APPDATA, LOCALAPPDATA, XDG directories and temporary directories to scratch.
-I cleared HISTFILE, SAVEHIST, ZETA_TRACE_KEYS, ZETA_NO_CACHE and FPATH.
-ZETA_ZSH_TEST_DIR selected the reference Test tree. ZETA_FPATH used the six
-directories in the WSL block below with Windows separators. No real shell
-profile or shell cache was used.
+Windows x86_64, Rust 1.99.1, four test threads, pinned zsh Test tree and
+the six function directories below. HOME, USERPROFILE, ZDOTDIR, app data,
+XDG and temp directories pointed into scratch. Cargo used a scratch copy
+of the locked registry archives and index entries. I cleared HISTFILE,
+SAVEHIST, ZETA_TRACE_KEYS, ZETA_NO_CACHE and FPATH for these runs.
 
-| Check | Windows result |
+| Command | Result |
 | --- | --- |
 | `cargo fmt --all --check` | Passed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings -W clippy::needless_range_loop` | Passed |
-| `cargo test -p zeta-exec --lib --locked --offline -- exec_descriptor` | 11 passed |
-| `cargo test -p zeta --test execution --locked --offline -- named_descriptors_skip_live_substitution_pipes` | 1 passed |
-| `cargo test --workspace --locked --offline` | BASE 543 passed, fixed 555 passed. Both had 0 failures and 1 ignored sibling plugin comparison. |
-| T72/T73 passing-suite union, final command below | BASE and fixed each passed 15 of 17, skipped 0, exited 1. `Y02compmatch` and `Y05describe` failed in both, as in T127. |
-
-Manual scratch CLI checks also returned `41 42 43` with 31 named descriptors
-already open. After reassignment, writes via the saved earlier number reached
-the first file and the new number wrote to the second. Nested loops with
-`continue` allocated 10 through 13. A subshell and its parent could each
-allocate 14 independently.
+| `cargo test -p zeta-exec --lib --locked --offline -- bare_command_lookup_and_commands_parameter_follow_the_shell_path local_command_path_controls_discovery_and_restores_the_outer_path relative_path command_hash_respects_suffix_precedence_and_path_assignments command_table_includes_extensionless_names_in_pathext_order` | 7 passed |
+| `cargo test --workspace --locked --offline` | 558 passed, 0 failed, 1 ignored sibling plugin comparison |
+| `git diff --check` | Passed |
+| Git Bash `bash -n` on the WSL block | Passed syntax check. The exact pair filter also selected and passed both tests on Windows. |
 
 ## WSL commands for Claude
 
-Linux execution is pending. In Bash, start in a Linux checkout containing
-the patch series. Set `ZETA_ZSH_TEST_DIR` to the absolute Test directory
-of the reference fork and use the offline Linux toolchain. The second pipe
-run passes extra open descriptors to the test process. The final command
-is the same 17-suite comparison used on Windows.
+Linux execution is pending. Start in the patched Linux checkout with
+`ZETA_ZSH_TEST_DIR` pointing to the absolute Test directory at the pinned
+revision. Use an offline toolchain and an executable temporary filesystem.
 
 ```bash
 (
@@ -111,37 +134,36 @@ is the same 17-suite comparison used on Windows.
   : "${ZETA_ZSH_TEST_DIR:?set the reference Test directory}"
   export ZETA_ZSH_TEST_DIR="${ZETA_ZSH_TEST_DIR%/}"
   ref="${ZETA_ZSH_TEST_DIR%/Test}"
-  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  cargo_src="${CARGO_HOME:-$HOME/.cargo}"
   export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-  export PATH="$CARGO_HOME/bin:$PATH"
+  export PATH="$cargo_src/bin:$PATH"
   scratch="$(mktemp -d)"
+  trap 'rm -rf -- "$scratch"' EXIT
+  export CARGO_HOME="$scratch/cargo" CARGO_NET_OFFLINE=true
+  mkdir -p "$CARGO_HOME/registry"
+  cp -a --reflink=auto "$cargo_src/registry/"{index,cache} "$CARGO_HOME/registry/"
   export HOME="$scratch" USERPROFILE="$scratch" ZDOTDIR="$scratch"
   export APPDATA="$scratch" LOCALAPPDATA="$scratch" XDG_CACHE_HOME="$scratch"
   export XDG_CONFIG_HOME="$scratch" XDG_DATA_HOME="$scratch" XDG_STATE_HOME="$scratch"
   export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
-  export CARGO_TARGET_DIR="$PWD/target" CARGO_NET_OFFLINE=true RUST_TEST_THREADS=4
+  export CARGO_TARGET_DIR="$PWD/target" RUST_TEST_THREADS=4
   unset HISTFILE SAVEHIST ZETA_TRACE_KEYS ZETA_NO_CACHE FPATH fpath
   export ZETA_FPATH="$ref/Functions/Misc:$ref/Functions/VCS_Info:$ref/Functions/VCS_Info/Backends:$ref/Completion:$ref/Completion/Base/Core:$ref/Completion/Base/Utility"
   cargo fmt --all --check
-  cargo clippy --workspace --all-targets --locked --offline -- -D warnings -W clippy::needless_range_loop
-  cargo test -p zeta-exec --lib --locked --offline -- exec_descriptor
-  cargo test -p zeta --test execution --locked --offline -- named_descriptors_skip_live_substitution_pipes
-  target/debug/zeta -f -c 'repeat 3 { exec {x}>/dev/null; print -n "$x " }; print'
-  (
-    for fd in {3..40}; do eval "exec $fd<>/dev/null"; done
-    target/debug/zeta -f -c 'repeat 3 { exec {x}>/dev/null; print -n "$x " }; print'
-    cargo test -p zeta --test execution --locked --offline -- named_descriptors_skip_live_substitution_pipes
-  )
+  cargo test -p zeta-exec --lib --locked --offline -- --exact \
+    tests::bare_command_lookup_and_commands_parameter_follow_the_shell_path \
+    tests::local_command_path_controls_discovery_and_restores_the_outer_path
+  cargo test -p zeta-exec --lib --locked --offline -- relative_path
   cargo test --workspace --locked --offline
-  cargo run -p xtask --locked --offline -- exec-corpus --suites A03quoting,A07control,B04read,B05eval,B06fc,B08shift,B10getopts,D05array,V02zregexparse,W01history,X01zleemacs,Y02compmatch,Y03arguments,Y04regexargs,Y05describe,Y06values,Y07call_program
+  cargo clippy --workspace --all-targets --locked --offline -- -D warnings -W clippy::needless_range_loop
 )
 ```
 
 ## Handoff
 
-The linked worktree denied `index.lock` and the approval request failed.
-I committed the fix and tests as `a07b361` and this report separately on
-`codex/T128-loop-descriptors` in the authorized private Git copy under
-`target/T128-git`. The linked branch remains at BASE with the changed
-files in the worktree. The ordered `git format-patch` series is in
-`target/T128-handoff/`. Nothing was pushed and no other branch was changed.
+The linked worktree refused `index.lock` and the approval request failed.
+The authorized private copy under `target/T129-git` holds the commits on
+`codex/T129-relative-commands`, starting with `fdeaab3` for the code and
+tests, followed by this report. The linked branch remains at BASE with
+the same edits in its working tree. The ordered patches are under
+`target/T129-handoff/`. Nothing was pushed. No other branch was changed.
