@@ -517,6 +517,12 @@ struct ExtraAutoloads {
     enabled: BTreeMap<usize, BTreeSet<String>>,
 }
 
+impl ExtraAutoloads {
+    fn is_empty(&self) -> bool {
+        self.autoload.is_empty() && self.shadowed.is_empty() && self.enabled.is_empty()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Modules {
     loaded: u32,
@@ -553,6 +559,11 @@ impl Modules {
     pub(crate) fn has_extra_autoloads(&self) -> bool {
         self.extra.is_some()
     }
+    fn prune_extra(&mut self) {
+        if self.extra.as_deref().is_some_and(ExtraAutoloads::is_empty) {
+            self.extra = None;
+        }
+    }
     pub(super) fn loaded_names(&self) -> impl Iterator<Item = &'static str> {
         let loaded = self.loaded;
         MODULES
@@ -582,6 +593,7 @@ impl Modules {
         {
             Arc::make_mut(extra).enabled.remove(&idx);
         }
+        self.prune_extra();
     }
     fn load(&mut self, name: &str, all: bool) -> bool {
         let Some(id) = module_id(name) else {
@@ -693,12 +705,12 @@ impl Modules {
                 {
                     self.enabled |= 1u128 << fid;
                 } else {
-                    let extra = Arc::make_mut(self.extra.as_mut().unwrap());
-                    extra
+                    Arc::make_mut(self.extra.as_mut().unwrap())
                         .enabled
                         .entry(param_idx)
                         .or_default()
                         .insert(f.clone());
+                    self.prune_extra();
                 }
             }
         } else if let Some(fid) = fid {
@@ -868,6 +880,7 @@ impl Shell<'_> {
                             removed = true;
                         }
                     }
+                    modules.prune_extra();
                     if !removed && !opt('i') {
                         return Err(Fault::error(format!("{name}: no such {label}")));
                     }
@@ -903,6 +916,7 @@ impl Shell<'_> {
                         extra.shadowed.remove(&feature);
                         extra.autoload.insert(feature, module.into());
                     }
+                    modules.prune_extra();
                 }
             }
             return Ok(0);
@@ -983,6 +997,7 @@ impl Shell<'_> {
                             {
                                 Arc::make_mut(extra).shadowed.insert(f.into());
                             }
+                            self.state.modules.prune_extra();
                         }
                     } else {
                         self.state.modules.enabled |= bit;
@@ -993,6 +1008,7 @@ impl Shell<'_> {
                             {
                                 Arc::make_mut(extra).shadowed.remove(f);
                             }
+                            self.state.modules.prune_extra();
                         }
                     }
                 }
@@ -1060,6 +1076,7 @@ impl Shell<'_> {
                         }
                     }
                 }
+                state.modules.prune_extra();
                 if module == "zsh/zutil" {
                     self.styles.clear();
                 }
@@ -1119,5 +1136,65 @@ mod tests {
         assert!(mods.resolve_feature(options_id));
         assert!(mods.is_enabled(options_id));
         assert!(!mods.has_extra_autoloads());
+    }
+
+    #[test]
+    fn empty_extra_autoloads_are_dropped_after_edits() {
+        use std::io::{Read, Seek};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+
+        let run = |sh: &mut Shell<'_>, cmd: &str| -> String {
+            let stdout = Arc::new(tempfile::tempfile().unwrap());
+            let mut fds = Descriptors::new();
+            fds.insert(1, Some(Arc::clone(&stdout)));
+            fds.insert(2, Some(Arc::new(tempfile::tempfile().unwrap())));
+            let status = sh.evaluate(cmd.as_bytes(), "test", &fds).unwrap();
+            assert_eq!(status, 0, "{cmd}");
+            let mut reader = stdout.try_clone().unwrap();
+            reader.rewind().unwrap();
+            let mut out = String::new();
+            reader.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        assert!(!sh.modules.has_extra_autoloads());
+        let before = run(sh, "zmodload -L");
+        let before_ab = run(sh, "zmodload -abL");
+
+        // Adding then removing an extra autoload drops `extra` back to `None`.
+        run(sh, "zmodload -ab custom/mod name");
+        assert!(sh.modules.has_extra_autoloads());
+        run(sh, "zmodload -aub name");
+        assert!(!sh.modules.has_extra_autoloads());
+        assert_eq!(run(sh, "zmodload -L"), before);
+        assert_eq!(run(sh, "zmodload -abL"), before_ab);
+
+        // Re-binding a catalog feature back to its home module drops `extra`.
+        run(sh, "zmodload -ab custom/mod strftime");
+        assert!(sh.modules.has_extra_autoloads());
+        run(sh, "zmodload -ab zsh/datetime strftime");
+        assert!(!sh.modules.has_extra_autoloads());
+
+        // Non-empty `shadowed` keeps `extra` until the shadow is cleared.
+        run(sh, "zmodload -ap custom/mod options");
+        assert!(sh.modules.has_extra_autoloads());
+        run(sh, "zmodload -F zsh/parameter -p:options");
+        run(sh, "zmodload -aup options");
+        assert!(sh.modules.has_extra_autoloads());
+        run(sh, "zmodload -F zsh/parameter +p:options");
+        assert!(!sh.modules.has_extra_autoloads());
+
+        // Non-empty `enabled` keeps `extra` until the module is unloaded.
+        run(sh, "zmodload -ap zsh/parameter custom_param");
+        assert!(sh.modules.has_extra_autoloads());
+        assert!(sh.modules.resolve('p', "custom_param"));
+        run(sh, "zmodload -aup custom_param");
+        assert!(sh.modules.has_extra_autoloads());
+        run(sh, "zmodload -u zsh/parameter");
+        assert!(!sh.modules.has_extra_autoloads());
     }
 }
