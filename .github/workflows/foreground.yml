@@ -18,6 +18,12 @@ jobs:
           repository: pcxmac-dev/zsh
           ref: a37653f18db2cc0cc05378b3d6d21d95bcd6f7de
           path: upstream
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          whoami /groups | Select-String "Administrators|Mandatory"
+          foreach ($d in "D:\","D:\a","D:\a\zeta","D:\a\zeta\zeta","D:\a\zeta\zeta\upstream","D:\a\zeta\zeta\upstream\Functions","D:\a\zeta\zeta\upstream\Functions\Misc") { "== $d"; icacls $d; (Get-Acl $d).Owner }
+          exit 1
       - run: cargo fmt --all --check
       - run: cargo build --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
