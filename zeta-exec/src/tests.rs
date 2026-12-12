@@ -4236,4 +4236,123 @@ fn release_profile_enables_fat_lto_and_keeps_unwinding() {
             .iter()
             .any(|line| line.trim() == r#"panic = "abort""#)
     );
+fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
+    expect(
+        "zmodload zsh/zutil zsh/datetime; zmodload; zmodload -L",
+        0,
+        concat!(
+            "zsh/datetime\n",
+            "zsh/main\n",
+            "zsh/zutil\n",
+            "zmodload zsh/datetime\n",
+            "zmodload zsh/main\n",
+            "zmodload zsh/zutil\n",
+        ),
+    );
+    expect(
+        r#"zmodload -F zsh/datetime +p:EPOCHSECONDS +b:strftime
+        zmodload -lF zsh/datetime
+        zmodload -LF zsh/datetime
+        zmodload -lF -P feats zsh/datetime
+        print -l -- $feats
+        zmodload zsh/terminfo
+        zmodload -lF zsh/terminfo
+        zmodload -LF zsh/terminfo"#,
+        0,
+        concat!(
+            "+b:strftime\n",
+            "+p:EPOCHSECONDS\n",
+            "-p:EPOCHREALTIME\n",
+            "-p:epochtime\n",
+            "zmodload -F zsh/datetime b:strftime p:EPOCHSECONDS\n",
+            "+b:strftime\n",
+            "+p:EPOCHSECONDS\n",
+            "-p:EPOCHREALTIME\n",
+            "-p:epochtime\n",
+            "+p:terminfo\n",
+            "+b:echoti\n",
+            "zmodload -F zsh/terminfo p:terminfo b:echoti\n",
+        ),
+    );
+    expect(
+        r#"zmodload -ac
+        zmodload -acL
+        zmodload -af
+        zmodload -af zsh/mathfunc sin
+        zmodload -af
+        zmodload -afL
+        print $(( int(sin(0)) ))
+        zmodload -af"#,
+        0,
+        concat!(
+            "after (zsh/complete)\n",
+            "between (zsh/complete)\n",
+            "prefix (zsh/complete)\n",
+            "suffix (zsh/complete)\n",
+            "zmodload -ac zsh/complete after\n",
+            "zmodload -ac zsh/complete between\n",
+            "zmodload -ac zsh/complete prefix\n",
+            "zmodload -ac zsh/complete suffix\n",
+            "sin (zsh/mathfunc)\n",
+            "zmodload -af zsh/mathfunc sin\n",
+            "0\n",
+        ),
+    );
+    expect(
+        r#"zmodload -F zsh/parameter -p:options
+        print ${+options}
+        zmodload -F zsh/parameter +p:options
+        print ${+options}
+        zmodload zsh/datetime
+        EPOCHSECONDS=kept
+        zmodload -u zsh/datetime
+        print $EPOCHSECONDS
+        unset EPOCHSECONDS
+        print ${+EPOCHSECONDS}
+        zmodload -ui zsh/datetime
+        print ${+EPOCHSECONDS}"#,
+        0,
+        "0\n1\nkept\n0\n1\n",
+    );
+    expect(
+        r#"zmodload -ab custom/mod fake_cmd
+        whence -w fake_cmd
+        print ${builtins[fake_cmd]} ${builtins[print]} ${modules[zsh/main]}
+        zmodload -au fake_cmd
+        whence -w fake_cmd
+        zmodload -aui fake_cmd
+        print $?"#,
+        0,
+        "fake_cmd: builtin\ndefined defined loaded\nfake_cmd: none\n0\n",
+    );
+    expect("builtin echo ok; enable -p", 0, "ok\n");
+    for (script, want_code, want_err) in [
+        ("builtin missing_cmd", 1, "no such builtin: missing_cmd"),
+        (
+            "zmodload -F zsh/datetime -b:strftime; builtin strftime",
+            1,
+            "no such builtin: strftime",
+        ),
+        ("enable bad", 1, "unsupported arguments"),
+        (
+            "zmodload no/such/mod",
+            1,
+            "failed to load module: no/such/mod",
+        ),
+        ("zmodload -u no/such/mod", 1, "no such module: no/such/mod"),
+        ("zmodload -u zsh/main", 1, "module in use: zsh/main"),
+        (
+            "zmodload -au missing_autoload",
+            1,
+            "missing_autoload: no such builtin",
+        ),
+        ("zmodload -Z", 1, "bad option: Z"),
+        ("zmodload -F", 1, "module name required"),
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!((status.last, out.as_str()), (want_code, ""), "{script}");
+        assert!(err.contains(want_err), "{script}: {err}");
+    }
+    expect("zmodload -s no/such/mod", 1, "");
+    expect("zmodload -F zsh/datetime b:unknown", 2, "");
 }
